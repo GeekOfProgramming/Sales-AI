@@ -506,10 +506,48 @@ from sales_engine.sending import (
 )
 
 # Global store & services instances for the FastAPI app
-def get_sending_services():
+def get_sending_services(
+    *,
+    db_path: Optional[Union[str, os.PathLike[str]]] = None,
+    db_mode: Optional[Any] = None,
+    protected_roots: Optional[Any] = None,
+):
     from backend.db_path import BackendDbMode, resolve_backend_db_path
-    db_path = resolve_backend_db_path(mode=BackendDbMode.LEGACY_P4)
-    store = ReviewStore(db_path=db_path)
+
+    effective_mode = BackendDbMode.LEGACY_P4 if db_mode is None else db_mode
+    if not isinstance(effective_mode, BackendDbMode):
+        raise TypeError(f"db_mode must be a BackendDbMode or None, not {type(db_mode).__name__}")
+
+    centralized_modes = (
+        BackendDbMode.CENTRALIZED_OPERATIONAL,
+        BackendDbMode.CENTRALIZED_STRICT,
+        BackendDbMode.CENTRALIZED_LEGACY,
+    )
+    if effective_mode not in centralized_modes and effective_mode is not BackendDbMode.LEGACY_P4:
+        raise ValueError(
+            f"Unsupported db_mode {effective_mode!r} for get_sending_services; "
+            "use None/LEGACY_P4 or a centralized BackendDbMode."
+        )
+    if db_path is not None and effective_mode not in centralized_modes:
+        raise ValueError(
+            "Explicit db_path in get_sending_services requires a centralized db_mode "
+            "(CENTRALIZED_OPERATIONAL, CENTRALIZED_STRICT, or CENTRALIZED_LEGACY)."
+        )
+
+    if effective_mode in centralized_modes:
+        resolved_db = resolve_backend_db_path(
+            db_path,
+            mode=effective_mode,
+            allow_memory=False,
+            protected_roots=protected_roots,
+        )
+    else:
+        resolved_db = resolve_backend_db_path(
+            mode=BackendDbMode.LEGACY_P4,
+            protected_roots=protected_roots,
+        )
+
+    store = ReviewStore(db_path=resolved_db)
     approval_svc = ApprovalService(store)
     suppression_svc = SuppressionStore(store)
     orchestrator = SendOrchestrator(review_store=store, suppression_store=suppression_svc)

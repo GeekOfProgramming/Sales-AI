@@ -446,18 +446,15 @@ def test_resolution_performs_no_sqlite_or_filesystem_writes_and_preserves_legacy
     assert inspect.signature(resolve_backend_db_path).parameters["mode"].default is BackendDbMode.LEGACY_P1
     assert inspect.signature(resolve_discovery_db_path).parameters["mode"].default is DiscoveryDbMode.LEGACY_P3
 
-    # Verify non-Discovery consumers have not switched to CENTRALIZED_OPERATIONAL
-    non_discovery_consumers = [
-        _DEFAULT_REPO_ROOT / "backend" / "operator_auth.py",
-        _DEFAULT_REPO_ROOT / "backend" / "sales_inbox_api.py",
-        _DEFAULT_REPO_ROOT / "backend" / "sales_analytics_api.py",
+    # Verify remaining unmigrated consumers (repositories & operational CLI scripts) have not switched
+    unmigrated_consumers = [
         _DEFAULT_REPO_ROOT / "sales_engine" / "discovery_v2" / "source_registry.py",
         _DEFAULT_REPO_ROOT / "sales_engine" / "discovery_v2" / "bridges.py",
         _DEFAULT_REPO_ROOT / "sales_engine" / "candidates" / "backup_engine.py",
         _DEFAULT_REPO_ROOT / "scripts" / "run_mailbox_pilot.py",
         _DEFAULT_REPO_ROOT / "scripts" / "run_outbound_pilot.py",
     ]
-    for path in non_discovery_consumers:
+    for path in unmigrated_consumers:
         text = path.read_text(encoding="utf-8")
         assert "CENTRALIZED_OPERATIONAL" not in text, f"Unexpected consumer switch in {path}"
 

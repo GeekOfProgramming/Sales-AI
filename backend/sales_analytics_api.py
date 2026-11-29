@@ -10,9 +10,10 @@ Strict Invariants:
 4. Model evaluation performs zero live email sends.
 """
 
+from collections.abc import Sequence
 import os
 from pathlib import Path
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Union
 from fastapi import APIRouter, HTTPException, Query, status, Body
 from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
@@ -30,14 +31,57 @@ from sales_engine.analytics import (
 router = APIRouter(prefix="/api/sales/analytics", tags=["Sales-Analytics"])
 
 
-def get_analytics_db_path() -> str:
-    return resolve_backend_db_path(mode=BackendDbMode.LEGACY_P1)
+def get_analytics_db_path(
+    *,
+    db_path: Optional[Union[str, os.PathLike[str]]] = None,
+    db_mode: BackendDbMode = BackendDbMode.LEGACY_P1,
+    protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+) -> str:
+    if not isinstance(db_mode, BackendDbMode):
+        raise TypeError(f"db_mode must be a BackendDbMode, not {type(db_mode).__name__}")
+
+    centralized_modes = (
+        BackendDbMode.CENTRALIZED_OPERATIONAL,
+        BackendDbMode.CENTRALIZED_STRICT,
+        BackendDbMode.CENTRALIZED_LEGACY,
+    )
+    if db_mode not in centralized_modes and db_mode is not BackendDbMode.LEGACY_P1:
+        raise ValueError(
+            f"Unsupported db_mode {db_mode!r} for get_analytics_db_path; "
+            "use LEGACY_P1 or a centralized BackendDbMode."
+        )
+    if db_path is not None and db_mode not in centralized_modes:
+        raise ValueError(
+            "Explicit db_path in get_analytics_db_path requires a centralized db_mode "
+            "(CENTRALIZED_OPERATIONAL, CENTRALIZED_STRICT, or CENTRALIZED_LEGACY)."
+        )
+
+    if db_mode in centralized_modes:
+        return resolve_backend_db_path(
+            db_path,
+            mode=db_mode,
+            allow_memory=False,
+            protected_roots=protected_roots,
+        )
+    return resolve_backend_db_path(
+        mode=BackendDbMode.LEGACY_P1,
+        protected_roots=protected_roots,
+    )
 
 
-def get_analytics_services():
-    db_path = get_analytics_db_path()
-    store = AnalyticsStore(db_path=db_path)
-    projector = AnalyticsProjector(analytics_store=store, db_path=db_path)
+def get_analytics_services(
+    *,
+    db_path: Optional[Union[str, os.PathLike[str]]] = None,
+    db_mode: BackendDbMode = BackendDbMode.LEGACY_P1,
+    protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+):
+    resolved_db = get_analytics_db_path(
+        db_path=db_path,
+        db_mode=db_mode,
+        protected_roots=protected_roots,
+    )
+    store = AnalyticsStore(db_path=resolved_db)
+    projector = AnalyticsProjector(analytics_store=store, db_path=resolved_db)
     metrics = AnalyticsMetricsCalculator(analytics_store=store)
     recommender = RecommendationEngine(analytics_store=store, metrics_calculator=metrics)
     evaluator = ModelEvaluator(analytics_store=store)

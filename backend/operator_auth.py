@@ -21,6 +21,7 @@ import secrets
 import sqlite3
 import threading
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, asdict
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -159,12 +160,60 @@ def hash_session_token(raw_token: str) -> str:
 class OperatorAuthService:
     """Manages operator accounts, authentication, and database-backed sessions."""
 
-    def __init__(self, db_path: Optional[Union[str, Path]] = None):
-        if db_path:
-            self.db_path = str(db_path)
+    def __init__(
+        self,
+        db_path: Optional[Union[str, Path]] = None,
+        *,
+        db_mode: Optional[Any] = None,
+        protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+    ):
+        from backend.db_path import BackendDbMode, resolve_backend_db_path
+        from sales_engine.db_resolver import DatabaseResolutionError, enforce_protected_roots
+
+        if db_mode is not None and not isinstance(db_mode, BackendDbMode):
+            raise TypeError(f"db_mode must be a BackendDbMode or None, not {type(db_mode).__name__}")
+
+        centralized_modes = (
+            BackendDbMode.CENTRALIZED_OPERATIONAL,
+            BackendDbMode.CENTRALIZED_STRICT,
+            BackendDbMode.CENTRALIZED_LEGACY,
+        )
+        if db_mode is not None and db_mode not in centralized_modes and db_mode is not BackendDbMode.LEGACY_P1:
+            raise ValueError(
+                f"Unsupported db_mode {db_mode!r} for OperatorAuthService; "
+                "use None/LEGACY_P1 or a centralized BackendDbMode."
+            )
+
+        if db_mode in centralized_modes:
+            resolved_db = resolve_backend_db_path(
+                db_path,
+                mode=db_mode,
+                allow_memory=False,
+                protected_roots=protected_roots,
+            )
+            self.db_path = resolved_db
+            self._db_resolution_mode = db_mode.value
         else:
-            from sales_engine.candidates.backup_engine import resolve_configured_db_path
-            self.db_path = str(resolve_configured_db_path())
+            if db_path is not None:
+                raw_path = os.fspath(db_path)
+                if not isinstance(raw_path, str) or not raw_path or not raw_path.strip():
+                    raise DatabaseResolutionError("OperatorAuthService db_path cannot be empty or whitespace-only.")
+                if protected_roots is not None:
+                    enforce_protected_roots(raw_path, protected_roots=protected_roots, label="db_path")
+                self.db_path = raw_path
+            else:
+                from sales_engine.candidates.backup_engine import resolve_configured_db_path
+
+                resolved_default = resolve_configured_db_path()
+                if protected_roots is not None:
+                    enforce_protected_roots(
+                        resolved_default,
+                        protected_roots=protected_roots,
+                        label="default_fallback",
+                    )
+                self.db_path = str(resolved_default)
+            self._db_resolution_mode = "legacy" if db_mode is None else db_mode.value
+
         init_auth_schema(self.db_path)
 
     def _get_conn(self) -> sqlite3.Connection:
@@ -468,17 +517,132 @@ class OperatorAuthService:
             return cur.rowcount > 0
 
 
-# Global auth service instance
+# Global auth service instance and narrowly scoped initialization lock
 _auth_service: Optional[OperatorAuthService] = None
+_auth_service_cache_meta: Optional[Tuple[int, str, str]] = None
+_auth_service_lock = threading.Lock()
 
 
-def get_auth_service(db_path: Optional[Union[str, Path]] = None) -> OperatorAuthService:
-    global _auth_service
-    # If a specific db_path is passed, or if the environment SALES_OUTREACH_DB changed (e.g. across tests), reinitialize
-    configured_db = str(db_path) if db_path else os.getenv("SALES_OUTREACH_DB", os.getenv("SALESAI_DB_PATH", ""))
-    if _auth_service is None or (configured_db and str(_auth_service.db_path) != configured_db):
-        _auth_service = OperatorAuthService(db_path=configured_db or None)
-    return _auth_service
+def _canonicalize_auth_cache_key(raw_path: Union[str, Path]) -> str:
+    """Normalize a database target string for singleton cache identity comparisons."""
+    raw_str = os.fspath(raw_path)
+    stripped = raw_str.strip()
+    if stripped.lower() == ":memory:":
+        return ":memory:"
+    if stripped.lower().startswith("file:") or "?" in stripped:
+        return raw_str
+    return os.path.normcase(str(Path(raw_str).resolve()))
+
+
+def get_auth_service(
+    db_path: Optional[Union[str, Path]] = None,
+    *,
+    db_mode: Optional[Any] = None,
+    protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+) -> OperatorAuthService:
+    global _auth_service, _auth_service_cache_meta
+    from backend.db_path import BackendDbMode, resolve_backend_db_path
+    from sales_engine.db_resolver import (
+        DatabaseConfigurationConflictError,
+        DatabaseResolutionError,
+        enforce_protected_roots,
+    )
+
+    if db_mode is not None and not isinstance(db_mode, BackendDbMode):
+        raise TypeError(f"db_mode must be a BackendDbMode or None, not {type(db_mode).__name__}")
+
+    centralized_modes = (
+        BackendDbMode.CENTRALIZED_OPERATIONAL,
+        BackendDbMode.CENTRALIZED_STRICT,
+        BackendDbMode.CENTRALIZED_LEGACY,
+    )
+    if db_mode is not None and db_mode not in centralized_modes and db_mode is not BackendDbMode.LEGACY_P1:
+        raise ValueError(
+            f"Unsupported db_mode {db_mode!r} for get_auth_service; "
+            "use None/LEGACY_P1 or a centralized BackendDbMode."
+        )
+
+    with _auth_service_lock:
+        # Clear stale metadata whenever tests or callers legitimately reset _auth_service to None
+        if _auth_service is None:
+            _auth_service_cache_meta = None
+
+        if db_mode in centralized_modes:
+            resolved_db = resolve_backend_db_path(
+                db_path,
+                mode=db_mode,
+                allow_memory=False,
+                protected_roots=protected_roots,
+            )
+            target_key = _canonicalize_auth_cache_key(resolved_db)
+            mode_token = db_mode.value
+
+            if _auth_service is not None:
+                if _auth_service_cache_meta is not None and _auth_service_cache_meta[0] == id(_auth_service):
+                    existing_mode, existing_key = _auth_service_cache_meta[1], _auth_service_cache_meta[2]
+                else:
+                    existing_mode = getattr(_auth_service, "_db_resolution_mode", "legacy")
+                    existing_key = _canonicalize_auth_cache_key(_auth_service.db_path)
+
+                if (existing_mode, existing_key) != (mode_token, target_key):
+                    raise DatabaseConfigurationConflictError(
+                        "OperatorAuthService singleton already initialized for "
+                        f"({existing_mode!r}, {existing_key!r}), cannot rebind to ({mode_token!r}, {target_key!r})"
+                    )
+                return _auth_service
+
+            # Construct with already-validated canonical path so downstream __init__ never re-reads env
+            svc = OperatorAuthService(db_path=resolved_db)
+            svc._db_resolution_mode = mode_token
+            _auth_service = svc
+            _auth_service_cache_meta = (id(svc), mode_token, target_key)
+            return svc
+
+        # Legacy path (db_mode is None or BackendDbMode.LEGACY_P1)
+        if _auth_service is not None:
+            if _auth_service_cache_meta is not None and _auth_service_cache_meta[0] == id(_auth_service):
+                existing_mode = _auth_service_cache_meta[1]
+            else:
+                existing_mode = getattr(_auth_service, "_db_resolution_mode", "legacy")
+            if existing_mode in (m.value for m in centralized_modes):
+                raise DatabaseConfigurationConflictError(
+                    "OperatorAuthService singleton already initialized under centralized mode "
+                    f"{existing_mode!r}; cannot transition back to legacy mode."
+                )
+
+        if db_path is not None:
+            raw_explicit = os.fspath(db_path)
+            if not isinstance(raw_explicit, str) or not raw_explicit or not raw_explicit.strip():
+                raise DatabaseResolutionError("get_auth_service db_path cannot be empty or whitespace-only.")
+            if protected_roots is not None:
+                enforce_protected_roots(raw_explicit, protected_roots=protected_roots, label="db_path")
+            resolved_legacy = raw_explicit
+        else:
+            from sales_engine.candidates.backup_engine import resolve_configured_db_path
+
+            resolved_default = resolve_configured_db_path()
+            if protected_roots is not None:
+                enforce_protected_roots(
+                    resolved_default,
+                    protected_roots=protected_roots,
+                    label="default_fallback",
+                )
+            resolved_legacy = str(resolved_default)
+
+        target_key = _canonicalize_auth_cache_key(resolved_legacy)
+        mode_token = "legacy" if db_mode is None else db_mode.value
+
+        if _auth_service is not None:
+            existing_key = _canonicalize_auth_cache_key(_auth_service.db_path)
+            if existing_key == target_key:
+                _auth_service_cache_meta = (id(_auth_service), mode_token, target_key)
+                return _auth_service
+
+        svc = OperatorAuthService(db_path=resolved_legacy)
+        svc._db_resolution_mode = mode_token
+        _auth_service = svc
+        _auth_service_cache_meta = (id(svc), mode_token, target_key)
+        return svc
 
 
 def get_client_ip(request: Request) -> str:

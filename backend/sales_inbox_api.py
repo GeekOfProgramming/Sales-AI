@@ -1,5 +1,6 @@
+from collections.abc import Sequence
 import os
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Union
 from fastapi import APIRouter, HTTPException, status, Body
 from pydantic import BaseModel, Field
 
@@ -20,11 +21,47 @@ from sales_engine.inbox.models import ConversationEvent
 router = APIRouter(prefix="/api/sales", tags=["Sales-Inbox-API"])
 
 
-def get_inbox_services():
-    db_path = resolve_backend_db_path(mode=BackendDbMode.LEGACY_P2)
-    cand_store = CandidateStore(db_path=db_path)
-    inbox_store = InboxStore(db_path=db_path)
-    rev_store = ReviewStore(db_path=db_path)
+def get_inbox_services(
+    *,
+    db_path: Optional[Union[str, os.PathLike[str]]] = None,
+    db_mode: BackendDbMode = BackendDbMode.LEGACY_P2,
+    protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+):
+    if not isinstance(db_mode, BackendDbMode):
+        raise TypeError(f"db_mode must be a BackendDbMode, not {type(db_mode).__name__}")
+
+    centralized_modes = (
+        BackendDbMode.CENTRALIZED_OPERATIONAL,
+        BackendDbMode.CENTRALIZED_STRICT,
+        BackendDbMode.CENTRALIZED_LEGACY,
+    )
+    if db_mode not in centralized_modes and db_mode is not BackendDbMode.LEGACY_P2:
+        raise ValueError(
+            f"Unsupported db_mode {db_mode!r} for get_inbox_services; "
+            "use LEGACY_P2 or a centralized BackendDbMode."
+        )
+    if db_path is not None and db_mode not in centralized_modes:
+        raise ValueError(
+            "Explicit db_path in get_inbox_services requires a centralized db_mode "
+            "(CENTRALIZED_OPERATIONAL, CENTRALIZED_STRICT, or CENTRALIZED_LEGACY)."
+        )
+
+    if db_mode in centralized_modes:
+        resolved_db = resolve_backend_db_path(
+            db_path,
+            mode=db_mode,
+            allow_memory=False,
+            protected_roots=protected_roots,
+        )
+    else:
+        resolved_db = resolve_backend_db_path(
+            mode=BackendDbMode.LEGACY_P2,
+            protected_roots=protected_roots,
+        )
+
+    cand_store = CandidateStore(db_path=resolved_db)
+    inbox_store = InboxStore(db_path=resolved_db)
+    rev_store = ReviewStore(db_path=resolved_db)
     supp_store = SuppressionStore(rev_store)
 
     # Provider selection
