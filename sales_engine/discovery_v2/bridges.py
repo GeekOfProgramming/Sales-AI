@@ -13,9 +13,10 @@ from __future__ import annotations
 import logging
 import os
 import sqlite3
+from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from sales_engine.candidates.models import (
     CandidateCompany,
@@ -293,10 +294,171 @@ class Phase9AuthorityBridge:
     Supports real SuppressionStore with domain and email checks without altering frozen Phase 9.
     """
 
-    def __init__(self, suppression_store: Optional[Any] = None, db_path: Optional[str] = None):
-        from sales_engine.discovery_v2.db_path import resolve_discovery_db_path
+    def __init__(
+        self,
+        suppression_store: Optional[Any] = None,
+        db_path: Optional[Union[str, os.PathLike[str]]] = None,
+        *,
+        db_mode: Optional[Any] = None,
+        protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+    ):
+        from sales_engine.db_resolver import (
+            ENV_VAR_PRECEDENCE,
+            DatabaseConfigurationConflictError,
+            DatabaseResolutionError,
+            enforce_protected_roots,
+        )
+        from sales_engine.discovery_v2.db_path import DiscoveryDbMode, resolve_discovery_db_path
+
+        if db_mode is not None and not isinstance(db_mode, DiscoveryDbMode):
+            raise TypeError(f"db_mode must be a DiscoveryDbMode or None, not {type(db_mode).__name__}")
+
         self.suppression_store = suppression_store
-        self.db_path = resolve_discovery_db_path(db_path=db_path, include_candidates_env=False)
+
+        if db_mode is not None and db_mode is not DiscoveryDbMode.LEGACY_P3:
+            if suppression_store is not None:
+                direct_db_raw = getattr(suppression_store, "db_path", None)
+                inner = getattr(suppression_store, "store", None)
+                inner_db_raw = getattr(inner, "db_path", None) if inner is not None else None
+
+                candidate_identities: List[Tuple[str, Any]] = []
+                if direct_db_raw is not None:
+                    candidate_identities.append(("suppression_store.db_path", direct_db_raw))
+                if inner_db_raw is not None:
+                    candidate_identities.append(("suppression_store.store.db_path", inner_db_raw))
+
+                if not candidate_identities:
+                    raise DatabaseResolutionError(
+                        "Injected suppression_store does not expose a verifiable database path "
+                        f"under {db_mode.value}."
+                    )
+
+                resolved_identities: List[Tuple[str, str]] = []
+                for attr_label, raw_attr in candidate_identities:
+                    if not isinstance(raw_attr, (str, os.PathLike)):
+                        raise DatabaseResolutionError(
+                            f"Injected {attr_label} does not expose a verifiable database path "
+                            f"under {db_mode.value}."
+                        )
+                    raw_store_str = os.fspath(raw_attr)
+                    if not isinstance(raw_store_str, str) or raw_store_str.strip().lower() == ":memory:":
+                        raise DatabaseResolutionError(
+                            f"Injected {attr_label} cannot use ':memory:' under {db_mode.value}."
+                        )
+
+                    if db_mode is DiscoveryDbMode.CENTRALIZED_STRICT:
+                        resolved_attr = resolve_discovery_db_path(
+                            db_path=raw_store_str,
+                            mode=db_mode,
+                            env={},
+                            allow_memory=False,
+                            protected_roots=protected_roots,
+                        )
+                    else:
+                        cwd_resolved = resolve_discovery_db_path(
+                            db_path=raw_store_str,
+                            mode=DiscoveryDbMode.CENTRALIZED_LEGACY,
+                            env={},
+                            allow_memory=False,
+                            relative_to_repo_root=False,
+                            protected_roots=protected_roots,
+                        )
+                        resolved_attr = resolve_discovery_db_path(
+                            db_path=cwd_resolved,
+                            mode=db_mode,
+                            env={},
+                            allow_memory=False,
+                            protected_roots=protected_roots,
+                        )
+                    resolved_identities.append((attr_label, resolved_attr))
+
+                store_resolved = resolved_identities[0][1]
+                if len(resolved_identities) > 1:
+                    first_label, first_path = resolved_identities[0]
+                    for other_label, other_path in resolved_identities[1:]:
+                        if os.path.normcase(first_path) != os.path.normcase(other_path):
+                            raise DatabaseConfigurationConflictError(
+                                f"Injected {first_label}={first_path} conflicts with "
+                                f"{other_label}={other_path} under {db_mode.value}."
+                            )
+
+                env_keys_upper = {k.upper() for k in ENV_VAR_PRECEDENCE}
+                has_env_config = any(
+                    isinstance(k, str)
+                    and ((k.upper() in env_keys_upper) if os.name == "nt" else (k in ENV_VAR_PRECEDENCE))
+                    and v != ""
+                    for k, v in os.environ.items()
+                )
+
+                if db_path is not None:
+                    expected_db = resolve_discovery_db_path(
+                        db_path=db_path,
+                        mode=db_mode,
+                        allow_memory=False,
+                        protected_roots=protected_roots,
+                    )
+                    if os.path.normcase(store_resolved) != os.path.normcase(expected_db):
+                        raise DatabaseConfigurationConflictError(
+                            f"Injected suppression_store db_path={store_resolved} conflicts with "
+                            f"resolved db_path={expected_db} under {db_mode.value}."
+                        )
+                elif has_env_config and db_mode is not DiscoveryDbMode.CENTRALIZED_LEGACY:
+                    expected_db = resolve_discovery_db_path(
+                        db_path=None,
+                        mode=db_mode,
+                        allow_memory=False,
+                        protected_roots=protected_roots,
+                    )
+                    if os.path.normcase(store_resolved) != os.path.normcase(expected_db):
+                        raise DatabaseConfigurationConflictError(
+                            f"Injected suppression_store db_path={store_resolved} conflicts with "
+                            f"configured environment target={expected_db} under {db_mode.value}."
+                        )
+
+                self.db_path = store_resolved
+            else:
+                self.db_path = resolve_discovery_db_path(
+                    db_path=db_path,
+                    mode=db_mode,
+                    allow_memory=False,
+                    protected_roots=protected_roots,
+                )
+        else:
+            self.db_path = resolve_discovery_db_path(
+                db_path=db_path,
+                mode=DiscoveryDbMode.LEGACY_P3,
+                include_candidates_env=False,
+                protected_roots=protected_roots,
+            )
+            if protected_roots is not None and suppression_store is not None:
+                direct_db_raw = getattr(suppression_store, "db_path", None)
+                inner = getattr(suppression_store, "store", None)
+                inner_db_raw = getattr(inner, "db_path", None) if inner is not None else None
+
+                checked_any = False
+                for attr_label, raw_attr in (
+                    ("suppression_store.db_path", direct_db_raw),
+                    ("suppression_store.store.db_path", inner_db_raw),
+                ):
+                    if raw_attr is None:
+                        continue
+                    if not isinstance(raw_attr, (str, os.PathLike)):
+                        raise DatabaseResolutionError(
+                            f"Injected {attr_label} does not expose a verifiable database path "
+                            "for protected_roots validation."
+                        )
+                    enforce_protected_roots(
+                        raw_attr,
+                        protected_roots=protected_roots,
+                        label=attr_label,
+                    )
+                    checked_any = True
+
+                if not checked_any:
+                    raise DatabaseResolutionError(
+                        "Injected suppression_store does not expose a verifiable database path "
+                        "for protected_roots validation."
+                    )
 
     def _get_db_conn(self) -> Optional[sqlite3.Connection]:
         if hasattr(self.suppression_store, "store") and hasattr(self.suppression_store.store, "_get_connection"):

@@ -21,6 +21,7 @@ import logging
 import os
 import re
 import sqlite3
+from collections.abc import Sequence
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -213,15 +214,36 @@ class SourceRegistry:
         self,
         sources_path: Optional[Union[Path, str]] = None,
         markets_path: Optional[Union[Path, str]] = None,
-        db_path: Optional[str] = None,
+        db_path: Optional[Union[str, os.PathLike[str]]] = None,
         config_path: Optional[Union[Path, str]] = None,
+        *,
+        db_mode: Optional[Any] = None,
+        protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
     ):
+        from sales_engine.discovery_v2.db_path import DiscoveryDbMode, resolve_discovery_db_path
+
+        if db_mode is not None and not isinstance(db_mode, DiscoveryDbMode):
+            raise TypeError(f"db_mode must be a DiscoveryDbMode or None, not {type(db_mode).__name__}")
+
+        if db_mode is None or db_mode is DiscoveryDbMode.LEGACY_P3:
+            self.db_path = resolve_discovery_db_path(
+                db_path=db_path,
+                mode=DiscoveryDbMode.LEGACY_P3,
+                include_candidates_env=False,
+                protected_roots=protected_roots,
+            )
+        else:
+            self.db_path = resolve_discovery_db_path(
+                db_path=db_path,
+                mode=db_mode,
+                allow_memory=False,
+                protected_roots=protected_roots,
+            )
+
         base_dir = Path(__file__).resolve().parent.parent.parent
         effective_sources_path = sources_path or config_path
         self.sources_path = Path(effective_sources_path) if effective_sources_path else (base_dir / "config" / "discovery_sources.yaml")
         self.markets_path = Path(markets_path) if markets_path else (base_dir / "config" / "markets.yaml")
-        from sales_engine.discovery_v2.db_path import resolve_discovery_db_path
-        self.db_path = resolve_discovery_db_path(db_path=db_path, include_candidates_env=False)
         self.sources: Dict[str, SourceConfig] = {}
         self.markets: Dict[str, Dict[str, Any]] = {}
         self.health_map: Dict[str, SourceHealth] = {}

@@ -2,12 +2,17 @@ import os
 import json
 import sqlite3
 import threading
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, List, Optional, Tuple, Union
 
-from sales_engine.db_resolver import DatabaseResolutionError
+from sales_engine.db_resolver import (
+    DatabaseResolutionError,
+    ResolutionPolicy,
+    enforce_protected_roots,
+    resolve_database_path,
+)
 
 from sales_engine.sending.schemas import (
     StoredDraft,
@@ -53,12 +58,37 @@ class ReviewStore:
     review events audit trail, and sending attempts.
     """
 
-    def __init__(self, db_path: Optional[Path | str] = None):
-        if db_path is not None:
-            raw_str = os.fspath(db_path)
-            if isinstance(raw_str, str) and raw_str != "" and not raw_str.strip():
-                raise DatabaseResolutionError("ReviewStore db_path cannot be whitespace-only.")
-        self.db_path = Path(db_path) if db_path else get_default_db_path()
+    def __init__(
+        self,
+        db_path: Optional[Path | str] = None,
+        *,
+        db_mode: Optional[ResolutionPolicy] = None,
+        protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+    ):
+        if db_mode is not None and not isinstance(db_mode, ResolutionPolicy):
+            raise TypeError(f"db_mode must be a ResolutionPolicy or None, not {type(db_mode).__name__}")
+
+        if db_mode is not None:
+            resolved = resolve_database_path(
+                db_path,
+                policy=db_mode,
+                allow_memory=False,
+                protected_roots=protected_roots,
+            )
+            self.db_path = Path(resolved)
+        else:
+            if db_path is not None:
+                raw_str = os.fspath(db_path)
+                if isinstance(raw_str, str) and raw_str != "" and not raw_str.strip():
+                    raise DatabaseResolutionError("ReviewStore db_path cannot be whitespace-only.")
+            self.db_path = Path(db_path) if db_path else get_default_db_path()
+            if protected_roots is not None:
+                enforce_protected_roots(
+                    self.db_path,
+                    protected_roots=protected_roots,
+                    label="db_path",
+                )
+
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._init_db()
