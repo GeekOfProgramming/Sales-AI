@@ -21,7 +21,7 @@ import tempfile
 import sqlite3
 import urllib.request
 from pathlib import Path
-from typing import Optional, List, Dict, Any, Tuple, Set
+from typing import Optional, List, Dict, Any, Tuple, Set, Sequence, Union
 from datetime import datetime, timezone
 from urllib.parse import urlparse, urlencode, quote, quote_plus
 
@@ -460,14 +460,52 @@ def is_candidate_qualified_lead(cand: Any) -> bool:
     )
 
 
-def get_console_services():
+def get_console_services(
+    *,
+    db_path: Optional[Union[str, os.PathLike[str]]] = None,
+    db_mode: BackendDbMode = BackendDbMode.LEGACY_P1,
+    protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+):
     """Lazily instantiate or retrieve authoritative stores and services."""
     from sales_engine.discovery_v2.db_path import resolve_discovery_db_path
-    db_path = resolve_backend_db_path(mode=BackendDbMode.LEGACY_P1)
-    # Validate independent SourceRegistry path before constructing SQLite-backed stores
-    resolve_discovery_db_path(include_candidates_env=False)
-    cand_store = CandidateStore(db_path=db_path)
-    registry = SourceRegistry()
+
+    if not isinstance(db_mode, BackendDbMode):
+        raise TypeError(f"db_mode must be a BackendDbMode, not {type(db_mode).__name__}")
+
+    centralized_modes = (
+        BackendDbMode.CENTRALIZED_OPERATIONAL,
+        BackendDbMode.CENTRALIZED_STRICT,
+        BackendDbMode.CENTRALIZED_LEGACY,
+    )
+    if db_mode not in centralized_modes and db_mode is not BackendDbMode.LEGACY_P1:
+        raise ValueError(
+            f"Unsupported db_mode {db_mode!r} for get_console_services; "
+            "use LEGACY_P1 or a centralized BackendDbMode."
+        )
+    if db_path is not None and db_mode not in centralized_modes:
+        raise ValueError(
+            "Explicit db_path in get_console_services requires a centralized db_mode "
+            "(CENTRALIZED_OPERATIONAL, CENTRALIZED_STRICT, or CENTRALIZED_LEGACY)."
+        )
+    if db_mode in centralized_modes:
+        resolved_db = resolve_backend_db_path(
+            db_path,
+            mode=db_mode,
+            allow_memory=False,
+            protected_roots=protected_roots,
+        )
+        cand_store = CandidateStore(db_path=resolved_db)
+        registry = SourceRegistry(db_path=resolved_db)
+    else:
+        resolved_db = resolve_backend_db_path(
+            mode=BackendDbMode.LEGACY_P1,
+            protected_roots=protected_roots,
+        )
+        # Validate independent SourceRegistry path before constructing SQLite-backed stores
+        resolve_discovery_db_path(include_candidates_env=False, protected_roots=protected_roots)
+        cand_store = CandidateStore(db_path=resolved_db)
+        registry = SourceRegistry()
+
     authority_bridge = Phase9AuthorityBridge(db_path=cand_store.db_path)
     classifier = CompanyClassifier(suppression_store=authority_bridge)
     engine = DiscoveryEngineV2(

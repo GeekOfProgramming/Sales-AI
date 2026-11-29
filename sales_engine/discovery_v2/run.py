@@ -12,15 +12,15 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+from collections.abc import Sequence
 import os
-import sys
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Union
 
 from sales_engine.candidates.candidate_store import CandidateStore
 from sales_engine.candidates.classifier import CompanyClassifier
 from sales_engine.discovery_v2.bridges import Phase10ConsoleBridge
-from sales_engine.discovery_v2.db_path import resolve_discovery_db_path
+from sales_engine.discovery_v2.db_path import DiscoveryDbMode, resolve_discovery_db_path
 from sales_engine.discovery_v2.discovery_engine import DiscoveryEngineV2
 from sales_engine.discovery_v2.source_registry import SourceRegistry
 from sales_engine.historical.importer import HistoricalImporter
@@ -29,10 +29,43 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 logger = logging.getLogger(__name__)
 
 
-def get_cli_services(db_path: Optional[str] = None):
-    db = resolve_discovery_db_path(db_path=db_path)
-    store = CandidateStore(db_path=db)
-    registry = SourceRegistry()
+def get_cli_services(
+    db_path: Optional[str] = None,
+    *,
+    db_mode: DiscoveryDbMode = DiscoveryDbMode.LEGACY_P3,
+    protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+):
+    if not isinstance(db_mode, DiscoveryDbMode):
+        raise TypeError(f"db_mode must be a DiscoveryDbMode, not {type(db_mode).__name__}")
+
+    centralized_modes = (
+        DiscoveryDbMode.CENTRALIZED_OPERATIONAL,
+        DiscoveryDbMode.CENTRALIZED_STRICT,
+        DiscoveryDbMode.CENTRALIZED_LEGACY,
+    )
+    if db_mode in centralized_modes:
+        db = resolve_discovery_db_path(
+            db_path=db_path,
+            mode=db_mode,
+            allow_memory=False,
+            protected_roots=protected_roots,
+        )
+        store = CandidateStore(db_path=db)
+        registry = SourceRegistry(db_path=db)
+    else:
+        db = resolve_discovery_db_path(
+            db_path=db_path,
+            mode=db_mode,
+            protected_roots=protected_roots,
+        )
+        if protected_roots is not None:
+            resolve_discovery_db_path(
+                include_candidates_env=False,
+                protected_roots=protected_roots,
+            )
+        store = CandidateStore(db_path=db)
+        registry = SourceRegistry()
+
     from sales_engine.discovery_v2.bridges import Phase9AuthorityBridge
     authority_bridge = Phase9AuthorityBridge(db_path=store.db_path)
     classifier = CompanyClassifier(suppression_store=authority_bridge)

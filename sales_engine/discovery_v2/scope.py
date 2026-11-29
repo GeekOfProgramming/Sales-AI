@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sqlite3
 import uuid
 from dataclasses import dataclass, field, asdict
@@ -668,10 +669,116 @@ class DiscoveryRunner:
         source_registry: Optional[SourceRegistry] = None,
         discovery_engine: Optional[DiscoveryEngineV2] = None,
         engine: Optional[DiscoveryEngineV2] = None,
+        *,
+        db_mode: Optional[Any] = None,
+        protected_roots: Optional[Any] = None,
     ):
+        from sales_engine.discovery_v2.db_path import DiscoveryDbMode
+
+        effective_mode = DiscoveryDbMode.LEGACY_P3 if db_mode is None else db_mode
+        if not isinstance(effective_mode, DiscoveryDbMode):
+            raise TypeError(f"db_mode must be a DiscoveryDbMode or None, not {type(db_mode).__name__}")
+
+        centralized_modes = (
+            DiscoveryDbMode.CENTRALIZED_OPERATIONAL,
+            DiscoveryDbMode.CENTRALIZED_STRICT,
+            DiscoveryDbMode.CENTRALIZED_LEGACY,
+        )
+
         self.scope_store = scope_store
         self.candidate_store = candidate_store
-        self.registry = source_registry or SourceRegistry()
+
+        if effective_mode in centralized_modes:
+            from sales_engine.db_resolver import (
+                DatabaseConfigurationConflictError,
+                DatabaseResolutionError,
+                enforce_protected_roots,
+                resolve_database_path,
+                ResolutionPolicy,
+            )
+
+            policy_map = {
+                DiscoveryDbMode.CENTRALIZED_OPERATIONAL: ResolutionPolicy.CENTRALIZED_OPERATIONAL,
+                DiscoveryDbMode.CENTRALIZED_STRICT: ResolutionPolicy.STRICT_EXPLICIT,
+                DiscoveryDbMode.CENTRALIZED_LEGACY: ResolutionPolicy.LEGACY_COMPATIBLE,
+            }
+            policy = policy_map[effective_mode]
+
+            def _validate_injected_path(raw_obj: Any, label: str) -> Path:
+                if not isinstance(raw_obj, (str, os.PathLike)):
+                    raise DatabaseResolutionError(
+                        f"{label} must expose a valid filesystem db_path under {effective_mode.value}"
+                    )
+                raw_str = os.fspath(raw_obj)
+                if not isinstance(raw_str, str) or raw_str.strip().lower() == ":memory:":
+                    raise DatabaseResolutionError(
+                        f"{label} cannot use ':memory:' under {effective_mode.value}"
+                    )
+                # Preserve the actual cwd-relative SQLite target opened by an already-constructed
+                # store instead of silently re-anchoring it to repo_root under CENTRALIZED_OPERATIONAL.
+                if effective_mode is DiscoveryDbMode.CENTRALIZED_STRICT:
+                    resolved = resolve_database_path(
+                        raw_str,
+                        policy=ResolutionPolicy.STRICT_EXPLICIT,
+                        env={},
+                        allow_memory=False,
+                        protected_roots=protected_roots,
+                    )
+                    return Path(resolved)
+                cwd_resolved = resolve_database_path(
+                    raw_str,
+                    policy=ResolutionPolicy.LEGACY_COMPATIBLE,
+                    env={},
+                    allow_memory=False,
+                    relative_to_repo_root=False,
+                    protected_roots=protected_roots,
+                )
+                resolved = resolve_database_path(
+                    cwd_resolved,
+                    policy=policy,
+                    env={},
+                    allow_memory=False,
+                    protected_roots=protected_roots,
+                )
+                return Path(resolved)
+
+            scope_resolved = _validate_injected_path(getattr(scope_store, "db_path", None), "scope_store.db_path")
+            cand_resolved = _validate_injected_path(getattr(candidate_store, "db_path", None), "candidate_store.db_path")
+            if os.path.normcase(str(scope_resolved)) != os.path.normcase(str(cand_resolved)):
+                raise DatabaseConfigurationConflictError(
+                    f"Conflicting injected store db_path values: scope_store={scope_resolved}, candidate_store={cand_resolved}"
+                )
+
+            if source_registry is not None:
+                reg_raw = getattr(source_registry, "db_path", None)
+                if isinstance(reg_raw, (str, os.PathLike)):
+                    reg_resolved = _validate_injected_path(reg_raw, "source_registry.db_path")
+                    if os.path.normcase(str(reg_resolved)) != os.path.normcase(str(cand_resolved)):
+                        raise DatabaseConfigurationConflictError(
+                            f"Conflicting injected source_registry db_path={reg_resolved} vs candidate_store={cand_resolved}"
+                        )
+                self.registry = source_registry
+            else:
+                self.registry = SourceRegistry(db_path=str(cand_resolved))
+        else:
+            if protected_roots is not None:
+                from sales_engine.db_resolver import enforce_protected_roots
+                from sales_engine.discovery_v2.db_path import resolve_discovery_db_path
+
+                for label, raw_obj in (
+                    ("scope_store.db_path", getattr(scope_store, "db_path", None)),
+                    ("candidate_store.db_path", getattr(candidate_store, "db_path", None)),
+                    ("source_registry.db_path", getattr(source_registry, "db_path", None) if source_registry is not None else None),
+                ):
+                    if isinstance(raw_obj, (str, os.PathLike)):
+                        enforce_protected_roots(raw_obj, protected_roots=protected_roots, label=label)
+                if source_registry is None:
+                    resolve_discovery_db_path(
+                        include_candidates_env=False,
+                        protected_roots=protected_roots,
+                    )
+            self.registry = source_registry or SourceRegistry()
+
         self.engine = engine or discovery_engine or DiscoveryEngineV2(
             candidate_store=candidate_store,
             source_registry=self.registry,
@@ -899,13 +1006,52 @@ def run_discovery(
     scope_id: str,
     db_path: Optional[str] = None,
     fetcher_funcs: Optional[Dict[str, Callable[[str], List[Dict[str, Any]]]]] = None,
+    *,
+    db_mode: Optional[Any] = None,
+    protected_roots: Optional[Any] = None,
 ) -> DiscoveryRun:
     """
     Public top-level service entrypoint to execute discovery by scope_id.
     """
-    from sales_engine.discovery_v2.db_path import resolve_discovery_db_path
-    resolved_db = resolve_discovery_db_path(db_path=db_path)
-    scope_store = DiscoveryScopeStore(db_path=resolved_db)
-    cand_store = CandidateStore(db_path=resolved_db)
-    runner = DiscoveryRunner(scope_store=scope_store, candidate_store=cand_store)
+    from sales_engine.discovery_v2.db_path import DiscoveryDbMode, resolve_discovery_db_path
+
+    effective_mode = DiscoveryDbMode.LEGACY_P3 if db_mode is None else db_mode
+    if not isinstance(effective_mode, DiscoveryDbMode):
+        raise TypeError(f"db_mode must be a DiscoveryDbMode or None, not {type(db_mode).__name__}")
+
+    centralized_modes = (
+        DiscoveryDbMode.CENTRALIZED_OPERATIONAL,
+        DiscoveryDbMode.CENTRALIZED_STRICT,
+        DiscoveryDbMode.CENTRALIZED_LEGACY,
+    )
+    if effective_mode in centralized_modes:
+        resolved_db = resolve_discovery_db_path(
+            db_path=db_path,
+            mode=effective_mode,
+            allow_memory=False,
+            protected_roots=protected_roots,
+        )
+        scope_store = DiscoveryScopeStore(db_path=resolved_db)
+        cand_store = CandidateStore(db_path=resolved_db)
+        registry = SourceRegistry(db_path=resolved_db)
+        runner = DiscoveryRunner(
+            scope_store=scope_store,
+            candidate_store=cand_store,
+            source_registry=registry,
+            db_mode=effective_mode,
+            protected_roots=protected_roots,
+        )
+    else:
+        resolved_db = resolve_discovery_db_path(
+            db_path=db_path,
+            mode=effective_mode,
+            protected_roots=protected_roots,
+        )
+        scope_store = DiscoveryScopeStore(db_path=resolved_db)
+        cand_store = CandidateStore(db_path=resolved_db)
+        runner = DiscoveryRunner(
+            scope_store=scope_store,
+            candidate_store=cand_store,
+            protected_roots=protected_roots,
+        )
     return runner.run(scope_id=scope_id, fetcher_funcs=fetcher_funcs)

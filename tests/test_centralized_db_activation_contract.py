@@ -446,21 +446,462 @@ def test_resolution_performs_no_sqlite_or_filesystem_writes_and_preserves_legacy
     assert inspect.signature(resolve_backend_db_path).parameters["mode"].default is BackendDbMode.LEGACY_P1
     assert inspect.signature(resolve_discovery_db_path).parameters["mode"].default is DiscoveryDbMode.LEGACY_P3
 
-    # Verify no production/application consumer file references CENTRALIZED_OPERATIONAL yet
-    consumer_files = [
-        _DEFAULT_REPO_ROOT / "backend" / "main.py",
+    # Verify non-Discovery consumers have not switched to CENTRALIZED_OPERATIONAL
+    non_discovery_consumers = [
         _DEFAULT_REPO_ROOT / "backend" / "operator_auth.py",
-        _DEFAULT_REPO_ROOT / "backend" / "sales_ui" / "router.py",
         _DEFAULT_REPO_ROOT / "backend" / "sales_inbox_api.py",
         _DEFAULT_REPO_ROOT / "backend" / "sales_analytics_api.py",
-        _DEFAULT_REPO_ROOT / "sales_engine" / "discovery_v2" / "run.py",
-        _DEFAULT_REPO_ROOT / "sales_engine" / "discovery_v2" / "scope.py",
         _DEFAULT_REPO_ROOT / "sales_engine" / "discovery_v2" / "source_registry.py",
         _DEFAULT_REPO_ROOT / "sales_engine" / "discovery_v2" / "bridges.py",
         _DEFAULT_REPO_ROOT / "sales_engine" / "candidates" / "backup_engine.py",
         _DEFAULT_REPO_ROOT / "scripts" / "run_mailbox_pilot.py",
         _DEFAULT_REPO_ROOT / "scripts" / "run_outbound_pilot.py",
     ]
-    for path in consumer_files:
+    for path in non_discovery_consumers:
         text = path.read_text(encoding="utf-8")
         assert "CENTRALIZED_OPERATIONAL" not in text, f"Unexpected consumer switch in {path}"
+
+
+def test_db_final_b2a_discovery_defaults_remain_legacy_and_opt_in_only() -> None:
+    """Discovery entry points preserve legacy defaults, with zero env activation flag or HTTP selector."""
+    import backend.main as main_mod
+    import backend.sales_ui.router as router_mod
+    from sales_engine.discovery_v2 import run as run_mod, scope as scope_mod
+
+    # 1. Existing default parameters remain legacy
+    sig_main = inspect.signature(main_mod.get_discovery_services)
+    assert sig_main.parameters["db_mode"].default is None
+    assert sig_main.parameters["db_path"].default is None
+
+    sig_console = inspect.signature(router_mod.get_console_services)
+    assert sig_console.parameters["db_mode"].default is BackendDbMode.LEGACY_P1
+
+    sig_cli = inspect.signature(run_mod.get_cli_services)
+    assert sig_cli.parameters["db_mode"].default is DiscoveryDbMode.LEGACY_P3
+
+    sig_runner = inspect.signature(scope_mod.DiscoveryRunner.__init__)
+    assert sig_runner.parameters["db_mode"].default is None
+
+    sig_run_disc = inspect.signature(scope_mod.run_discovery)
+    assert sig_run_disc.parameters["db_mode"].default is None
+
+    # 2. No call site in backend/ or discovery_v2/run.py activates CENTRALIZED_OPERATIONAL automatically
+    for p in (
+        _DEFAULT_REPO_ROOT / "backend" / "main.py",
+        _DEFAULT_REPO_ROOT / "backend" / "sales_ui" / "router.py",
+        _DEFAULT_REPO_ROOT / "sales_engine" / "discovery_v2" / "run.py",
+    ):
+        txt = p.read_text(encoding="utf-8")
+        assert "get_discovery_services(db_mode=" not in txt
+        assert "get_console_services(db_mode=" not in txt
+        assert "get_cli_services(db_path=args.db, db_mode=" not in txt
+        assert "SALESAI_ENABLE_CENTRALIZED_DB" not in txt
+        assert "CENTRALIZED_DB_ACTIVE" not in txt
+
+
+def test_db_final_b2a_centralized_cli_and_console_real_sqlite_propagation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Centralized CLI and Console factories propagate one canonical SQLite DB across all Discovery stores."""
+    import backend.sales_ui.router as router_mod
+    from sales_engine.discovery_v2 import run as run_mod, scope as scope_mod
+
+    fake_op_data = tmp_path / "Sales-AI" / "SalesAI" / "data"
+    target_db = (tmp_path / "isolated_centralized.db").resolve()
+    monkeypatch.setenv("SALES_OUTREACH_DB", str(target_db))
+    monkeypatch.setenv("SALESAI_DB_PATH", str(target_db))
+    monkeypatch.setenv("SALESAI_CANDIDATES_DB", str(target_db))
+
+    # 1. Real SQLite propagation in get_cli_services under CENTRALIZED_OPERATIONAL
+    cli_store, cli_reg, cli_clf, cli_eng, cli_bridge = run_mod.get_cli_services(
+        db_mode=DiscoveryDbMode.CENTRALIZED_OPERATIONAL,
+        protected_roots=[fake_op_data],
+    )
+    assert Path(cli_store.db_path).resolve() == target_db
+    assert Path(cli_reg.db_path).resolve() == target_db
+    assert Path(cli_clf.suppression_store.db_path).resolve() == target_db
+    assert cli_eng.store is cli_store
+    assert cli_eng.registry is cli_reg
+    assert cli_bridge.store is cli_store
+    assert cli_bridge.registry is cli_reg
+
+    # 2. Real SQLite propagation in get_console_services under CENTRALIZED_OPERATIONAL
+    svcs = router_mod.get_console_services(
+        db_mode=BackendDbMode.CENTRALIZED_OPERATIONAL,
+        protected_roots=[fake_op_data],
+    )
+    assert Path(svcs["cand_store"].db_path).resolve() == target_db
+    assert Path(svcs["registry"].db_path).resolve() == target_db
+    assert Path(svcs["classifier"].suppression_store.db_path).resolve() == target_db
+    assert Path(svcs["scope_store"].db_path).resolve() == target_db
+    assert Path(svcs["rev_store"].db_path).resolve() == target_db
+    assert Path(svcs["inbox_store"].db_path).resolve() == target_db
+    assert Path(svcs["analytics_store"].db_path).resolve() == target_db
+    assert Path(svcs["exclusion_store"].db_path).resolve() == target_db
+    assert svcs["discovery_runner"].registry is svcs["registry"]
+
+    # 3. Real run_discovery under CENTRALIZED_OPERATIONAL executes against single target DB
+    from sales_engine.discovery_v2.scope import DiscoveryScope
+
+    scope_obj = DiscoveryScope(
+        scope_id="scp_b2a_test",
+        scope_name="B2A Test Scope",
+        markets=["IT"],
+        discovery_modes=["company_first"],
+        source_ids=[],
+        max_results=5,
+        enabled=True,
+    )
+    svcs["scope_store"].save_scope(scope_obj)
+    run_rec = scope_mod.run_discovery(
+        scope_id="scp_b2a_test",
+        db_mode=DiscoveryDbMode.CENTRALIZED_OPERATIONAL,
+        protected_roots=[fake_op_data],
+    )
+    assert run_rec.status == "completed"
+
+
+def test_db_final_b2a_discovery_runner_injection_and_conflict_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DiscoveryRunner preserves explicit dependencies, prevents split SourceRegistry, and rejects conflicts."""
+    from unittest.mock import MagicMock
+    from sales_engine.discovery_v2 import scope as scope_mod
+
+    fake_op_data = tmp_path / "Sales-AI" / "SalesAI" / "data"
+    db_a = (tmp_path / "runner_a.db").resolve()
+    db_b = (tmp_path / "runner_b.db").resolve()
+
+    scope_a = MagicMock()
+    scope_a.db_path = str(db_a)
+    cand_a = MagicMock()
+    cand_a.db_path = str(db_a)
+    cand_b = MagicMock()
+    cand_b.db_path = str(db_b)
+
+    # 1. When source_registry=None under CENTRALIZED_OPERATIONAL, passes cand_a.db_path to SourceRegistry
+    with (
+        patch.object(scope_mod, "SourceRegistry") as mock_reg_cls,
+        patch.object(scope_mod, "DiscoveryEngineV2"),
+    ):
+        scope_mod.DiscoveryRunner(
+            scope_store=scope_a,
+            candidate_store=cand_a,
+            db_mode=DiscoveryDbMode.CENTRALIZED_OPERATIONAL,
+            protected_roots=[fake_op_data],
+        )
+        mock_reg_cls.assert_called_once_with(db_path=str(db_a))
+
+    # 2. Explicit injected SourceRegistry matching db_a is preserved without instantiating a new one
+    reg_a = MagicMock()
+    reg_a.db_path = str(db_a)
+    with (
+        patch.object(scope_mod, "SourceRegistry") as mock_reg_cls,
+        patch.object(scope_mod, "DiscoveryEngineV2"),
+    ):
+        runner = scope_mod.DiscoveryRunner(
+            scope_store=scope_a,
+            candidate_store=cand_a,
+            source_registry=reg_a,
+            db_mode=DiscoveryDbMode.CENTRALIZED_OPERATIONAL,
+            protected_roots=[fake_op_data],
+        )
+        assert runner.registry is reg_a
+        mock_reg_cls.assert_not_called()
+
+    # 3. Conflicting injected stores or :memory: fail closed under CENTRALIZED_OPERATIONAL
+    with pytest.raises(DatabaseConfigurationConflictError):
+        scope_mod.DiscoveryRunner(
+            scope_store=scope_a,
+            candidate_store=cand_b,
+            db_mode=DiscoveryDbMode.CENTRALIZED_OPERATIONAL,
+        )
+    reg_b = MagicMock()
+    reg_b.db_path = str(db_b)
+    with pytest.raises(DatabaseConfigurationConflictError):
+        scope_mod.DiscoveryRunner(
+            scope_store=scope_a,
+            candidate_store=cand_a,
+            source_registry=reg_b,
+            db_mode=DiscoveryDbMode.CENTRALIZED_OPERATIONAL,
+        )
+    cand_mem = MagicMock()
+    cand_mem.db_path = ":memory:"
+    with pytest.raises(DatabaseResolutionError):
+        scope_mod.DiscoveryRunner(
+            scope_store=scope_a,
+            candidate_store=cand_mem,
+            db_mode=DiscoveryDbMode.CENTRALIZED_OPERATIONAL,
+        )
+
+    # 4. Protected root enforced on injected stores
+    scope_op = MagicMock()
+    scope_op.db_path = str(fake_op_data / "sales_outreach.db")
+    cand_op = MagicMock()
+    cand_op.db_path = str(fake_op_data / "sales_outreach.db")
+    with pytest.raises(ProtectedDatabasePathError):
+        scope_mod.DiscoveryRunner(
+            scope_store=scope_op,
+            candidate_store=cand_op,
+            db_mode=DiscoveryDbMode.CENTRALIZED_OPERATIONAL,
+            protected_roots=[fake_op_data],
+        )
+
+
+def test_db_final_b2a_rejects_conflicts_and_protected_roots_before_store_init(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Conflicting env, explicit vs env conflict, and protected roots fail before any store constructor runs."""
+    import backend.main as main_mod
+    import backend.sales_ui.router as router_mod
+    from sales_engine.discovery_v2 import run as run_mod, scope as scope_mod
+
+    fake_op_data = tmp_path / "Sales-AI" / "SalesAI" / "data"
+    db_a = str((tmp_path / "conflict_a.db").resolve())
+    db_b = str((tmp_path / "conflict_b.db").resolve())
+
+    # Reset singleton cache safely for test isolation
+    saved_cache = (
+        main_mod._discovery_store_inst,
+        main_mod._discovery_registry_inst,
+        main_mod._discovery_classifier_inst,
+        main_mod._discovery_engine_inst,
+        main_mod._discovery_cache_key,
+    )
+    main_mod._discovery_store_inst = None
+    main_mod._discovery_registry_inst = None
+    main_mod._discovery_classifier_inst = None
+    main_mod._discovery_engine_inst = None
+    main_mod._discovery_cache_key = None
+
+    try:
+        # 1. Conflicting env vars
+        monkeypatch.setenv("SALES_OUTREACH_DB", db_a)
+        monkeypatch.setenv("SALESAI_DB_PATH", db_b)
+        monkeypatch.setenv("SALESAI_CANDIDATES_DB", db_a)
+
+        with (
+            patch.object(main_mod, "_CandidateStore", side_effect=AssertionError("must not init")) as m_c,
+            patch.object(main_mod, "_SourceRegistry", side_effect=AssertionError("must not init")) as m_r,
+            patch.object(router_mod, "CandidateStore", side_effect=AssertionError("must not init")),
+            patch.object(router_mod, "SourceRegistry", side_effect=AssertionError("must not init")),
+            patch.object(run_mod, "CandidateStore", side_effect=AssertionError("must not init")),
+            patch.object(run_mod, "SourceRegistry", side_effect=AssertionError("must not init")),
+            patch.object(scope_mod, "DiscoveryScopeStore", side_effect=AssertionError("must not init")),
+        ):
+            with pytest.raises(DatabaseConfigurationConflictError):
+                main_mod.get_discovery_services(db_mode=BackendDbMode.CENTRALIZED_OPERATIONAL, protected_roots=[fake_op_data])
+            with pytest.raises(DatabaseConfigurationConflictError):
+                router_mod.get_console_services(db_mode=BackendDbMode.CENTRALIZED_OPERATIONAL, protected_roots=[fake_op_data])
+            with pytest.raises(DatabaseConfigurationConflictError):
+                run_mod.get_cli_services(db_mode=DiscoveryDbMode.CENTRALIZED_OPERATIONAL, protected_roots=[fake_op_data])
+            with pytest.raises(DatabaseConfigurationConflictError):
+                scope_mod.run_discovery("scp_unused", db_mode=DiscoveryDbMode.CENTRALIZED_OPERATIONAL, protected_roots=[fake_op_data])
+            m_c.assert_not_called()
+            m_r.assert_not_called()
+
+        # 2. Explicit path disagreeing with consistent env
+        monkeypatch.setenv("SALES_OUTREACH_DB", db_a)
+        monkeypatch.setenv("SALESAI_DB_PATH", db_a)
+        monkeypatch.setenv("SALESAI_CANDIDATES_DB", db_a)
+        with (
+            patch.object(main_mod, "_CandidateStore", side_effect=AssertionError("must not init")),
+            patch.object(router_mod, "CandidateStore", side_effect=AssertionError("must not init")),
+            patch.object(run_mod, "CandidateStore", side_effect=AssertionError("must not init")),
+        ):
+            with pytest.raises(DatabaseConfigurationConflictError):
+                main_mod.get_discovery_services(db_path=db_b, db_mode=BackendDbMode.CENTRALIZED_OPERATIONAL, protected_roots=[fake_op_data])
+            with pytest.raises(DatabaseConfigurationConflictError):
+                router_mod.get_console_services(db_path=db_b, db_mode=BackendDbMode.CENTRALIZED_OPERATIONAL, protected_roots=[fake_op_data])
+            with pytest.raises(DatabaseConfigurationConflictError):
+                run_mod.get_cli_services(db_path=db_b, db_mode=DiscoveryDbMode.CENTRALIZED_OPERATIONAL, protected_roots=[fake_op_data])
+
+        # 3. Protected root rejection before store initialization
+        op_db = str(fake_op_data / "sales_outreach.db")
+        monkeypatch.setenv("SALES_OUTREACH_DB", op_db)
+        monkeypatch.setenv("SALESAI_DB_PATH", op_db)
+        monkeypatch.setenv("SALESAI_CANDIDATES_DB", op_db)
+        with (
+            patch.object(main_mod, "_CandidateStore", side_effect=AssertionError("must not init")),
+            patch.object(router_mod, "CandidateStore", side_effect=AssertionError("must not init")),
+            patch.object(run_mod, "CandidateStore", side_effect=AssertionError("must not init")),
+        ):
+            with pytest.raises(ProtectedDatabasePathError):
+                main_mod.get_discovery_services(db_mode=BackendDbMode.CENTRALIZED_OPERATIONAL, protected_roots=[fake_op_data])
+            with pytest.raises(ProtectedDatabasePathError):
+                router_mod.get_console_services(db_mode=BackendDbMode.CENTRALIZED_OPERATIONAL, protected_roots=[fake_op_data])
+            with pytest.raises(ProtectedDatabasePathError):
+                run_mod.get_cli_services(db_mode=DiscoveryDbMode.CENTRALIZED_OPERATIONAL, protected_roots=[fake_op_data])
+    finally:
+        (
+            main_mod._discovery_store_inst,
+            main_mod._discovery_registry_inst,
+            main_mod._discovery_classifier_inst,
+            main_mod._discovery_engine_inst,
+            main_mod._discovery_cache_key,
+        ) = saved_cache
+
+def test_db_final_b2a_discovery_singleton_cache_reuse_rebind_and_failure_atomicity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Discovery singleton cache shares one path, reuses equivalent spellings, blocks rebind, and avoids partial state."""
+    from unittest.mock import MagicMock
+    import backend.main as main_mod
+
+    fake_op_data = tmp_path / "Sales-AI" / "SalesAI" / "data"
+    db_one = (tmp_path / "singleton_one.db").resolve()
+    db_two = (tmp_path / "singleton_two.db").resolve()
+
+    saved_cache = (
+        main_mod._discovery_store_inst,
+        main_mod._discovery_registry_inst,
+        main_mod._discovery_classifier_inst,
+        main_mod._discovery_engine_inst,
+        main_mod._discovery_cache_key,
+    )
+    main_mod._discovery_store_inst = None
+    main_mod._discovery_registry_inst = None
+    main_mod._discovery_classifier_inst = None
+    main_mod._discovery_engine_inst = None
+    main_mod._discovery_cache_key = None
+
+    try:
+        monkeypatch.setenv("SALES_OUTREACH_DB", str(db_one))
+        monkeypatch.setenv("SALESAI_DB_PATH", str(db_one))
+        monkeypatch.setenv("SALESAI_CANDIDATES_DB", str(db_one))
+
+        # 1. Failed mid-init leaves cache empty and allows recovery
+        fake_store = MagicMock()
+        fake_store.db_path = str(db_one)
+        with (
+            patch.object(main_mod, "_CandidateStore", return_value=fake_store),
+            patch.object(main_mod, "_SourceRegistry", side_effect=RuntimeError("registry init error")),
+        ):
+            with pytest.raises(RuntimeError, match="registry init error"):
+                main_mod.get_discovery_services(
+                    db_mode=BackendDbMode.CENTRALIZED_OPERATIONAL,
+                    protected_roots=[fake_op_data],
+                )
+        assert main_mod._discovery_store_inst is None
+        assert main_mod._discovery_registry_inst is None
+        assert main_mod._discovery_classifier_inst is None
+        assert main_mod._discovery_engine_inst is None
+        assert main_mod._discovery_cache_key is None
+
+        # 2. Successful init passes same path to CandidateStore, SourceRegistry, Phase9AuthorityBridge
+        with patch("sales_engine.discovery_v2.bridges.Phase9AuthorityBridge") as mock_bridge:
+            bundle1 = main_mod.get_discovery_services(
+                db_mode=BackendDbMode.CENTRALIZED_OPERATIONAL,
+                protected_roots=[fake_op_data],
+            )
+            store1, reg1, clf1, eng1 = bundle1
+            assert Path(store1.db_path).resolve() == db_one
+            assert Path(reg1.db_path).resolve() == db_one
+            mock_bridge.assert_called_once_with(db_path=str(db_one))
+            assert eng1.store is store1
+            assert eng1.registry is reg1
+
+        # 3. Equivalent normalized path spelling reuses existing singleton bundle
+        alt_one = str(db_one).replace("\\", "/")
+        if os.name == "nt":
+            alt_one = alt_one.lower()
+        monkeypatch.setenv("SALES_OUTREACH_DB", alt_one)
+        monkeypatch.setenv("SALESAI_DB_PATH", alt_one)
+        monkeypatch.setenv("SALESAI_CANDIDATES_DB", alt_one)
+        bundle2 = main_mod.get_discovery_services(
+            db_mode=BackendDbMode.CENTRALIZED_OPERATIONAL,
+            protected_roots=[fake_op_data],
+        )
+        assert bundle2 == bundle1
+
+        # 4. Rebind to different mode (legacy default) or different DB path fails closed
+        with pytest.raises(DatabaseConfigurationConflictError):
+            main_mod.get_discovery_services()
+
+        monkeypatch.setenv("SALES_OUTREACH_DB", str(db_two))
+        monkeypatch.setenv("SALESAI_DB_PATH", str(db_two))
+        monkeypatch.setenv("SALESAI_CANDIDATES_DB", str(db_two))
+        with pytest.raises(DatabaseConfigurationConflictError):
+            main_mod.get_discovery_services(
+                db_mode=BackendDbMode.CENTRALIZED_OPERATIONAL,
+                protected_roots=[fake_op_data],
+            )
+    finally:
+        (
+            main_mod._discovery_store_inst,
+            main_mod._discovery_registry_inst,
+            main_mod._discovery_classifier_inst,
+            main_mod._discovery_engine_inst,
+            main_mod._discovery_cache_key,
+        ) = saved_cache
+
+
+def test_db_final_b2a_relative_injected_store_and_unsupported_param_combinations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Relative injected paths anchor to cwd (not repo_root), and unsupported combinations fail closed."""
+    from unittest.mock import MagicMock
+    import backend.main as main_mod
+    import backend.sales_ui.router as router_mod
+    from sales_engine.discovery_v2 import run as run_mod, scope as scope_mod
+
+    other_cwd = tmp_path / "custom_cwd"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+    fake_op_data = tmp_path / "Sales-AI" / "SalesAI" / "data"
+
+    # 1. DiscoveryRunner resolves relative injected path against cwd (matching SQLite), not repo_root
+    rel_scope = MagicMock()
+    rel_scope.db_path = "rel_injected.db"
+    rel_cand = MagicMock()
+    rel_cand.db_path = "rel_injected.db"
+    expected_cwd_db = str((other_cwd / "rel_injected.db").resolve())
+
+    with (
+        patch.object(scope_mod, "SourceRegistry") as mock_reg_cls,
+        patch.object(scope_mod, "DiscoveryEngineV2"),
+    ):
+        scope_mod.DiscoveryRunner(
+            scope_store=rel_scope,
+            candidate_store=rel_cand,
+            db_mode=DiscoveryDbMode.CENTRALIZED_OPERATIONAL,
+            protected_roots=[fake_op_data],
+        )
+        mock_reg_cls.assert_called_once_with(db_path=expected_cwd_db)
+
+    # Under CENTRALIZED_STRICT, relative injected paths are rejected
+    with pytest.raises(DatabaseResolutionError):
+        scope_mod.DiscoveryRunner(
+            scope_store=rel_scope,
+            candidate_store=rel_cand,
+            db_mode=DiscoveryDbMode.CENTRALIZED_STRICT,
+        )
+
+    # 2. Legacy get_cli_services and DiscoveryRunner still enforce protected_roots on default SourceRegistry
+    op_db = str(fake_op_data / "sales_outreach.db")
+    safe_db = str((tmp_path / "safe_store.db").resolve())
+    monkeypatch.setenv("SALESAI_DB_PATH", op_db)
+    with patch.object(run_mod, "SourceRegistry", side_effect=AssertionError("must not init")):
+        with pytest.raises(ProtectedDatabasePathError):
+            run_mod.get_cli_services(db_path=safe_db, protected_roots=[fake_op_data])
+    safe_scope = MagicMock()
+    safe_scope.db_path = safe_db
+    safe_cand = MagicMock()
+    safe_cand.db_path = safe_db
+    with patch.object(scope_mod, "SourceRegistry", side_effect=AssertionError("must not init")):
+        with pytest.raises(ProtectedDatabasePathError):
+            scope_mod.DiscoveryRunner(
+                scope_store=safe_scope,
+                candidate_store=safe_cand,
+                protected_roots=[fake_op_data],
+            )
+
+    # 3. Unsupported db_mode or explicit db_path with legacy mode fails closed
+    with pytest.raises(ValueError):
+        main_mod.get_discovery_services(db_mode=BackendDbMode.LEGACY_P1)
+    with pytest.raises(ValueError):
+        main_mod.get_discovery_services(db_path=safe_db)
+    with pytest.raises(ValueError):
+        router_mod.get_console_services(db_mode=BackendDbMode.LEGACY_P4)
+    with pytest.raises(ValueError):
+        router_mod.get_console_services(db_path=safe_db)

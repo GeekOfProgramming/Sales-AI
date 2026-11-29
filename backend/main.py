@@ -714,7 +714,7 @@ _discovery_store_inst: Optional[_CandidateStore] = None
 _discovery_registry_inst: Optional[_SourceRegistry] = None
 _discovery_classifier_inst: Optional[_CompanyClassifier] = None
 _discovery_engine_inst: Optional[_DiscoveryEngineV2] = None
-_discovery_cache_key: Optional[Tuple[str, str]] = None
+_discovery_cache_key: Optional[Tuple[str, str, str]] = None
 _discovery_cache_lock = threading.Lock()
 
 
@@ -746,20 +746,65 @@ def _normalize_discovery_cache_target(raw_path: str) -> str:
     return cache_key
 
 
-def get_discovery_services():
+def get_discovery_services(
+    *,
+    db_path: Optional[object] = None,
+    db_mode: Optional[object] = None,
+    protected_roots: Optional[object] = None,
+):
     global _discovery_store_inst, _discovery_registry_inst, _discovery_classifier_inst, _discovery_engine_inst, _discovery_cache_key
     from backend.db_path import BackendDbMode, resolve_backend_db_path
     from sales_engine.db_resolver import DatabaseConfigurationConflictError
     from sales_engine.discovery_v2.bridges import Phase9AuthorityBridge
     from sales_engine.discovery_v2.db_path import resolve_discovery_db_path
 
+    if db_mode is not None and not isinstance(db_mode, BackendDbMode):
+        raise TypeError(f"db_mode must be a BackendDbMode or None, not {type(db_mode).__name__}")
+
+    centralized_modes = (
+        BackendDbMode.CENTRALIZED_OPERATIONAL,
+        BackendDbMode.CENTRALIZED_STRICT,
+        BackendDbMode.CENTRALIZED_LEGACY,
+    )
+    if db_mode is not None and db_mode not in centralized_modes and db_mode is not BackendDbMode.LEGACY_P3:
+        raise ValueError(
+            f"Unsupported db_mode {db_mode!r} for get_discovery_services; "
+            "use None/LEGACY_P3 or a centralized BackendDbMode."
+        )
+    if db_path is not None and db_mode not in centralized_modes:
+        raise ValueError(
+            "Explicit db_path in get_discovery_services requires a centralized db_mode "
+            "(CENTRALIZED_OPERATIONAL, CENTRALIZED_STRICT, or CENTRALIZED_LEGACY)."
+        )
+
     with _discovery_cache_lock:
-        # Resolve and validate both targets before opening SQLite or updating cache
-        raw_store_db = resolve_backend_db_path(mode=BackendDbMode.LEGACY_P3, allow_memory=True)
-        raw_registry_db = resolve_discovery_db_path(include_candidates_env=False, allow_memory=True)
-        store_db, store_key = _prepare_discovery_cache_target(raw_store_db)
-        registry_db, registry_key = _prepare_discovery_cache_target(raw_registry_db)
-        current_key = (store_key, registry_key)
+        # Resolve and validate targets before opening SQLite or updating cache
+        if db_mode in centralized_modes:
+            resolved_db = resolve_backend_db_path(
+                db_path,
+                mode=db_mode,
+                allow_memory=False,
+                protected_roots=protected_roots,
+            )
+            store_db, store_key = _prepare_discovery_cache_target(resolved_db)
+            registry_db, registry_key = store_db, store_key
+            mode_token = db_mode.value
+        else:
+            raw_store_db = resolve_backend_db_path(
+                mode=BackendDbMode.LEGACY_P3,
+                allow_memory=True,
+                protected_roots=protected_roots,
+            )
+            raw_registry_db = resolve_discovery_db_path(
+                include_candidates_env=False,
+                allow_memory=True,
+                protected_roots=protected_roots,
+            )
+            store_db, store_key = _prepare_discovery_cache_target(raw_store_db)
+            registry_db, registry_key = _prepare_discovery_cache_target(raw_registry_db)
+            mode_token = "legacy_split" if db_mode is None else db_mode.value
+
+        current_key = (mode_token, store_key, registry_key)
 
         if _discovery_cache_key is not None:
             if current_key != _discovery_cache_key:
