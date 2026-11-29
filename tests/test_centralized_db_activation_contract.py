@@ -446,13 +446,12 @@ def test_resolution_performs_no_sqlite_or_filesystem_writes_and_preserves_legacy
     assert inspect.signature(resolve_backend_db_path).parameters["mode"].default is BackendDbMode.LEGACY_P1
     assert inspect.signature(resolve_discovery_db_path).parameters["mode"].default is DiscoveryDbMode.LEGACY_P3
 
-    # Verify remaining unmigrated consumers (repositories & operational CLI scripts) have not switched
+    # Verify remaining unmigrated consumers have not switched to CENTRALIZED_OPERATIONAL
     unmigrated_consumers = [
         _DEFAULT_REPO_ROOT / "sales_engine" / "discovery_v2" / "source_registry.py",
         _DEFAULT_REPO_ROOT / "sales_engine" / "discovery_v2" / "bridges.py",
         _DEFAULT_REPO_ROOT / "sales_engine" / "candidates" / "backup_engine.py",
-        _DEFAULT_REPO_ROOT / "scripts" / "run_mailbox_pilot.py",
-        _DEFAULT_REPO_ROOT / "scripts" / "run_outbound_pilot.py",
+        _DEFAULT_REPO_ROOT / "sales_engine" / "candidates" / "classifier.py",
     ]
     for path in unmigrated_consumers:
         text = path.read_text(encoding="utf-8")
@@ -902,3 +901,33 @@ def test_db_final_b2a_relative_injected_store_and_unsupported_param_combinations
         router_mod.get_console_services(db_mode=BackendDbMode.LEGACY_P4)
     with pytest.raises(ValueError):
         router_mod.get_console_services(db_path=safe_db)
+
+
+def test_db_final_b4a_operational_cli_defaults_remain_legacy_and_opt_in_only() -> None:
+    """B4A operational CLI entry points preserve legacy defaults with zero env activation flag."""
+    from scripts import (
+        migrate_outbound_queue,
+        run_mailbox_pilot,
+        run_outbound_pilot,
+        setup_operators,
+    )
+
+    assert inspect.signature(run_mailbox_pilot.MailboxPilotRunner.__init__).parameters["db_mode"].default is None
+    assert inspect.signature(run_mailbox_pilot.main).parameters["db_mode"].default is None
+    assert inspect.signature(run_outbound_pilot.resolve_outbound_db_path).parameters["db_mode"].default is None
+    assert inspect.signature(run_outbound_pilot.main).parameters["db_mode"].default is None
+    assert inspect.signature(migrate_outbound_queue.resolve_migration_db_path).parameters["db_mode"].default is None
+    assert inspect.signature(migrate_outbound_queue.run_migration).parameters["db_mode"].default is None
+    assert inspect.signature(migrate_outbound_queue.main).parameters["db_mode"].default is None
+    assert inspect.signature(setup_operators.get_setup_auth_service).parameters["db_mode"].default is None
+    assert inspect.signature(setup_operators.main).parameters["db_mode"].default is None
+
+    for rel_path in (
+        "scripts/run_mailbox_pilot.py",
+        "scripts/run_outbound_pilot.py",
+        "scripts/migrate_outbound_queue.py",
+        "scripts/setup_operators.py",
+    ):
+        txt = (_DEFAULT_REPO_ROOT / rel_path).read_text(encoding="utf-8")
+        assert "SALESAI_DB_RESOLUTION_MODE" not in txt
+        assert "CENTRALIZED_DB_ENABLED" not in txt

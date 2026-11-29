@@ -11,13 +11,56 @@ from __future__ import annotations
 import getpass
 import os
 import sys
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Optional, Union
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from backend.db_path import BackendDbMode
 from backend.operator_auth import get_auth_service, OperatorUser
+from sales_engine.db_resolver import ResolutionPolicy
+
+
+def _resolve_auth_backend_mode(
+    db_mode: Optional[Union[ResolutionPolicy, BackendDbMode]],
+) -> Optional[BackendDbMode]:
+    if db_mode is None:
+        return None
+    if isinstance(db_mode, BackendDbMode):
+        return db_mode
+    if isinstance(db_mode, ResolutionPolicy):
+        mapping = {
+            ResolutionPolicy.CENTRALIZED_OPERATIONAL: BackendDbMode.CENTRALIZED_OPERATIONAL,
+            ResolutionPolicy.STRICT_EXPLICIT: BackendDbMode.CENTRALIZED_STRICT,
+            ResolutionPolicy.LEGACY_COMPATIBLE: BackendDbMode.CENTRALIZED_LEGACY,
+        }
+        if db_mode not in mapping:
+            raise ValueError(f"Unsupported ResolutionPolicy for operator setup: {db_mode!r}")
+        return mapping[db_mode]
+    raise TypeError(
+        f"db_mode must be a ResolutionPolicy, BackendDbMode, or None, not {type(db_mode).__name__}"
+    )
+
+
+def get_setup_auth_service(
+    db_path: Optional[Union[str, os.PathLike[str]]] = None,
+    *,
+    db_mode: Optional[Union[ResolutionPolicy, BackendDbMode]] = None,
+    protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+):
+    """
+    Obtain OperatorAuthService through backend.operator_auth.get_auth_service
+    preserving existing singleton mode and cache guards.
+    """
+    backend_mode = _resolve_auth_backend_mode(db_mode)
+    return get_auth_service(
+        db_path=db_path,
+        db_mode=backend_mode,
+        protected_roots=protected_roots,
+    )
 
 
 def prompt_password(prompt_text: str = "Enter password: ") -> str:
@@ -34,9 +77,18 @@ def prompt_password(prompt_text: str = "Enter password: ") -> str:
         return p1
 
 
-def cmd_init_admin():
+def cmd_init_admin(
+    *,
+    db_path: Optional[Union[str, os.PathLike[str]]] = None,
+    db_mode: Optional[Union[ResolutionPolicy, BackendDbMode]] = None,
+    protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+):
     """Initializes the primary administrator account if no users exist."""
-    svc = get_auth_service()
+    svc = get_setup_auth_service(
+        db_path=db_path,
+        db_mode=db_mode,
+        protected_roots=protected_roots,
+    )
     count = svc.get_user_count()
     if count > 0:
         print(f"[INFO] System already has {count} user account(s) registered.")
@@ -77,9 +129,18 @@ def cmd_init_admin():
         return 1
 
 
-def cmd_create_user():
+def cmd_create_user(
+    *,
+    db_path: Optional[Union[str, os.PathLike[str]]] = None,
+    db_mode: Optional[Union[ResolutionPolicy, BackendDbMode]] = None,
+    protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+):
     """Creates a new operator or admin user account."""
-    svc = get_auth_service()
+    svc = get_setup_auth_service(
+        db_path=db_path,
+        db_mode=db_mode,
+        protected_roots=protected_roots,
+    )
     print("=" * 70)
     print("Sales-AI User Account Creation")
     print("=" * 70)
@@ -119,9 +180,18 @@ def cmd_create_user():
         return 1
 
 
-def cmd_list_users():
+def cmd_list_users(
+    *,
+    db_path: Optional[Union[str, os.PathLike[str]]] = None,
+    db_mode: Optional[Union[ResolutionPolicy, BackendDbMode]] = None,
+    protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+):
     """Lists all registered operator and admin accounts."""
-    svc = get_auth_service()
+    svc = get_setup_auth_service(
+        db_path=db_path,
+        db_mode=db_mode,
+        protected_roots=protected_roots,
+    )
     users = svc.list_users()
     print("\n" + "=" * 70)
     print(f"Sales-AI Registered Accounts ({len(users)})")
@@ -142,14 +212,32 @@ def cmd_list_users():
     return 0
 
 
-def cmd_deactivate_user(username: Optional[str] = None):
+def cmd_deactivate_user(
+    username: Optional[str] = None,
+    *,
+    db_path: Optional[Union[str, os.PathLike[str]]] = None,
+    db_mode: Optional[Union[ResolutionPolicy, BackendDbMode]] = None,
+    protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+):
     """Deactivates a user account and revokes all active sessions."""
+    svc = None
+    if db_mode is not None or protected_roots is not None:
+        svc = get_setup_auth_service(
+            db_path=db_path,
+            db_mode=db_mode,
+            protected_roots=protected_roots,
+        )
     if not username:
         username = input("Username to deactivate: ").strip()
     if not username:
         print("[ERROR] Username required.")
         return 1
-    svc = get_auth_service()
+    if svc is None:
+        svc = get_setup_auth_service(
+            db_path=db_path,
+            db_mode=db_mode,
+            protected_roots=protected_roots,
+        )
     try:
         ok = svc.set_user_active(username, is_active=False)
         if ok:
@@ -163,14 +251,32 @@ def cmd_deactivate_user(username: Optional[str] = None):
         return 1
 
 
-def cmd_activate_user(username: Optional[str] = None):
+def cmd_activate_user(
+    username: Optional[str] = None,
+    *,
+    db_path: Optional[Union[str, os.PathLike[str]]] = None,
+    db_mode: Optional[Union[ResolutionPolicy, BackendDbMode]] = None,
+    protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+):
     """Activates a user account."""
+    svc = None
+    if db_mode is not None or protected_roots is not None:
+        svc = get_setup_auth_service(
+            db_path=db_path,
+            db_mode=db_mode,
+            protected_roots=protected_roots,
+        )
     if not username:
         username = input("Username to activate: ").strip()
     if not username:
         print("[ERROR] Username required.")
         return 1
-    svc = get_auth_service()
+    if svc is None:
+        svc = get_setup_auth_service(
+            db_path=db_path,
+            db_mode=db_mode,
+            protected_roots=protected_roots,
+        )
     try:
         ok = svc.set_user_active(username, is_active=True)
         if ok:
@@ -184,8 +290,20 @@ def cmd_activate_user(username: Optional[str] = None):
         return 1
 
 
-def main():
-    if len(sys.argv) < 2:
+def main(
+    argv: Optional[Sequence[str]] = None,
+    *,
+    db_path: Optional[Union[str, os.PathLike[str]]] = None,
+    db_mode: Optional[Union[ResolutionPolicy, BackendDbMode]] = None,
+    protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+):
+    args_list = list(sys.argv[1:]) if argv is None else list(argv)
+    auth_kwargs = {
+        "db_path": db_path,
+        "db_mode": db_mode,
+        "protected_roots": protected_roots,
+    }
+    if not args_list:
         # Default interactive choice
         print("Sales-AI User Management CLI (SEC-01)")
         print("Commands:")
@@ -196,31 +314,31 @@ def main():
         print("  5. activate-user   - Activate an operator account")
         choice = input("\nEnter choice (1/2/3/4/5) or command: ").strip()
         if choice in ("1", "init-admin"):
-            sys.exit(cmd_init_admin())
+            sys.exit(cmd_init_admin(**auth_kwargs))
         elif choice in ("2", "create-user"):
-            sys.exit(cmd_create_user())
+            sys.exit(cmd_create_user(**auth_kwargs))
         elif choice in ("3", "list-users"):
-            sys.exit(cmd_list_users())
+            sys.exit(cmd_list_users(**auth_kwargs))
         elif choice in ("4", "deactivate-user"):
-            sys.exit(cmd_deactivate_user())
+            sys.exit(cmd_deactivate_user(**auth_kwargs))
         elif choice in ("5", "activate-user"):
-            sys.exit(cmd_activate_user())
+            sys.exit(cmd_activate_user(**auth_kwargs))
         else:
             print("Invalid choice.")
             sys.exit(1)
 
-    cmd = sys.argv[1].lower()
-    arg_val = sys.argv[2] if len(sys.argv) > 2 else None
+    cmd = args_list[0].lower()
+    arg_val = args_list[1] if len(args_list) > 1 else None
     if cmd in ("init-admin", "init"):
-        sys.exit(cmd_init_admin())
+        sys.exit(cmd_init_admin(**auth_kwargs))
     elif cmd in ("create-user", "add-user"):
-        sys.exit(cmd_create_user())
+        sys.exit(cmd_create_user(**auth_kwargs))
     elif cmd in ("list-users", "list"):
-        sys.exit(cmd_list_users())
+        sys.exit(cmd_list_users(**auth_kwargs))
     elif cmd in ("deactivate-user", "deactivate"):
-        sys.exit(cmd_deactivate_user(arg_val))
+        sys.exit(cmd_deactivate_user(arg_val, **auth_kwargs))
     elif cmd in ("activate-user", "activate"):
-        sys.exit(cmd_activate_user(arg_val))
+        sys.exit(cmd_activate_user(arg_val, **auth_kwargs))
     else:
         print(f"Unknown command: {cmd}")
         print("Usage: python scripts/setup_operators.py [init-admin | create-user | list-users | deactivate-user | activate-user]")

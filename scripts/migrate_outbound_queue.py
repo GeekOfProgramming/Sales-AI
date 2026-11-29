@@ -29,12 +29,25 @@ import sys
 import sqlite3
 import argparse
 import logging
-from typing import Dict, Any, List
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Dict, Any, List, Optional, Union
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from sales_engine.db_resolver import (
+    DatabaseResolutionError,
+    ResolutionPolicy,
+    enforce_protected_roots,
+    resolve_database_path,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("migrate_outbound_queue")
 
-DEFAULT_DB_PATH = os.getenv("SALES_OUTREACH_DB", "data/sales_outreach.db")
+DEFAULT_DB_PATH = "data/sales_outreach.db"
 
 REQUIRED_DRAFT_COLUMNS = [
     ("scheduled_local_date", "TEXT"),
@@ -61,8 +74,103 @@ REQUIRED_OUTBOUND_JOB_COLUMNS = [
 ]
 
 
-def run_migration(db_path: str, dry_run: bool = False) -> Dict[str, Any]:
-    abs_path = os.path.abspath(db_path)
+def resolve_migration_db_path(
+    db_path: Optional[Union[str, os.PathLike[str]]] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    db_mode: Optional[ResolutionPolicy] = None,
+    protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+) -> str:
+    """
+    Resolve the migration SQLite database path at call time without opening SQLite.
+
+    - When ``db_mode`` is ``None`` (legacy default): explicit ``db_path`` >
+      ``SALES_OUTREACH_DB`` (evaluated at call time) > ``DEFAULT_DB_PATH``
+      (``"data/sales_outreach.db"``). Rejects empty, whitespace-only, and
+      ``:memory:`` paths before filesystem normalization or SQLite access.
+    - When ``db_mode`` is a ``ResolutionPolicy``: delegates directly to
+      ``resolve_database_path(..., policy=db_mode, allow_memory=False)``.
+    """
+    if db_mode is not None and not isinstance(db_mode, ResolutionPolicy):
+        raise TypeError(f"db_mode must be a ResolutionPolicy or None, not {type(db_mode).__name__}")
+
+    if db_mode is not None:
+        resolved = resolve_database_path(
+            db_path,
+            policy=db_mode,
+            env=env,
+            allow_memory=False,
+            repo_root=REPO_ROOT,
+            protected_roots=protected_roots,
+        )
+        return str(resolved)
+
+    if db_path is not None:
+        if isinstance(db_path, (bytes, bytearray)):
+            raise TypeError(f"db_path must be str or PathLike[str], not {type(db_path).__name__}")
+        raw_explicit = os.fspath(db_path)
+        if not isinstance(raw_explicit, str) or not raw_explicit or not raw_explicit.strip():
+            raise DatabaseResolutionError(
+                "Explicit migration --db-path cannot be empty or whitespace-only."
+            )
+        if raw_explicit.strip().lower() == ":memory:":
+            raise DatabaseResolutionError(
+                "Explicit migration --db-path cannot be ':memory:'."
+            )
+        if protected_roots is not None:
+            enforce_protected_roots(
+                raw_explicit,
+                protected_roots=protected_roots,
+                label="db_path",
+            )
+        return raw_explicit
+
+    env_map = os.environ if env is None else env
+    val = env_map.get("SALES_OUTREACH_DB")
+    if val is None and os.name == "nt":
+        for k, v in env_map.items():
+            if isinstance(k, str) and k.upper() == "SALES_OUTREACH_DB":
+                val = v
+                break
+    if val is not None:
+        if not isinstance(val, str) or not val or not val.strip():
+            raise DatabaseResolutionError(
+                "Configured migration environment variable 'SALES_OUTREACH_DB' cannot be empty or whitespace-only."
+            )
+        if val.strip().lower() == ":memory:":
+            raise DatabaseResolutionError(
+                "Configured migration environment variable 'SALES_OUTREACH_DB' cannot be ':memory:'."
+            )
+        if protected_roots is not None:
+            enforce_protected_roots(
+                val,
+                protected_roots=protected_roots,
+                label="env[SALES_OUTREACH_DB]",
+            )
+        return val
+
+    if protected_roots is not None:
+        enforce_protected_roots(
+            DEFAULT_DB_PATH,
+            protected_roots=protected_roots,
+            label="default_fallback",
+        )
+    return DEFAULT_DB_PATH
+
+
+def run_migration(
+    db_path: Optional[Union[str, os.PathLike[str]]] = None,
+    dry_run: bool = False,
+    *,
+    db_mode: Optional[ResolutionPolicy] = None,
+    protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+) -> Dict[str, Any]:
+    resolved_path = resolve_migration_db_path(
+        db_path=db_path,
+        db_mode=db_mode,
+        protected_roots=protected_roots,
+    )
+    abs_path = resolved_path if db_mode is not None else os.path.abspath(resolved_path)
     if not os.path.exists(abs_path):
         raise FileNotFoundError(f"Target database file does not exist: {abs_path}")
 
@@ -285,13 +393,27 @@ def run_migration(db_path: str, dry_run: bool = False) -> Dict[str, Any]:
         conn.close()
 
 
-def main():
+def main(
+    argv: Optional[Sequence[str]] = None,
+    *,
+    db_mode: Optional[ResolutionPolicy] = None,
+    protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+):
     parser = argparse.ArgumentParser(description="Migrate Sales-AI database for outbound queue and email scheduling.")
-    parser.add_argument("--db-path", default=DEFAULT_DB_PATH, help="Path to SQLite database (default: data/sales_outreach.db)")
+    parser.add_argument(
+        "--db-path",
+        default=None,
+        help="Path to SQLite database (default: SALES_OUTREACH_DB or data/sales_outreach.db)",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Inspect and report required changes without applying them.")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
-    result = run_migration(args.db_path, dry_run=args.dry_run)
+    result = run_migration(
+        args.db_path,
+        dry_run=args.dry_run,
+        db_mode=db_mode,
+        protected_roots=protected_roots,
+    )
     print("\n--- Migration Preflight Report ---")
     print(f"Target DB: {result['db_path']}")
     print(f"Dry Run: {result['dry_run']}")

@@ -27,9 +27,10 @@ import json
 import logging
 import os
 import sys
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 # Ensure repository root is on sys.path
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -59,7 +60,12 @@ from sales_engine.candidates.backup_engine import (
     verify_sqlite_backup_integrity,
     verify_restore_in_disposable_clone,
 )
-from sales_engine.db_resolver import DatabaseResolutionError
+from sales_engine.db_resolver import (
+    DatabaseResolutionError,
+    ResolutionPolicy,
+    enforce_protected_roots,
+    resolve_database_path,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -172,6 +178,81 @@ HISTORICAL_BACKFILL_ALLOWED_ACCOUNTS: List[str] = [
 MAX_HISTORICAL_BATCH_LIMIT = 50
 
 
+def resolve_mailbox_pilot_db_path(
+    db_path: Optional[Union[str, os.PathLike[str]]] = None,
+    *,
+    db_mode: Optional[ResolutionPolicy] = None,
+    env: Optional[Mapping[str, str]] = None,
+    protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+) -> str:
+    """
+    Resolve the SQLite database path for MailboxPilotRunner without opening SQLite.
+
+    - When ``db_mode`` is ``None`` (legacy default): explicit non-empty ``db_path`` wins;
+      ``None`` delegates to ``resolve_configured_db_path()`` (P-1 precedence anchored to
+      REPO_ROOT). Empty string (``""``) and whitespace-only explicit paths fail closed
+      rather than silently falling back to ambient environment configuration.
+    - When ``db_mode`` is a ``ResolutionPolicy``: delegates directly to
+      ``resolve_database_path(..., policy=db_mode, allow_memory=False)``.
+    """
+    if db_mode is not None and not isinstance(db_mode, ResolutionPolicy):
+        raise TypeError(f"db_mode must be a ResolutionPolicy or None, not {type(db_mode).__name__}")
+
+    if db_mode is not None:
+        resolved = resolve_database_path(
+            db_path,
+            policy=db_mode,
+            env=env,
+            allow_memory=False,
+            repo_root=REPO_ROOT,
+            protected_roots=protected_roots,
+        )
+        return str(resolved)
+
+    if db_path is not None:
+        if isinstance(db_path, (bytes, bytearray)):
+            raise TypeError(f"db_path must be str or PathLike[str], not {type(db_path).__name__}")
+        raw_db = os.fspath(db_path)
+        if not isinstance(raw_db, str):
+            raise TypeError(f"db_path os.fspath() must return str, not {type(raw_db).__name__}")
+        if not raw_db or not raw_db.strip():
+            raise DatabaseResolutionError(
+                "MailboxPilotRunner db_path cannot be empty or whitespace-only."
+            )
+        if raw_db.strip().lower() == ":memory:":
+            raise DatabaseResolutionError(
+                "MailboxPilotRunner db_path cannot be ':memory:'."
+            )
+        if protected_roots is not None:
+            enforce_protected_roots(
+                raw_db,
+                protected_roots=protected_roots,
+                label="db_path",
+            )
+        return raw_db
+
+    if env is not None:
+        resolved_env = resolve_database_path(
+            None,
+            policy=ResolutionPolicy.LEGACY_COMPATIBLE,
+            env=env,
+            allow_memory=False,
+            repo_root=REPO_ROOT,
+            relative_to_repo_root=True,
+            protected_roots=protected_roots,
+        )
+        return str(resolved_env)
+
+    resolved_default = resolve_configured_db_path()
+    if protected_roots is not None:
+        enforce_protected_roots(
+            resolved_default,
+            protected_roots=protected_roots,
+            label="default_fallback",
+        )
+    return str(resolved_default)
+
+
 class MailboxPilotRunner:
     """
     Operator-controlled runner for single-mailbox read-only pilot and sequential rollouts.
@@ -181,16 +262,21 @@ class MailboxPilotRunner:
 
     def __init__(
         self,
-        db_path: Optional[str] = None,
+        db_path: Optional[Union[str, os.PathLike[str]]] = None,
         cred_store: Optional[MailboxCredentialStore] = None,
         provider_factory: Optional[Any] = None,
         account: Optional[MailboxAccountRecord] = None,
+        *,
+        db_mode: Optional[ResolutionPolicy] = None,
+        protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
     ):
-        if db_path is not None:
-            raw_db = os.fspath(db_path)
-            if isinstance(raw_db, str) and raw_db != "" and not raw_db.strip():
-                raise DatabaseResolutionError("MailboxPilotRunner db_path cannot be whitespace-only.")
-        self.db_path = db_path or str(resolve_configured_db_path())
+        self._db_mode = db_mode
+        self._protected_roots = tuple(protected_roots) if protected_roots is not None else None
+        self.db_path = resolve_mailbox_pilot_db_path(
+            db_path=db_path,
+            db_mode=db_mode,
+            protected_roots=self._protected_roots,
+        )
         self.cred_store = cred_store or MailboxCredentialStore()
         self.repo = MailboxRepository(db_path=self.db_path)
         self.account = account or get_pilot_account_config()
@@ -1739,7 +1825,12 @@ class MailboxPilotRunner:
                     pass
 
 
-def main():
+def main(
+    argv: Optional[Sequence[str]] = None,
+    *,
+    db_mode: Optional[ResolutionPolicy] = None,
+    protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+):
     parser = argparse.ArgumentParser(
         description="pyBIM Sales-AI: Operator-Controlled Read-Only IMAP Pilot (IMAP-SYNC-02B)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1851,7 +1942,7 @@ Examples:
     parser.add_argument("--db-path", help="Path to SQLite database (default: data/sales_outreach.db)")
     parser.add_argument("--json", action="store_true", help="Format output as JSON")
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     # Resolve account configuration
     try:
@@ -1863,7 +1954,12 @@ Examples:
             print(f"ERROR: {e}")
         sys.exit(1)
 
-    runner = MailboxPilotRunner(db_path=args.db_path, account=account_cfg)
+    runner = MailboxPilotRunner(
+        db_path=args.db_path,
+        account=account_cfg,
+        db_mode=db_mode,
+        protected_roots=protected_roots,
+    )
 
     if not args.command or args.command == "check":
         res = runner.validate_preflight()
