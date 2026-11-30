@@ -5,7 +5,7 @@ import json
 import os
 import pytest
 from unittest.mock import patch, MagicMock
-from fastapi.testclient import TestClient
+from tests.support.authenticated_client import open_authenticated_test_client
 
 from sales_engine.discovery_v2.source_registry import (
     SourceRegistry,
@@ -396,19 +396,32 @@ def test_prd_source_014_saved_discovery_scope_handles_disabled_unavailable_sourc
 # ============================================================================
 # PRD-SOURCE-015: no mutating GET
 # ============================================================================
-def test_prd_source_015_no_mutating_get():
-    from backend.main import app
-    client = TestClient(app)
+def test_prd_source_015_no_mutating_get(tmp_path, monkeypatch):
+    db_file = str(tmp_path / "source_mgmt_015.db")
+    yaml_path = tmp_path / "sources_015.yaml"
+    with open_authenticated_test_client(db_file) as session:
+        reg = SourceRegistry(config_path=str(yaml_path), db_path=db_file)
+        before_yaml = yaml_path.read_text(encoding="utf-8") if yaml_path.exists() else None
+        before_ids = [s.id for s in reg.list_sources()]
+        before_health = reg.get_health_summary()
+        monkeypatch.setattr("backend.main.get_discovery_services", lambda: (None, reg, None, None))
+        client = session.client
 
-    # Calling GET /api/sales/sources repeatedly should not change source state
-    r1 = client.get("/api/sales/sources")
-    assert r1.status_code == 200
-    count1 = len(r1.json())
+        # Calling GET /api/sales/sources repeatedly must not mutate source configuration or health state
+        r1 = client.get("/api/sales/sources")
+        assert r1.status_code == 200
+        data1 = r1.json()
+        assert data1["total"] >= 5
+        assert [s["id"] for s in data1["sources"]] == before_ids
 
-    r2 = client.get("/api/sales/sources")
-    assert r2.status_code == 200
-    count2 = len(r2.json())
-    assert count1 == count2
+        r2 = client.get("/api/sales/sources")
+        assert r2.status_code == 200
+        data2 = r2.json()
+        assert data1 == data2
+        after_yaml = yaml_path.read_text(encoding="utf-8") if yaml_path.exists() else None
+        assert after_yaml == before_yaml
+        assert [s.id for s in reg.list_sources()] == before_ids
+        assert reg.get_health_summary() == before_health
 
 
 # ============================================================================
@@ -464,17 +477,37 @@ def test_prd_source_018_source_config_export_contains_no_secrets(temp_registry):
 # ============================================================================
 # PRD-SOURCE-019: source management UI renders without LLM calls
 # ============================================================================
-def test_prd_source_019_source_management_ui_renders_without_llm_calls():
-    from backend.main import app
-    client = TestClient(app)
+def test_prd_source_019_source_management_ui_renders_without_llm_calls(tmp_path, monkeypatch):
+    from backend.sales_ui.router import get_console_services as orig_get_console_services
 
-    with patch("sales_engine.candidates.classifier.CompanyClassifier.classify_company") as mock_classify, \
-         patch("urllib.request.urlopen") as mock_url:
-        response = client.get("/sales/sources")
-        assert response.status_code == 200
-        assert "Discovery Sources" in response.text
-        assert not mock_classify.called
-        assert not mock_url.called
+    db_file = str(tmp_path / "source_mgmt_019.db")
+    yaml_path = tmp_path / "sources_019.yaml"
+    with open_authenticated_test_client(db_file) as session:
+        reg = SourceRegistry(config_path=str(yaml_path), db_path=db_file)
+        reg.register_source({
+            "id": "synthetic_bim_ui_src",
+            "name": "Synthetic BIM Registry",
+            "type": "company_directory",
+            "countries": ["IT"],
+            "discovery_mode": ["company_first"],
+        })
+
+        def _temp_console_services():
+            svcs = orig_get_console_services()
+            svcs["registry"] = reg
+            return svcs
+
+        monkeypatch.setattr("backend.sales_ui.router.get_console_services", _temp_console_services)
+        client = session.client
+
+        with patch("sales_engine.candidates.classifier.CompanyClassifier.classify_company") as mock_classify, \
+             patch("urllib.request.urlopen") as mock_url:
+            response = client.get("/sales/sources")
+            assert response.status_code == 200
+            assert "Discovery Sources" in response.text
+            assert "Synthetic BIM Registry" in response.text
+            assert not mock_classify.called
+            assert not mock_url.called
 
 
 # ============================================================================

@@ -16,11 +16,10 @@ import os
 import tempfile
 import pytest
 from unittest.mock import patch, MagicMock
-from fastapi.testclient import TestClient
 
-from backend.main import app
-from backend.sales_ui.router import CSRF_COOKIE_NAME, _RESEARCH_SESSION_CACHE
+from backend.sales_ui.router import _RESEARCH_SESSION_CACHE
 from sales_engine.candidates.candidate_store import CandidateStore
+from tests.support.authenticated_client import open_authenticated_test_client
 from sales_engine.candidates.models import CandidateCompany
 from sales_engine.leads.register_store import LeadRegisterStore
 from sales_engine.leads.register_models import LeadRegisterRecord
@@ -37,17 +36,13 @@ from sales_engine.research.company_research_service import (
     SSRFValidationError,
     validate_public_url,
 )
-import secrets
-
-def generate_csrf_token():
-    return secrets.token_hex(32)
 
 
 @pytest.fixture
 def isolated_client(tmp_path):
-    """Provides a TestClient wired to an isolated temporary database."""
+    """Provides an authenticated TestClient wired to an isolated temporary database."""
     test_db = str(tmp_path / "client_isolated_test.db")
-    with patch.dict(os.environ, {"SALES_OUTREACH_DB": test_db, "EMAIL_SEND_ENABLED": "false"}):
+    with patch.dict(os.environ, {"EMAIL_SEND_ENABLED": "false"}):
         cand_store = CandidateStore(db_path=test_db)
         # Seed candidates based on real fixtures
         cand_store.save_candidate(CandidateCompany(
@@ -106,8 +101,8 @@ def isolated_client(tmp_path):
             historical_contact_status="uncontacted",
         ))
 
-        with TestClient(app) as test_client:
-            yield test_client, test_db
+        with open_authenticated_test_client(test_db) as session:
+            yield session, test_db
 
 
 # ---------------------------------------------------------------------------
@@ -210,7 +205,8 @@ def test_selective_field_approval_preserves_existing_notes_and_metadata(isolated
     approve ONLY ONE empty field (e.g. phone) -> save -> reload ->
     verify all other fields and original metadata remain completely intact.
     """
-    client, test_db = isolated_client
+    session, test_db = isolated_client
+    client = session.client
     cand_id = "cand:domain:bbprogettimilano.it"
 
     # Pre-populate an operator-authored Lead Register record with custom notes
@@ -248,12 +244,9 @@ def test_selective_field_approval_preserves_existing_notes_and_metadata(isolated
     )
     _RESEARCH_SESSION_CACHE[cand_id] = mock_res
 
-    csrf_token = generate_csrf_token()
-    cookies = {CSRF_COOKIE_NAME: csrf_token}
-
     # Post with ONLY apply_telephone_numbers checked!
     form_data = {
-        "csrf_token": csrf_token,
+        "csrf_token": session.csrf_token,
         "candidate_id": cand_id,
         "company_name": "Overriding Web Name",
         "priority_level": "A",
@@ -275,7 +268,7 @@ def test_selective_field_approval_preserves_existing_notes_and_metadata(isolated
     save_resp = client.post(
         f"/sales/candidates/{cand_id}/research/save",
         data=form_data,
-        cookies=cookies,
+        headers=session.csrf_headers(),
         follow_redirects=True,
     )
     assert save_resp.status_code == 200
@@ -299,7 +292,8 @@ def test_selective_field_approval_preserves_existing_notes_and_metadata(isolated
 
 def test_no_external_requests_on_review_page_refresh(isolated_client, monkeypatch):
     """P1 Requirement: Refreshing GET /sales/candidates/{candidate_id}/research must NOT re-crawl external websites."""
-    client, _ = isolated_client
+    session, _ = isolated_client
+    client = session.client
     cand_id = "cand:domain:bdgroup.it"
 
     call_count = 0
@@ -321,11 +315,10 @@ def test_no_external_requests_on_review_page_refresh(isolated_client, monkeypatc
     assert call_count == 0, "GET request initiated implicit external crawl!"
 
     # Explicit POST initiates crawl, creates persistent snapshot, and populates session cache
-    csrf_token = generate_csrf_token()
-    client.cookies.set(CSRF_COOKIE_NAME, csrf_token)
     resp1 = client.post(
         f"/sales/candidates/{cand_id}/research",
-        data={"csrf_token": csrf_token},
+        data=session.csrf_form(),
+        headers=session.csrf_headers(),
         follow_redirects=True,
     )
     assert resp1.status_code == 200

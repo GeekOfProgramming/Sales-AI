@@ -14,31 +14,37 @@ Strictly verifies:
 import os
 import uuid
 import pytest
-from starlette.testclient import TestClient
 
-from backend.main import app
 from backend.sales_ui.router import (
     get_console_services,
     evaluate_candidate_readiness,
     is_candidate_qualified_lead,
 )
 from sales_engine.candidates.models import CandidateCompany, QualificationOutcome, DiscoveryStatus
+from sales_engine.inbox.mailbox_repository import MailboxRepository
 from sales_engine.leads.register_models import LeadRegisterRecord, FieldReviewRecord
 from sales_engine.leads.register_store import LeadRegisterStore, compute_field_checksum
+from sales_engine.sending.outbound_queue_store import OutboundQueueStore
+from tests.support.authenticated_client import open_authenticated_test_client
 
 
 @pytest.fixture
-def client():
-    return TestClient(app)
+def auth_session(tmp_path):
+    with open_authenticated_test_client(tmp_path / "flow01_integration.db") as session:
+        yield session
 
 
 @pytest.fixture
-def csrf_setup(client):
-    dash_resp = client.get("/sales/dashboard")
-    token = dash_resp.cookies.get("sales_csrf_token") or "test_csrf_token_flow_01"
-    client.cookies.set("sales_csrf_token", token)
-    headers = {"Origin": "http://testserver", "X-CSRF-Token": token}
-    return {"token": token, "headers": headers}
+def client(auth_session):
+    return auth_session.client
+
+
+@pytest.fixture
+def csrf_setup(auth_session):
+    return {
+        "token": auth_session.csrf_token,
+        "headers": auth_session.csrf_headers(),
+    }
 
 
 def test_01_research_finalization_promotes_eligible_candidate_to_qualified_leads(client, csrf_setup):
@@ -116,10 +122,12 @@ def test_01_research_finalization_promotes_eligible_candidate_to_qualified_leads
     assert "error=" not in loc
     assert f"/sales/candidates/{cid}" in loc
 
-    # Verify candidate promoted to qualified
+    # Verify candidate promoted to qualified without creating unintended drafts or queue jobs
     updated_cand = cand_store.get_by_id(cid)
     assert updated_cand.qualification_outcome in (QualificationOutcome.qualified_for_enrichment, "qualified_for_enrichment")
     assert is_candidate_qualified_lead(updated_cand)
+    assert MailboxRepository(db_path=cand_store.db_path).list_drafts(candidate_id=cid, draft_status="all") == []
+    assert OutboundQueueStore(db_path=cand_store.db_path, auto_apply_schema=False).list_jobs(status="all") == []
 
     # Verify Qualified Leads view lists the company
     leads_resp = client.get("/sales/leads")
@@ -279,14 +287,28 @@ def test_03_historical_dnc_and_rejected_companies_retain_safety_lifecycle(client
             )
         )
 
-    client.post(
+    finalize_rej_resp = client.post(
         f"/sales/candidates/{cid_rej}/research/finalize",
         data={"csrf_token": csrf_setup["token"]},
         headers=csrf_setup["headers"],
+        follow_redirects=False,
     )
+    assert finalize_rej_resp.status_code == 303
+    rej_loc = finalize_rej_resp.headers.get("location", "")
+    assert rej_loc.startswith(f"/sales/candidates/{cid_rej}")
+    assert "/sales/login" not in rej_loc
+    assert "error=" not in rej_loc
+
     rechecked_cand = cand_store.get_by_id(cid_rej)
     assert rechecked_cand.qualification_outcome in (QualificationOutcome.reject, "reject")
+    assert rechecked_cand.discovery_status in (DiscoveryStatus.rejected, "rejected")
     assert not is_candidate_qualified_lead(rechecked_cand)
+
+    rechecked_reg = reg_store.get_explicit_record(cid_rej)
+    assert rechecked_reg is not None
+    assert rechecked_reg.verification_status == "OPERATOR_REVIEWED"
+    assert MailboxRepository(db_path=cand_store.db_path).list_drafts(draft_status="all") == []
+    assert OutboundQueueStore(db_path=cand_store.db_path, auto_apply_schema=False).list_jobs(status="all") == []
 
     # 2. Historical candidate with prior outreach
     cid_hist = f"cand:domain:hist-{uuid.uuid4().hex[:6]}.com"
