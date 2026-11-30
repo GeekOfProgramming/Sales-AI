@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
+from pathlib import Path
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
@@ -34,6 +36,7 @@ from sales_engine.candidates.models import (
     DiscoveryStatus,
     MarketEvidence,
     OpportunityType,
+    QualificationOutcome,
     RelationshipType,
     SourceHealthRecord,
 )
@@ -42,6 +45,220 @@ from sales_engine.candidates.classifier import CompanyClassifier
 from sales_engine.discovery_v2.source_registry import SourceRegistry, sanitize_secret_text
 
 logger = logging.getLogger(__name__)
+
+
+_CENTRALIZED_DISCOVERY_MODES = None
+
+
+def _get_centralized_discovery_modes() -> tuple[Any, ...]:
+    global _CENTRALIZED_DISCOVERY_MODES
+    if _CENTRALIZED_DISCOVERY_MODES is None:
+        from sales_engine.discovery_v2.db_path import DiscoveryDbMode
+
+        _CENTRALIZED_DISCOVERY_MODES = (
+            DiscoveryDbMode.CENTRALIZED_OPERATIONAL,
+            DiscoveryDbMode.CENTRALIZED_STRICT,
+            DiscoveryDbMode.CENTRALIZED_LEGACY,
+        )
+    return _CENTRALIZED_DISCOVERY_MODES
+
+
+def validate_discovery_store_db_path(
+    raw_obj: Any,
+    label: str,
+    *,
+    db_mode: Any,
+    protected_roots: Optional[Any] = None,
+) -> Path:
+    """Validate an already-constructed Discovery store db_path under an explicit DiscoveryDbMode."""
+    from sales_engine.db_resolver import (
+        DatabaseResolutionError,
+        ResolutionPolicy,
+        resolve_database_path,
+    )
+    from sales_engine.discovery_v2.db_path import DiscoveryDbMode
+
+    if not isinstance(raw_obj, (str, os.PathLike)):
+        raise DatabaseResolutionError(
+            f"{label} must expose a valid filesystem db_path under {db_mode.value}"
+        )
+    raw_str = os.fspath(raw_obj)
+    if not isinstance(raw_str, str) or raw_str.strip().lower() == ":memory:":
+        raise DatabaseResolutionError(
+            f"{label} cannot use ':memory:' under {db_mode.value}"
+        )
+
+    policy_map = {
+        DiscoveryDbMode.CENTRALIZED_OPERATIONAL: ResolutionPolicy.CENTRALIZED_OPERATIONAL,
+        DiscoveryDbMode.CENTRALIZED_STRICT: ResolutionPolicy.STRICT_EXPLICIT,
+        DiscoveryDbMode.CENTRALIZED_LEGACY: ResolutionPolicy.LEGACY_COMPATIBLE,
+    }
+    policy = policy_map[db_mode]
+
+    # Preserve cwd-relative targets opened by an already-constructed store under
+    # CENTRALIZED_OPERATIONAL / CENTRALIZED_LEGACY instead of re-anchoring to repo_root.
+    if db_mode is DiscoveryDbMode.CENTRALIZED_STRICT:
+        resolved = resolve_database_path(
+            raw_str,
+            policy=ResolutionPolicy.STRICT_EXPLICIT,
+            env={},
+            allow_memory=False,
+            protected_roots=protected_roots,
+        )
+        return Path(resolved)
+
+    cwd_resolved = resolve_database_path(
+        raw_str,
+        policy=ResolutionPolicy.LEGACY_COMPATIBLE,
+        env={},
+        allow_memory=False,
+        relative_to_repo_root=False,
+        protected_roots=protected_roots,
+    )
+    resolved = resolve_database_path(
+        cwd_resolved,
+        policy=policy,
+        env={},
+        allow_memory=False,
+        protected_roots=protected_roots,
+    )
+    return Path(resolved)
+
+
+def _enforce_legacy_protected_paths(
+    protected_roots: Any,
+    labeled_paths: Tuple[Tuple[str, Any], ...],
+) -> None:
+    from sales_engine.db_resolver import enforce_protected_roots
+
+    for label, raw_obj in labeled_paths:
+        if isinstance(raw_obj, (str, os.PathLike)):
+            enforce_protected_roots(raw_obj, protected_roots=protected_roots, label=label)
+
+
+def validate_discovery_classifier_identity(
+    classifier_obj: Any,
+    *,
+    expected_db_path: Path,
+    db_mode: Any,
+    protected_roots: Optional[Any] = None,
+) -> None:
+    """Ensure an explicitly provided classifier & its suppression bridge preserve centralized policy and identity."""
+    from sales_engine.db_resolver import DatabaseConfigurationConflictError, DatabaseResolutionError
+    from sales_engine.discovery_v2.bridges import Phase9AuthorityBridge
+
+    if classifier_obj is None:
+        raise DatabaseResolutionError(
+            f"DiscoveryEngineV2 requires an active classifier under {db_mode.value}"
+        )
+
+    supp_store = getattr(classifier_obj, "suppression_store", None)
+    supp_inner = getattr(supp_store, "store", None) if supp_store is not None else None
+
+    candidate_paths: List[Tuple[str, Any]] = []
+    clf_raw = getattr(classifier_obj, "db_path", None)
+    if clf_raw is not None:
+        candidate_paths.append(("classifier.db_path", clf_raw))
+    if supp_store is not None:
+        supp_raw = getattr(supp_store, "db_path", None)
+        if supp_raw is not None:
+            candidate_paths.append(("classifier.suppression_store.db_path", supp_raw))
+        if supp_inner is not None:
+            inner_raw = getattr(supp_inner, "db_path", None)
+            if inner_raw is not None:
+                candidate_paths.append(("classifier.suppression_store.store.db_path", inner_raw))
+
+    if not candidate_paths or supp_store is None:
+        raise DatabaseResolutionError(
+            "Injected classifier does not expose an active, verifiable suppression database identity "
+            f"under {db_mode.value}."
+        )
+
+    expected_norm = os.path.normcase(str(expected_db_path))
+    for label, raw_val in candidate_paths:
+        resolved = validate_discovery_store_db_path(
+            raw_val,
+            label,
+            db_mode=db_mode,
+            protected_roots=protected_roots,
+        )
+        if os.path.normcase(str(resolved)) != expected_norm:
+            raise DatabaseConfigurationConflictError(
+                f"Conflicting {label}={resolved} vs candidate_store={expected_db_path} under {db_mode.value}."
+            )
+
+    if not isinstance(supp_store, Phase9AuthorityBridge) or not bool(
+        getattr(supp_store, "_is_centralized", False)
+    ):
+        raise DatabaseConfigurationConflictError(
+            "Injected classifier suppression_store must use centralized Phase9AuthorityBridge "
+            f"fail-closed semantics under {db_mode.value}."
+        )
+    bridge_mode = getattr(supp_store, "_db_mode", None)
+    if bridge_mode is not None and bridge_mode is not db_mode:
+        raise DatabaseConfigurationConflictError(
+            f"Conflicting classifier suppression bridge db_mode={bridge_mode.value!r} "
+            f"vs active {db_mode.value!r}."
+        )
+
+
+def validate_discovery_engine_identity(
+    engine_obj: Any,
+    *,
+    expected_db_path: Path,
+    db_mode: Any,
+    expected_registry: Optional[Any] = None,
+    protected_roots: Optional[Any] = None,
+) -> None:
+    """Ensure an injected Discovery engine's store, registry, and classifier share expected_db_path."""
+    from sales_engine.db_resolver import DatabaseConfigurationConflictError
+
+    expected_norm = os.path.normcase(str(expected_db_path))
+    store_resolved = validate_discovery_store_db_path(
+        getattr(getattr(engine_obj, "store", None), "db_path", None),
+        "engine.store.db_path",
+        db_mode=db_mode,
+        protected_roots=protected_roots,
+    )
+    if os.path.normcase(str(store_resolved)) != expected_norm:
+        raise DatabaseConfigurationConflictError(
+            f"Conflicting engine.store.db_path={store_resolved} vs candidate_store={expected_db_path} under {db_mode.value}."
+        )
+
+    eng_reg = getattr(engine_obj, "registry", None)
+    if eng_reg is not None:
+        reg_raw = getattr(eng_reg, "db_path", None)
+        if reg_raw is not None:
+            reg_resolved = validate_discovery_store_db_path(
+                reg_raw,
+                "engine.registry.db_path",
+                db_mode=db_mode,
+                protected_roots=protected_roots,
+            )
+            if os.path.normcase(str(reg_resolved)) != expected_norm:
+                raise DatabaseConfigurationConflictError(
+                    f"Conflicting engine.registry.db_path={reg_resolved} vs candidate_store={expected_db_path} under {db_mode.value}."
+                )
+        if expected_registry is not None and eng_reg is not expected_registry:
+            exp_raw = getattr(expected_registry, "db_path", None)
+            if isinstance(exp_raw, (str, os.PathLike)):
+                exp_reg_resolved = validate_discovery_store_db_path(
+                    exp_raw,
+                    "source_registry.db_path",
+                    db_mode=db_mode,
+                    protected_roots=protected_roots,
+                )
+                if os.path.normcase(str(exp_reg_resolved)) != expected_norm:
+                    raise DatabaseConfigurationConflictError(
+                        f"Conflicting source_registry.db_path={exp_reg_resolved} vs candidate_store={expected_db_path} under {db_mode.value}."
+                    )
+
+    validate_discovery_classifier_identity(
+        getattr(engine_obj, "classifier", None),
+        expected_db_path=expected_db_path,
+        db_mode=db_mode,
+        protected_roots=protected_roots,
+    )
 
 
 class DiscoveryEngineV2:
@@ -54,10 +271,95 @@ class DiscoveryEngineV2:
         candidate_store: CandidateStore,
         classifier: Optional[CompanyClassifier] = None,
         source_registry: Optional[SourceRegistry] = None,
+        *,
+        db_mode: Optional[Any] = None,
+        protected_roots: Optional[Any] = None,
     ):
+        from sales_engine.discovery_v2.db_path import DiscoveryDbMode, resolve_discovery_db_path
+
+        effective_mode = DiscoveryDbMode.LEGACY_P3 if db_mode is None else db_mode
+        if not isinstance(effective_mode, DiscoveryDbMode):
+            raise TypeError(f"db_mode must be a DiscoveryDbMode or None, not {type(db_mode).__name__}")
+
         self.store = candidate_store
-        self.classifier = classifier or CompanyClassifier()
-        self.registry = source_registry or SourceRegistry()
+
+        if effective_mode in _get_centralized_discovery_modes():
+            from sales_engine.db_resolver import DatabaseConfigurationConflictError
+            from sales_engine.discovery_v2.bridges import Phase9AuthorityBridge
+
+            cand_resolved = validate_discovery_store_db_path(
+                getattr(candidate_store, "db_path", None),
+                "candidate_store.db_path",
+                db_mode=effective_mode,
+                protected_roots=protected_roots,
+            )
+
+            if source_registry is not None:
+                reg_raw = getattr(source_registry, "db_path", None)
+                if isinstance(reg_raw, (str, os.PathLike)):
+                    reg_resolved = validate_discovery_store_db_path(
+                        reg_raw,
+                        "source_registry.db_path",
+                        db_mode=effective_mode,
+                        protected_roots=protected_roots,
+                    )
+                    if os.path.normcase(str(reg_resolved)) != os.path.normcase(str(cand_resolved)):
+                        raise DatabaseConfigurationConflictError(
+                            f"Conflicting injected source_registry db_path={reg_resolved} vs candidate_store={cand_resolved}"
+                        )
+                self.registry = source_registry
+            else:
+                self.registry = SourceRegistry(
+                    db_path=str(cand_resolved),
+                    db_mode=effective_mode,
+                    protected_roots=protected_roots,
+                )
+
+            if classifier is not None:
+                validate_discovery_classifier_identity(
+                    classifier,
+                    expected_db_path=cand_resolved,
+                    db_mode=effective_mode,
+                    protected_roots=protected_roots,
+                )
+                self.classifier = classifier
+            else:
+                authority_bridge = Phase9AuthorityBridge(
+                    db_path=str(cand_resolved),
+                    db_mode=effective_mode,
+                    protected_roots=protected_roots,
+                )
+                self.classifier = CompanyClassifier(suppression_store=authority_bridge)
+        else:
+            if protected_roots is not None:
+                supp_obj = getattr(classifier, "suppression_store", None) if classifier is not None else None
+                supp_inner = getattr(supp_obj, "store", None) if supp_obj is not None else None
+                _enforce_legacy_protected_paths(
+                    protected_roots,
+                    (
+                        ("candidate_store.db_path", getattr(candidate_store, "db_path", None)),
+                        ("source_registry.db_path", getattr(source_registry, "db_path", None) if source_registry is not None else None),
+                        ("classifier.db_path", getattr(classifier, "db_path", None) if classifier is not None else None),
+                        ("classifier.suppression_store.db_path", getattr(supp_obj, "db_path", None) if supp_obj is not None else None),
+                        ("classifier.suppression_store.store.db_path", getattr(supp_inner, "db_path", None) if supp_inner is not None else None),
+                    ),
+                )
+                if source_registry is None:
+                    resolve_discovery_db_path(
+                        include_candidates_env=False,
+                        protected_roots=protected_roots,
+                    )
+            if classifier is not None:
+                self.classifier = classifier
+            elif protected_roots is not None or db_mode is not None:
+                self.classifier = CompanyClassifier(
+                    db_mode=db_mode,
+                    protected_roots=protected_roots,
+                )
+            else:
+                self.classifier = CompanyClassifier()
+            self.registry = source_registry or SourceRegistry()
+
         self.runs: List[DiscoveryRunRecord] = []
 
     def discover_company(
