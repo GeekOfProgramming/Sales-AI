@@ -813,7 +813,11 @@ def test_db_final_b2a_discovery_singleton_cache_reuse_rebind_and_failure_atomici
             store1, reg1, clf1, eng1 = bundle1
             assert Path(store1.db_path).resolve() == db_one
             assert Path(reg1.db_path).resolve() == db_one
-            mock_bridge.assert_called_once_with(db_path=str(db_one))
+            mock_bridge.assert_called_once_with(
+                db_path=str(db_one),
+                db_mode=DiscoveryDbMode.CENTRALIZED_OPERATIONAL,
+                protected_roots=[fake_op_data],
+            )
             assert eng1.store is store1
             assert eng1.registry is reg1
 
@@ -987,16 +991,32 @@ def test_db_final_b4b_remaining_consumers_defaults_remain_legacy_and_no_http_exp
 
 
 def test_db_final_b5a_runtime_foundation_not_auto_activated_in_consumers() -> None:
-    """db_runtime introduces no persistent activation flags and no app/CLI consumer imports it automatically yet."""
+    """db_runtime introduces no persistent activation flags; HTTP defaults remain legacy and CLI scripts remain unwired."""
+    import backend.main as main_mod
+
     runtime_text = (_DEFAULT_REPO_ROOT / "sales_engine" / "db_runtime.py").read_text(encoding="utf-8")
     assert "SALESAI_DB_RESOLUTION_MODE" not in runtime_text
     assert "CENTRALIZED_DB_ENABLED" not in runtime_text
 
-    # No application startup, route, or CLI entry point has been switched to db_runtime yet (belongs to B5B/B5C)
+    # Default module-level app and unconfigured create_app() remain legacy (no auto-activation)
+    assert main_mod.app.state.db_runtime_spec is None
+    assert main_mod.app.state.db_runtime_holder.active_config is None
+    assert main_mod.create_app().state.db_runtime_spec is None
+
+    # No persistent activation flag exists in HTTP composition modules
+    for rel_path in (
+        "backend/main.py",
+        "backend/sales_ui/router.py",
+        "backend/sales_inbox_api.py",
+        "backend/sales_analytics_api.py",
+    ):
+        txt = (_DEFAULT_REPO_ROOT / rel_path).read_text(encoding="utf-8")
+        assert "SALESAI_DB_RESOLUTION_MODE" not in txt
+        assert "CENTRALIZED_DB_ENABLED" not in txt
+
+    # CLI entry points and backend/operator_auth.py remain unwired to db_runtime (CLI belongs to B5C)
     unwired_entry_points = [
-        _DEFAULT_REPO_ROOT / "backend" / "main.py",
         _DEFAULT_REPO_ROOT / "backend" / "operator_auth.py",
-        _DEFAULT_REPO_ROOT / "backend" / "sales_ui" / "router.py",
         _DEFAULT_REPO_ROOT / "scripts" / "run_mailbox_pilot.py",
         _DEFAULT_REPO_ROOT / "scripts" / "run_outbound_pilot.py",
         _DEFAULT_REPO_ROOT / "scripts" / "migrate_outbound_queue.py",

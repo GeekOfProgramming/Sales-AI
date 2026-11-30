@@ -471,6 +471,16 @@ class Phase9AuthorityBridge:
             return self.suppression_store.store._get_connection(), False
         elif hasattr(self.suppression_store, "_get_connection"):
             return self.suppression_store._get_connection(), False
+        elif self._is_centralized and self.suppression_store is None:
+            if not self.db_path or not Path(self.db_path).is_file():
+                raise SuppressionLookupError(
+                    f"Authoritative suppression database does not exist: '{self.db_path}'."
+                )
+            # Use SQLite read-only URI mode to prevent any TOCTOU race from creating an empty DB file
+            ro_uri = f"{Path(self.db_path).resolve().as_uri()}?mode=ro"
+            conn = sqlite3.connect(ro_uri, uri=True)
+            conn.row_factory = sqlite3.Row
+            return conn, True
         elif self.db_path and Path(self.db_path).exists():
             conn = sqlite3.connect(self.db_path)
             conn.row_factory = sqlite3.Row

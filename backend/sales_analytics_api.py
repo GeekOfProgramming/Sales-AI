@@ -12,13 +12,19 @@ Strict Invariants:
 
 from collections.abc import Sequence
 import os
+import sys
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Union
 from fastapi import APIRouter, HTTPException, Query, status, Body
 from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
-from backend.db_path import BackendDbMode, resolve_backend_db_path
+from backend.db_path import (
+    BackendDbMode,
+    backend_db_mode_for_policy,
+    resolve_backend_db_path,
+)
+from sales_engine.db_runtime import DatabaseConfigurationDriftError, DatabaseRuntimeConfig
 from sales_engine.analytics import (
     AnalyticsStore,
     AnalyticsProjector,
@@ -31,14 +37,36 @@ from sales_engine.analytics import (
 router = APIRouter(prefix="/api/sales/analytics", tags=["Sales-Analytics"])
 
 
+def _get_active_http_db_runtime() -> Optional[DatabaseRuntimeConfig]:
+    main_mod = sys.modules.get("backend.main")
+    getter = getattr(main_mod, "get_active_http_db_runtime", None) if main_mod is not None else None
+    return getter() if callable(getter) else None
+
+
 def get_analytics_db_path(
     *,
     db_path: Optional[Union[str, os.PathLike[str]]] = None,
     db_mode: BackendDbMode = BackendDbMode.LEGACY_P1,
     protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+    runtime_config: Optional[DatabaseRuntimeConfig] = None,
 ) -> str:
     if not isinstance(db_mode, BackendDbMode):
         raise TypeError(f"db_mode must be a BackendDbMode, not {type(db_mode).__name__}")
+
+    active_runtime = runtime_config if runtime_config is not None else _get_active_http_db_runtime()
+    if active_runtime is not None:
+        if not isinstance(active_runtime, DatabaseRuntimeConfig):
+            raise TypeError(
+                f"runtime_config must be a DatabaseRuntimeConfig or None, not {type(active_runtime).__name__}"
+            )
+        expected_mode = backend_db_mode_for_policy(active_runtime.policy)
+        if db_mode is not BackendDbMode.LEGACY_P1 and db_mode is not expected_mode:
+            raise DatabaseConfigurationDriftError(
+                f"Analytics db_mode {db_mode.value!r} conflicts with active runtime "
+                f"policy mode {expected_mode.value!r}."
+            )
+        active_runtime.validate_consistency(db_path=db_path, protected_roots=protected_roots)
+        return active_runtime.db_path_str
 
     centralized_modes = (
         BackendDbMode.CENTRALIZED_OPERATIONAL,
@@ -74,11 +102,13 @@ def get_analytics_services(
     db_path: Optional[Union[str, os.PathLike[str]]] = None,
     db_mode: BackendDbMode = BackendDbMode.LEGACY_P1,
     protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+    runtime_config: Optional[DatabaseRuntimeConfig] = None,
 ):
     resolved_db = get_analytics_db_path(
         db_path=db_path,
         db_mode=db_mode,
         protected_roots=protected_roots,
+        runtime_config=runtime_config,
     )
     store = AnalyticsStore(db_path=resolved_db)
     projector = AnalyticsProjector(analytics_store=store, db_path=resolved_db)

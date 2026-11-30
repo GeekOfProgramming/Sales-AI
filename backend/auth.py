@@ -203,7 +203,12 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
         return False
 
 
-def authenticate_admin(username: str, password: str) -> bool:
+def authenticate_admin(
+    username: str,
+    password: str,
+    *,
+    auth_service: Optional[Any] = None,
+) -> bool:
     """Check username and verify password for administrative access.
 
     Order of evaluation (fail-closed):
@@ -222,9 +227,12 @@ def authenticate_admin(username: str, password: str) -> bool:
     # admin, or non-admin), it is authoritative and must never fall through to
     # legacy environment credentials.
     try:
-        from backend.operator_auth import get_auth_service
+        if auth_service is not None:
+            svc = auth_service
+        else:
+            from backend.operator_auth import get_auth_service
 
-        svc = get_auth_service()
+            svc = get_auth_service()
         if svc.get_user_count() > 0:
             existing_user = svc.get_user_by_username(username)
             if existing_user is not None:

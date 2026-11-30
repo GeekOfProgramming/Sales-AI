@@ -27,7 +27,7 @@ from sales_engine.db_resolver import (
     ProtectedDatabasePathError,
     ResolutionPolicy,
 )
-from sales_engine.discovery_v2.bridges import Phase9AuthorityBridge
+from sales_engine.discovery_v2.bridges import Phase9AuthorityBridge, SuppressionLookupError
 from sales_engine.discovery_v2.db_path import DiscoveryDbMode
 from sales_engine.discovery_v2.source_registry import SourceRegistry
 from sales_engine.inbox.mailbox_repository import MailboxRepository
@@ -336,7 +336,8 @@ def test_phase9_authority_bridge_dependency_injection_and_conflict_checks(
     )
     assert Path(bridge_legacy.db_path) == db_a
 
-    # 8. Validating bridge targeting a nonexistent DB does NOT create the DB file
+    # 8. Centralized bridge targeting a nonexistent DB does NOT create the DB file and fails closed on lookup;
+    #    legacy bridge preserves historical missing-database False return without creating the DB file.
     _clear_db_env(monkeypatch)
     nonexistent_db = tmp_path / "never_created_dir" / "bridge_only.db"
     with patch("sqlite3.connect", side_effect=AssertionError("must not connect on init")):
@@ -347,7 +348,15 @@ def test_phase9_authority_bridge_dependency_injection_and_conflict_checks(
         )
     assert Path(bridge_ro.db_path) == nonexistent_db.resolve()
     assert not nonexistent_db.parent.exists()
-    assert bridge_ro.is_domain_suppressed("example.com") is False
+    with pytest.raises(SuppressionLookupError, match="does not exist"):
+        bridge_ro.is_domain_suppressed("example.com")
+    with pytest.raises(SuppressionLookupError, match="does not exist"):
+        bridge_ro.is_email_suppressed("user@example.com")
+    assert not nonexistent_db.exists()
+    assert not nonexistent_db.parent.exists()
+
+    bridge_legacy_missing = Phase9AuthorityBridge(db_path=nonexistent_db)
+    assert bridge_legacy_missing.is_domain_suppressed("example.com") is False
     assert not nonexistent_db.exists()
 
 

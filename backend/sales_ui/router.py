@@ -11,6 +11,7 @@ import io
 import csv
 import os
 import re
+import sys
 import json
 import uuid
 import secrets
@@ -34,7 +35,12 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-from backend.db_path import BackendDbMode, resolve_backend_db_path
+from backend.db_path import (
+    BackendDbMode,
+    backend_db_mode_for_policy,
+    resolve_backend_db_path,
+)
+from sales_engine.db_runtime import DatabaseConfigurationDriftError, DatabaseRuntimeConfig
 
 from fastapi import APIRouter, Request, Form, Query, HTTPException, status, Depends, UploadFile, File
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, Response, FileResponse
@@ -460,53 +466,127 @@ def is_candidate_qualified_lead(cand: Any) -> bool:
     )
 
 
+def _get_active_http_db_runtime() -> Optional[DatabaseRuntimeConfig]:
+    main_mod = sys.modules.get("backend.main")
+    getter = getattr(main_mod, "get_active_http_db_runtime", None) if main_mod is not None else None
+    return getter() if callable(getter) else None
+
+
+def _get_router_auth_service(
+    *,
+    runtime_config: Optional[DatabaseRuntimeConfig] = None,
+):
+    active_runtime = runtime_config if runtime_config is not None else _get_active_http_db_runtime()
+    if active_runtime is not None:
+        if not isinstance(active_runtime, DatabaseRuntimeConfig):
+            raise TypeError(
+                f"runtime_config must be a DatabaseRuntimeConfig or None, not {type(active_runtime).__name__}"
+            )
+        active_runtime.validate_consistency()
+        return get_auth_service(
+            db_path=active_runtime.db_path_str,
+            db_mode=backend_db_mode_for_policy(active_runtime.policy),
+            protected_roots=active_runtime.protected_roots,
+        )
+    return get_auth_service()
+
+
+def _backend_mode_to_discovery_mode(mode: BackendDbMode):
+    from sales_engine.discovery_v2.db_path import DiscoveryDbMode
+
+    mapping = {
+        BackendDbMode.CENTRALIZED_OPERATIONAL: DiscoveryDbMode.CENTRALIZED_OPERATIONAL,
+        BackendDbMode.CENTRALIZED_STRICT: DiscoveryDbMode.CENTRALIZED_STRICT,
+        BackendDbMode.CENTRALIZED_LEGACY: DiscoveryDbMode.CENTRALIZED_LEGACY,
+    }
+    return mapping.get(mode)
+
+
 def get_console_services(
     *,
     db_path: Optional[Union[str, os.PathLike[str]]] = None,
     db_mode: BackendDbMode = BackendDbMode.LEGACY_P1,
     protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+    runtime_config: Optional[DatabaseRuntimeConfig] = None,
 ):
     """Lazily instantiate or retrieve authoritative stores and services."""
-    from sales_engine.discovery_v2.db_path import resolve_discovery_db_path
+    from sales_engine.discovery_v2.db_path import (
+        discovery_db_mode_for_policy,
+        resolve_discovery_db_path,
+    )
 
     if not isinstance(db_mode, BackendDbMode):
         raise TypeError(f"db_mode must be a BackendDbMode, not {type(db_mode).__name__}")
 
-    centralized_modes = (
-        BackendDbMode.CENTRALIZED_OPERATIONAL,
-        BackendDbMode.CENTRALIZED_STRICT,
-        BackendDbMode.CENTRALIZED_LEGACY,
-    )
-    if db_mode not in centralized_modes and db_mode is not BackendDbMode.LEGACY_P1:
-        raise ValueError(
-            f"Unsupported db_mode {db_mode!r} for get_console_services; "
-            "use LEGACY_P1 or a centralized BackendDbMode."
-        )
-    if db_path is not None and db_mode not in centralized_modes:
-        raise ValueError(
-            "Explicit db_path in get_console_services requires a centralized db_mode "
-            "(CENTRALIZED_OPERATIONAL, CENTRALIZED_STRICT, or CENTRALIZED_LEGACY)."
-        )
-    if db_mode in centralized_modes:
-        resolved_db = resolve_backend_db_path(
-            db_path,
-            mode=db_mode,
-            allow_memory=False,
-            protected_roots=protected_roots,
+    active_runtime = runtime_config if runtime_config is not None else _get_active_http_db_runtime()
+    effective_bridge_mode = None
+    effective_protected_roots = protected_roots
+
+    if active_runtime is not None:
+        if not isinstance(active_runtime, DatabaseRuntimeConfig):
+            raise TypeError(
+                f"runtime_config must be a DatabaseRuntimeConfig or None, not {type(active_runtime).__name__}"
+            )
+        expected_mode = backend_db_mode_for_policy(active_runtime.policy)
+        if db_mode is not BackendDbMode.LEGACY_P1 and db_mode is not expected_mode:
+            raise DatabaseConfigurationDriftError(
+                f"Console service db_mode {db_mode.value!r} conflicts with active runtime "
+                f"policy mode {expected_mode.value!r}."
+            )
+        active_runtime.validate_consistency(db_path=db_path, protected_roots=protected_roots)
+        resolved_db = active_runtime.db_path_str
+        effective_bridge_mode = discovery_db_mode_for_policy(active_runtime.policy)
+        effective_protected_roots = (
+            (*active_runtime.protected_roots, *protected_roots)
+            if protected_roots is not None
+            else active_runtime.protected_roots
         )
         cand_store = CandidateStore(db_path=resolved_db)
         registry = SourceRegistry(db_path=resolved_db)
     else:
-        resolved_db = resolve_backend_db_path(
-            mode=BackendDbMode.LEGACY_P1,
-            protected_roots=protected_roots,
+        centralized_modes = (
+            BackendDbMode.CENTRALIZED_OPERATIONAL,
+            BackendDbMode.CENTRALIZED_STRICT,
+            BackendDbMode.CENTRALIZED_LEGACY,
         )
-        # Validate independent SourceRegistry path before constructing SQLite-backed stores
-        resolve_discovery_db_path(include_candidates_env=False, protected_roots=protected_roots)
-        cand_store = CandidateStore(db_path=resolved_db)
-        registry = SourceRegistry()
+        if db_mode not in centralized_modes and db_mode is not BackendDbMode.LEGACY_P1:
+            raise ValueError(
+                f"Unsupported db_mode {db_mode!r} for get_console_services; "
+                "use LEGACY_P1 or a centralized BackendDbMode."
+            )
+        if db_path is not None and db_mode not in centralized_modes:
+            raise ValueError(
+                "Explicit db_path in get_console_services requires a centralized db_mode "
+                "(CENTRALIZED_OPERATIONAL, CENTRALIZED_STRICT, or CENTRALIZED_LEGACY)."
+            )
+        if db_mode in centralized_modes:
+            resolved_db = resolve_backend_db_path(
+                db_path,
+                mode=db_mode,
+                allow_memory=False,
+                protected_roots=protected_roots,
+            )
+            effective_bridge_mode = _backend_mode_to_discovery_mode(db_mode)
+            cand_store = CandidateStore(db_path=resolved_db)
+            registry = SourceRegistry(db_path=resolved_db)
+        else:
+            resolved_db = resolve_backend_db_path(
+                mode=BackendDbMode.LEGACY_P1,
+                protected_roots=protected_roots,
+            )
+            # Validate independent SourceRegistry path before constructing SQLite-backed stores
+            resolve_discovery_db_path(include_candidates_env=False, protected_roots=protected_roots)
+            cand_store = CandidateStore(db_path=resolved_db)
+            registry = SourceRegistry()
 
-    authority_bridge = Phase9AuthorityBridge(db_path=cand_store.db_path)
+    if effective_bridge_mode is not None:
+        authority_bridge = Phase9AuthorityBridge(
+            db_path=cand_store.db_path,
+            db_mode=effective_bridge_mode,
+            protected_roots=effective_protected_roots,
+        )
+    else:
+        authority_bridge = Phase9AuthorityBridge(db_path=cand_store.db_path)
     classifier = CompanyClassifier(suppression_store=authority_bridge)
     engine = DiscoveryEngineV2(
         candidate_store=cand_store,
@@ -662,7 +742,7 @@ async def validate_csrf(request: Request):
 @router.get("/login", response_class=HTMLResponse)
 async def login_page(request: Request, next: Optional[str] = "/sales/dashboard", error: Optional[str] = None):
     """Renders operator login page. If already authenticated, redirects to next."""
-    auth_svc = get_auth_service()
+    auth_svc = _get_router_auth_service()
     token = request.cookies.get(SESSION_COOKIE_NAME)
     if token and auth_svc.validate_session(token):
         clean_next = next if next and next.startswith("/sales") else "/sales/dashboard"
@@ -692,7 +772,7 @@ async def login_action(
     csrf: None = Depends(validate_csrf),
 ):
     """Processes operator credentials, sets session cookie on success."""
-    auth_svc = get_auth_service()
+    auth_svc = _get_router_auth_service()
     client_ip = get_client_ip(request)
 
     try:
@@ -752,7 +832,7 @@ async def logout_action(
     csrf: None = Depends(validate_csrf),
 ):
     """Revokes session and removes cookie."""
-    auth_svc = get_auth_service()
+    auth_svc = _get_router_auth_service()
     token = request.cookies.get(SESSION_COOKIE_NAME)
     if token:
         auth_svc.revoke_session(token)
@@ -771,7 +851,7 @@ async def list_users_view(
     SEC-01: Admin-only operator account overview.
     Displays configured operator accounts and role status.
     """
-    auth_svc = get_auth_service()
+    auth_svc = _get_router_auth_service()
     users = auth_svc.list_users()
     return render_console_template(
         request,
@@ -9733,16 +9813,32 @@ def _resolve_mail_ops_db_path(
     db_path: Optional[Union[str, os.PathLike[str]]] = None,
     db_mode: BackendDbMode = BackendDbMode.LEGACY_P1,
     protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+    runtime_config: Optional[DatabaseRuntimeConfig] = None,
 ) -> str:
     """
     Internal database-resolution boundary for direct Mail-Ops routes.
     Preserves LEGACY_P1 by default while allowing trusted internal callers
-    (and future coordinated runtime composition in DB-FINAL-B5) to supply
-    explicit centralized BackendDbMode and protected_roots configuration.
+    and active HTTP runtime composition to supply explicit centralized
+    BackendDbMode and protected_roots configuration.
     Never exposed through HTTP parameters.
     """
     if not isinstance(db_mode, BackendDbMode):
         raise TypeError(f"db_mode must be a BackendDbMode, not {type(db_mode).__name__}")
+
+    active_runtime = runtime_config if runtime_config is not None else _get_active_http_db_runtime()
+    if active_runtime is not None:
+        if not isinstance(active_runtime, DatabaseRuntimeConfig):
+            raise TypeError(
+                f"runtime_config must be a DatabaseRuntimeConfig or None, not {type(active_runtime).__name__}"
+            )
+        expected_mode = backend_db_mode_for_policy(active_runtime.policy)
+        if db_mode is not BackendDbMode.LEGACY_P1 and db_mode is not expected_mode:
+            raise DatabaseConfigurationDriftError(
+                f"Mail-Ops db_mode {db_mode.value!r} conflicts with active runtime "
+                f"policy mode {expected_mode.value!r}."
+            )
+        active_runtime.validate_consistency(db_path=db_path, protected_roots=protected_roots)
+        return active_runtime.db_path_str
 
     centralized_modes = (
         BackendDbMode.CENTRALIZED_OPERATIONAL,
@@ -9777,6 +9873,7 @@ def _get_mail_ops_services(
     db_path: Optional[Union[str, os.PathLike[str]]] = None,
     db_mode: BackendDbMode = BackendDbMode.LEGACY_P1,
     protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+    runtime_config: Optional[DatabaseRuntimeConfig] = None,
     include_queue_store: bool = False,
     include_reconciliation: bool = False,
 ) -> Dict[str, Any]:
@@ -9790,6 +9887,7 @@ def _get_mail_ops_services(
         db_path=db_path,
         db_mode=db_mode,
         protected_roots=protected_roots,
+        runtime_config=runtime_config,
     )
     services: Dict[str, Any] = {"db_path": resolved_db}
     if include_reconciliation:

@@ -7,6 +7,8 @@ import sys
 import io
 import json
 import threading
+from collections.abc import Sequence
+from contextvars import ContextVar
 from pathlib import Path
 from contextlib import asynccontextmanager
 from typing import Optional, List, Dict, Any, Union, Tuple
@@ -40,6 +42,7 @@ except ImportError:
     WebsiteAnalyzer = None  # type: ignore
 
 from backend.auth import authenticate_admin, create_access_token
+from backend.db_path import BackendDbMode, backend_db_mode_for_policy
 from backend.schemas import (
     HealthResponse,
     LoginRequest,
@@ -56,11 +59,156 @@ from backend.schemas import (
     EnrichLeadsRequest,
     EnrichLeadsResponse,
 )
+from sales_engine.db_resolver import (
+    DatabaseConfigurationConflictError,
+    DatabaseResolutionError,
+    ProtectedDatabasePathError,
+    ResolutionPolicy,
+)
+from sales_engine.db_runtime import (
+    DatabaseConfigurationDriftError,
+    DatabaseRuntimeConfig,
+    DatabaseRuntimeConfigHolder,
+)
+from sales_engine.discovery_v2.bridges import SuppressionLookupError
 from sales_engine.outreach.schemas import GenerateDraftsRequest
+
+# Request-scoped active HTTP DatabaseRuntimeConfig (populated ONLY by app middleware
+# from app.state.db_runtime_holder after lifespan validation and per-request drift checks).
+_ACTIVE_HTTP_DB_RUNTIME: ContextVar[Optional[DatabaseRuntimeConfig]] = ContextVar(
+    "salesai_active_http_db_runtime",
+    default=None,
+)
+
+
+def get_active_http_db_runtime() -> Optional[DatabaseRuntimeConfig]:
+    """Return the active request-scoped DatabaseRuntimeConfig, or None in legacy mode."""
+    return _ACTIVE_HTTP_DB_RUNTIME.get()
+
+
+def _backend_mode_to_discovery_mode(mode: BackendDbMode):
+    from sales_engine.discovery_v2.db_path import DiscoveryDbMode
+
+    mapping = {
+        BackendDbMode.CENTRALIZED_OPERATIONAL: DiscoveryDbMode.CENTRALIZED_OPERATIONAL,
+        BackendDbMode.CENTRALIZED_STRICT: DiscoveryDbMode.CENTRALIZED_STRICT,
+        BackendDbMode.CENTRALIZED_LEGACY: DiscoveryDbMode.CENTRALIZED_LEGACY,
+    }
+    return mapping.get(mode)
+
+
+def _get_runtime_auth_service(runtime_config: DatabaseRuntimeConfig):
+    from backend.operator_auth import get_auth_service
+
+    runtime_config.validate_consistency()
+    return get_auth_service(
+        db_path=runtime_config.db_path_str,
+        db_mode=backend_db_mode_for_policy(runtime_config.policy),
+        protected_roots=runtime_config.protected_roots,
+    )
+
+
+def _validate_session_with_auth_service(request: Request, auth_svc: Any):
+    from backend.operator_auth import SESSION_COOKIE_NAME
+
+    token = request.cookies.get(SESSION_COOKIE_NAME)
+    if token:
+        user = auth_svc.validate_session(token)
+        if user:
+            return user
+
+    auth_header = request.headers.get("authorization")
+    if auth_header and auth_header.lower().startswith("bearer "):
+        raw = auth_header[7:].strip()
+        user = auth_svc.validate_session(raw)
+        if user:
+            return user
+
+    return None
+
+
+async def _require_authenticated_operator_runtime(request: Request):
+    from backend.operator_auth import require_authenticated_operator
+
+    active_cfg = get_active_http_db_runtime()
+    if active_cfg is None:
+        return await require_authenticated_operator(request)
+
+    auth_svc = _get_runtime_auth_service(active_cfg)
+    user = _validate_session_with_auth_service(request, auth_svc)
+    if user:
+        return user
+
+    accept = request.headers.get("accept", "").lower()
+    is_browser = "text/html" in accept or (
+        request.url.path.startswith("/sales") and not request.url.path.startswith("/api/")
+    )
+    if is_browser and request.method == "GET":
+        next_url = request.url.path
+        if request.url.query:
+            next_url += f"?{request.url.query}"
+        raise HTTPException(
+            status_code=status.HTTP_303_SEE_OTHER,
+            headers={"Location": f"/sales/login?next={next_url}"},
+        )
+
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Authentication required. Please log in.",
+        headers={"WWW-Authenticate": "Cookie"},
+    )
+
+
+def _initialize_app_db_runtime(target_app: FastAPI) -> Optional[DatabaseRuntimeConfig]:
+    """
+    Validate and activate app-owned DatabaseRuntimeConfig during FastAPI lifespan startup.
+    Unconfigured apps (db_runtime_spec is None) remain legacy.
+    """
+    spec = getattr(target_app.state, "db_runtime_spec", None)
+    if spec is None:
+        return None
+
+    holder: DatabaseRuntimeConfigHolder = target_app.state.db_runtime_holder
+    try:
+        if "config" in spec:
+            cfg: DatabaseRuntimeConfig = spec["config"]
+            cfg.validate_consistency()
+            active_cfg = holder.initialize(cfg)
+        else:
+            active_cfg = holder.initialize_from_resolution(
+                db_path=spec.get("db_path"),
+                policy=spec["policy"],
+                protected_roots=spec.get("protected_roots"),
+                repo_root=spec.get("repo_root"),
+            )
+
+        if active_cfg.policy is not ResolutionPolicy.CENTRALIZED_OPERATIONAL:
+            raise ValueError(
+                "Active HTTP runtime composition requires ResolutionPolicy.CENTRALIZED_OPERATIONAL, "
+                f"got {active_cfg.policy.value!r}."
+            )
+
+        if spec.get("require_existing_db", True) and not active_cfg.canonical_db_path.is_file():
+            raise DatabaseResolutionError(
+                f"Configured primary database does not exist: '{active_cfg.canonical_db_path}'."
+            )
+
+        # Validate authentication singleton compatibility at startup before serving any request
+        _get_runtime_auth_service(active_cfg)
+
+        target_app.state.db_runtime_started = True
+        target_app.state.db_runtime_failed = None
+        return active_cfg
+    except Exception as exc:
+        target_app.state.db_runtime_started = False
+        target_app.state.db_runtime_failed = exc
+        raise
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Lifecycle manager: initializes SalesAI AI services on startup without blocking on Ollama."""
+    """Lifecycle manager: validates DB runtime first, then initializes SalesAI AI services without blocking on Ollama."""
+    _initialize_app_db_runtime(app)
     print("🚀 Initializing SalesAI services...")
     with _llm_client_lock:
         try:
@@ -85,6 +233,7 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         print("🛑 Shutting down SalesAI Gateway.")
+        app.state.db_runtime_started = False
         with _llm_client_lock:
             app.state.llm_client = None
         with _sales_llm_client_lock:
@@ -97,6 +246,10 @@ app = FastAPI(
     version="0.2.0",
     lifespan=lifespan,
 )
+app.state.db_runtime_holder = DatabaseRuntimeConfigHolder()
+app.state.db_runtime_spec = None
+app.state.db_runtime_started = False
+app.state.db_runtime_failed = None
 
 # Enable CORS for local Revit clients and development tools
 app.add_middleware(
@@ -107,8 +260,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# SEC-01 / ARCH-01C2: Global Operator Authentication & Fail-Closed Bootstrap Middleware
-@app.middleware("http")
+
 async def operator_security_middleware(request: Request, call_next):
     from backend.operator_auth import (
         get_auth_service,
@@ -123,7 +275,121 @@ async def operator_security_middleware(request: Request, call_next):
         or path.startswith("/static/")
     )
 
-    # 2. Check operator authentication service & provisioned user count (preserve baseline public-route order)
+    # 1b. Explicitly configured centralized HTTP runtime gate (fail closed; zero legacy fallback)
+    app_obj = getattr(request, "app", None)
+    app_state = getattr(app_obj, "state", None) if app_obj is not None else None
+    runtime_spec = getattr(app_state, "db_runtime_spec", None) if app_state is not None else None
+    if runtime_spec is not None:
+        holder: Optional[DatabaseRuntimeConfigHolder] = getattr(
+            app_state, "db_runtime_holder", None
+        )
+        started = bool(getattr(app_state, "db_runtime_started", False))
+        active_cfg = holder.active_config if holder is not None else None
+        if not started or active_cfg is None:
+            request.state.current_user = None
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"detail": "Database runtime configuration is not initialized."},
+            )
+        try:
+            active_cfg.validate_consistency()
+        except Exception:
+            request.state.current_user = None
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"detail": "Service database configuration is unavailable."},
+            )
+
+        token = _ACTIVE_HTTP_DB_RUNTIME.set(active_cfg)
+        try:
+            try:
+                auth_svc = _get_runtime_auth_service(active_cfg)
+                user_count = auth_svc.get_user_count()
+            except Exception:
+                request.state.current_user = None
+                return JSONResponse(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    content={"detail": "Operator authentication service is unavailable."},
+                )
+
+            if is_public:
+                request.state.current_user = _validate_session_with_auth_service(request, auth_svc)
+                try:
+                    return await call_next(request)
+                except (
+                    DatabaseResolutionError,
+                    DatabaseConfigurationConflictError,
+                    ProtectedDatabasePathError,
+                ):
+                    return JSONResponse(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        content={"detail": "Service database configuration is unavailable."},
+                    )
+                except SuppressionLookupError:
+                    return JSONResponse(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        content={"detail": "Authoritative suppression service is unavailable."},
+                    )
+
+            if user_count <= 0:
+                request.state.current_user = None
+                return JSONResponse(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    content={
+                        "detail": (
+                            "Operator authentication is not initialized. "
+                            "Administrator setup via CLI is required before accessing protected routes."
+                        )
+                    },
+                )
+
+            try:
+                user = _validate_session_with_auth_service(request, auth_svc)
+            except Exception:
+                request.state.current_user = None
+                return JSONResponse(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    content={"detail": "Operator authentication service is unavailable."},
+                )
+
+            if not user:
+                accept = request.headers.get("accept", "").lower()
+                is_html_req = "text/html" in accept or path.startswith("/sales") and not path.startswith("/api/")
+                if is_html_req and request.method == "GET":
+                    next_url = path
+                    if request.url.query:
+                        next_url += f"?{request.url.query}"
+                    return RedirectResponse(
+                        url=f"/sales/login?next={next_url}",
+                        status_code=status.HTTP_303_SEE_OTHER,
+                    )
+                return JSONResponse(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    content={"detail": "Authentication required. Please log in."},
+                    headers={"WWW-Authenticate": "Cookie"},
+                )
+
+            request.state.current_user = user
+            try:
+                return await call_next(request)
+            except (
+                DatabaseResolutionError,
+                DatabaseConfigurationConflictError,
+                ProtectedDatabasePathError,
+            ):
+                return JSONResponse(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    content={"detail": "Service database configuration is unavailable."},
+                )
+            except SuppressionLookupError:
+                return JSONResponse(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    content={"detail": "Authoritative suppression service is unavailable."},
+                )
+        finally:
+            _ACTIVE_HTTP_DB_RUNTIME.reset(token)
+
+    # 2. Legacy unconfigured path: preserve baseline public-route & auth order
     try:
         auth_svc = get_auth_service()
         user_count = auth_svc.get_user_count()
@@ -185,6 +451,9 @@ async def operator_security_middleware(request: Request, call_next):
     # Attach authenticated user to request.state for downstream views & audits
     request.state.current_user = user
     return await call_next(request)
+
+
+app.middleware("http")(operator_security_middleware)
 
 static_path = Path(__file__).parent / "static"
 if static_path.exists():
@@ -289,7 +558,18 @@ def health_check():
 )
 async def login_admin(credentials: LoginRequest):
     """Authenticate administrator and issue signed JWT bearer token."""
-    if not authenticate_admin(credentials.username, credentials.password):
+    active_cfg = get_active_http_db_runtime()
+    if active_cfg is not None:
+        auth_svc = _get_runtime_auth_service(active_cfg)
+        authenticated = authenticate_admin(
+            credentials.username,
+            credentials.password,
+            auth_service=auth_svc,
+        )
+    else:
+        authenticated = authenticate_admin(credentials.username, credentials.password)
+
+    if not authenticated:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid administrative username or password.",
@@ -511,41 +791,60 @@ def get_sending_services(
     db_path: Optional[Union[str, os.PathLike[str]]] = None,
     db_mode: Optional[Any] = None,
     protected_roots: Optional[Any] = None,
+    runtime_config: Optional[DatabaseRuntimeConfig] = None,
 ):
     from backend.db_path import BackendDbMode, resolve_backend_db_path
 
-    effective_mode = BackendDbMode.LEGACY_P4 if db_mode is None else db_mode
-    if not isinstance(effective_mode, BackendDbMode):
-        raise TypeError(f"db_mode must be a BackendDbMode or None, not {type(db_mode).__name__}")
-
-    centralized_modes = (
-        BackendDbMode.CENTRALIZED_OPERATIONAL,
-        BackendDbMode.CENTRALIZED_STRICT,
-        BackendDbMode.CENTRALIZED_LEGACY,
-    )
-    if effective_mode not in centralized_modes and effective_mode is not BackendDbMode.LEGACY_P4:
-        raise ValueError(
-            f"Unsupported db_mode {effective_mode!r} for get_sending_services; "
-            "use None/LEGACY_P4 or a centralized BackendDbMode."
-        )
-    if db_path is not None and effective_mode not in centralized_modes:
-        raise ValueError(
-            "Explicit db_path in get_sending_services requires a centralized db_mode "
-            "(CENTRALIZED_OPERATIONAL, CENTRALIZED_STRICT, or CENTRALIZED_LEGACY)."
-        )
-
-    if effective_mode in centralized_modes:
-        resolved_db = resolve_backend_db_path(
-            db_path,
-            mode=effective_mode,
-            allow_memory=False,
-            protected_roots=protected_roots,
-        )
+    active_runtime = runtime_config if runtime_config is not None else get_active_http_db_runtime()
+    if active_runtime is not None:
+        if not isinstance(active_runtime, DatabaseRuntimeConfig):
+            raise TypeError(
+                f"runtime_config must be a DatabaseRuntimeConfig or None, not {type(active_runtime).__name__}"
+            )
+        if db_mode is not None:
+            if not isinstance(db_mode, BackendDbMode):
+                raise TypeError(f"db_mode must be a BackendDbMode or None, not {type(db_mode).__name__}")
+            expected_mode = backend_db_mode_for_policy(active_runtime.policy)
+            if db_mode is not expected_mode:
+                raise DatabaseConfigurationDriftError(
+                    f"Sending service db_mode {db_mode.value!r} conflicts with active runtime "
+                    f"policy mode {expected_mode.value!r}."
+                )
+        active_runtime.validate_consistency(db_path=db_path, protected_roots=protected_roots)
+        resolved_db = active_runtime.db_path_str
     else:
-        resolved_db = resolve_backend_db_path(
-            mode=BackendDbMode.LEGACY_P4,
-            protected_roots=protected_roots,
+        effective_mode = BackendDbMode.LEGACY_P4 if db_mode is None else db_mode
+        if not isinstance(effective_mode, BackendDbMode):
+            raise TypeError(f"db_mode must be a BackendDbMode or None, not {type(db_mode).__name__}")
+
+        centralized_modes = (
+            BackendDbMode.CENTRALIZED_OPERATIONAL,
+            BackendDbMode.CENTRALIZED_STRICT,
+            BackendDbMode.CENTRALIZED_LEGACY,
         )
+        if effective_mode not in centralized_modes and effective_mode is not BackendDbMode.LEGACY_P4:
+            raise ValueError(
+                f"Unsupported db_mode {effective_mode!r} for get_sending_services; "
+                "use None/LEGACY_P4 or a centralized BackendDbMode."
+            )
+        if db_path is not None and effective_mode not in centralized_modes:
+            raise ValueError(
+                "Explicit db_path in get_sending_services requires a centralized db_mode "
+                "(CENTRALIZED_OPERATIONAL, CENTRALIZED_STRICT, or CENTRALIZED_LEGACY)."
+            )
+
+        if effective_mode in centralized_modes:
+            resolved_db = resolve_backend_db_path(
+                db_path,
+                mode=effective_mode,
+                allow_memory=False,
+                protected_roots=protected_roots,
+            )
+        else:
+            resolved_db = resolve_backend_db_path(
+                mode=BackendDbMode.LEGACY_P4,
+                protected_roots=protected_roots,
+            )
 
     store = ReviewStore(db_path=resolved_db)
     approval_svc = ApprovalService(store)
@@ -789,12 +1088,91 @@ def get_discovery_services(
     db_path: Optional[object] = None,
     db_mode: Optional[object] = None,
     protected_roots: Optional[object] = None,
+    runtime_config: Optional[object] = None,
 ):
     global _discovery_store_inst, _discovery_registry_inst, _discovery_classifier_inst, _discovery_engine_inst, _discovery_cache_key
-    from backend.db_path import BackendDbMode, resolve_backend_db_path
+    import sys as _sys
+    from backend.db_path import BackendDbMode, backend_db_mode_for_policy, resolve_backend_db_path
     from sales_engine.db_resolver import DatabaseConfigurationConflictError
+    from sales_engine.db_runtime import DatabaseConfigurationDriftError, DatabaseRuntimeConfig
     from sales_engine.discovery_v2.bridges import Phase9AuthorityBridge
-    from sales_engine.discovery_v2.db_path import resolve_discovery_db_path
+    from sales_engine.discovery_v2.db_path import (
+        DiscoveryDbMode,
+        discovery_db_mode_for_policy,
+        resolve_discovery_db_path,
+    )
+
+    if runtime_config is not None:
+        active_runtime = runtime_config
+    else:
+        _rt_getter = globals().get("get_active_http_db_runtime")
+        if _rt_getter is None:
+            _main_mod = _sys.modules.get("backend.main")
+            _rt_getter = getattr(_main_mod, "get_active_http_db_runtime", None) if _main_mod is not None else None
+        active_runtime = _rt_getter() if callable(_rt_getter) else None
+
+    effective_bridge_mode = None
+    effective_protected_roots = protected_roots
+
+    if active_runtime is not None:
+        if not isinstance(active_runtime, DatabaseRuntimeConfig):
+            raise TypeError(
+                f"runtime_config must be a DatabaseRuntimeConfig or None, not {type(active_runtime).__name__}"
+            )
+        expected_backend_mode = backend_db_mode_for_policy(active_runtime.policy)
+        if db_mode is not None:
+            if not isinstance(db_mode, BackendDbMode):
+                raise TypeError(f"db_mode must be a BackendDbMode or None, not {type(db_mode).__name__}")
+            if db_mode is not expected_backend_mode:
+                raise DatabaseConfigurationDriftError(
+                    f"Discovery service db_mode {db_mode.value!r} conflicts with active runtime "
+                    f"policy mode {expected_backend_mode.value!r}."
+                )
+        active_runtime.validate_consistency(db_path=db_path, protected_roots=protected_roots)
+        effective_bridge_mode = discovery_db_mode_for_policy(active_runtime.policy)
+        effective_protected_roots = (
+            (*active_runtime.protected_roots, *protected_roots)
+            if protected_roots is not None
+            else active_runtime.protected_roots
+        )
+        with _discovery_cache_lock:
+            store_db, store_key = _prepare_discovery_cache_target(active_runtime.db_path_str)
+            registry_db, registry_key = store_db, store_key
+            mode_token = expected_backend_mode.value
+            current_key = (mode_token, store_key, registry_key)
+
+            if _discovery_cache_key is not None:
+                if current_key != _discovery_cache_key:
+                    raise DatabaseConfigurationConflictError(
+                        "Discovery singleton cache already initialized for "
+                        f"{_discovery_cache_key}, cannot rebind to {current_key}"
+                    )
+                return (
+                    _discovery_store_inst,
+                    _discovery_registry_inst,
+                    _discovery_classifier_inst,
+                    _discovery_engine_inst,
+                )
+
+            cand_store = _CandidateStore(db_path=store_db)
+            registry = _SourceRegistry(db_path=registry_db)
+            authority_bridge = Phase9AuthorityBridge(
+                db_path=cand_store.db_path,
+                db_mode=effective_bridge_mode,
+                protected_roots=effective_protected_roots,
+            )
+            classifier = _CompanyClassifier(suppression_store=authority_bridge)
+            engine = _DiscoveryEngineV2(
+                candidate_store=cand_store,
+                classifier=classifier,
+                source_registry=registry,
+            )
+            _discovery_store_inst = cand_store
+            _discovery_registry_inst = registry
+            _discovery_classifier_inst = classifier
+            _discovery_engine_inst = engine
+            _discovery_cache_key = current_key
+            return cand_store, registry, classifier, engine
 
     if db_mode is not None and not isinstance(db_mode, BackendDbMode):
         raise TypeError(f"db_mode must be a BackendDbMode or None, not {type(db_mode).__name__}")
@@ -827,6 +1205,11 @@ def get_discovery_services(
             store_db, store_key = _prepare_discovery_cache_target(resolved_db)
             registry_db, registry_key = store_db, store_key
             mode_token = db_mode.value
+            effective_bridge_mode = {
+                BackendDbMode.CENTRALIZED_OPERATIONAL: DiscoveryDbMode.CENTRALIZED_OPERATIONAL,
+                BackendDbMode.CENTRALIZED_STRICT: DiscoveryDbMode.CENTRALIZED_STRICT,
+                BackendDbMode.CENTRALIZED_LEGACY: DiscoveryDbMode.CENTRALIZED_LEGACY,
+            }.get(db_mode)
         else:
             raw_store_db = resolve_backend_db_path(
                 mode=BackendDbMode.LEGACY_P3,
@@ -859,7 +1242,14 @@ def get_discovery_services(
 
         cand_store = _CandidateStore(db_path=store_db)
         registry = _SourceRegistry(db_path=registry_db)
-        authority_bridge = Phase9AuthorityBridge(db_path=cand_store.db_path)
+        if effective_bridge_mode is not None:
+            authority_bridge = Phase9AuthorityBridge(
+                db_path=cand_store.db_path,
+                db_mode=effective_bridge_mode,
+                protected_roots=protected_roots,
+            )
+        else:
+            authority_bridge = Phase9AuthorityBridge(db_path=cand_store.db_path)
         classifier = _CompanyClassifier(suppression_store=authority_bridge)
         engine = _DiscoveryEngineV2(
             candidate_store=cand_store,
@@ -1414,4 +1804,113 @@ def import_historical_data_endpoint(req: HistoricalImportApiRequest):
         "duplicates_skipped": result.duplicates_skipped,
         "errors": result.errors,
     }
+
+
+def create_app(
+    *,
+    db_runtime_config: Optional[DatabaseRuntimeConfig] = None,
+    db_path: Optional[Union[str, os.PathLike[str]]] = None,
+    db_mode: Optional[Union[ResolutionPolicy, BackendDbMode]] = None,
+    protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+    repo_root: Optional[Union[str, os.PathLike[str]]] = None,
+    require_existing_db: bool = True,
+) -> FastAPI:
+    """
+    Trusted internal FastAPI application composition factory (DB-FINAL-B5B).
+
+    - Default (`create_app()` with no arguments): preserves legacy application
+      behavior identical to `uvicorn backend.main:app`.
+    - Explicit centralized composition (`db_runtime_config` or `db_mode` set to
+      `CENTRALIZED_OPERATIONAL`): binds an app-owned `DatabaseRuntimeConfigHolder`
+      validated during lifespan startup before storage initialization and propagated
+      across authentication, discovery, sending, inbox, analytics, console, and
+      direct Mail-Ops routes.
+    """
+    from backend.operator_auth import require_authenticated_operator
+
+    spec: Optional[Dict[str, Any]] = None
+    if db_runtime_config is not None:
+        if not isinstance(db_runtime_config, DatabaseRuntimeConfig):
+            raise TypeError(
+                "db_runtime_config must be a DatabaseRuntimeConfig or None, "
+                f"not {type(db_runtime_config).__name__}"
+            )
+        if db_runtime_config.policy is not ResolutionPolicy.CENTRALIZED_OPERATIONAL:
+            raise ValueError(
+                "create_app centralized composition requires ResolutionPolicy.CENTRALIZED_OPERATIONAL, "
+                f"got {db_runtime_config.policy.value!r}."
+            )
+        if db_path is not None or db_mode is not None or protected_roots is not None or repo_root is not None:
+            raise ValueError(
+                "Cannot combine db_runtime_config with separate db_path/db_mode/protected_roots/repo_root."
+            )
+        spec = {
+            "config": db_runtime_config,
+            "require_existing_db": bool(require_existing_db),
+        }
+    elif db_mode is not None:
+        if db_mode is ResolutionPolicy.CENTRALIZED_OPERATIONAL or db_mode is BackendDbMode.CENTRALIZED_OPERATIONAL:
+            selected_policy = ResolutionPolicy.CENTRALIZED_OPERATIONAL
+        elif isinstance(db_mode, (ResolutionPolicy, BackendDbMode)):
+            raise ValueError(
+                "create_app centralized composition requires CENTRALIZED_OPERATIONAL, "
+                f"got {db_mode.value!r}."
+            )
+        else:
+            raise TypeError(
+                f"db_mode must be ResolutionPolicy, BackendDbMode, or None, not {type(db_mode).__name__}"
+            )
+        spec = {
+            "db_path": db_path,
+            "policy": selected_policy,
+            "protected_roots": protected_roots,
+            "repo_root": repo_root,
+            "require_existing_db": bool(require_existing_db),
+        }
+    elif db_path is not None or protected_roots is not None or repo_root is not None:
+        raise ValueError(
+            "Explicit db_path/protected_roots/repo_root in create_app requires explicit "
+            "db_runtime_config or db_mode=CENTRALIZED_OPERATIONAL."
+        )
+
+    instance = FastAPI(
+        title=app.title,
+        description=app.description,
+        version=app.version,
+        lifespan=lifespan,
+    )
+    instance.state.db_runtime_holder = DatabaseRuntimeConfigHolder()
+    instance.state.db_runtime_spec = spec
+    instance.state.db_runtime_started = False
+    instance.state.db_runtime_failed = None
+
+    instance.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    instance.middleware("http")(operator_security_middleware)
+
+    instance.include_router(sales_ui_router)
+    instance.include_router(sales_inbox_api_router)
+    instance.include_router(sales_analytics_api_router)
+
+    included_keys = {
+        (getattr(r, "path", None), frozenset(getattr(r, "methods", ()) or ()))
+        for r in instance.router.routes
+    }
+    builtin_doc_paths = {"/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc"}
+    for route in app.router.routes:
+        r_path = getattr(route, "path", None)
+        if r_path in builtin_doc_paths:
+            continue
+        r_key = (r_path, frozenset(getattr(route, "methods", ()) or ()))
+        if r_key in included_keys:
+            continue
+        instance.router.routes.append(route)
+
+    instance.dependency_overrides[require_authenticated_operator] = _require_authenticated_operator_runtime
+    return instance
 

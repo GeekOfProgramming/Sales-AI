@@ -1,10 +1,16 @@
 from collections.abc import Sequence
 import os
+import sys
 from typing import Optional, List, Dict, Any, Union
 from fastapi import APIRouter, HTTPException, status, Body
 from pydantic import BaseModel, Field
 
-from backend.db_path import BackendDbMode, resolve_backend_db_path
+from backend.db_path import (
+    BackendDbMode,
+    backend_db_mode_for_policy,
+    resolve_backend_db_path,
+)
+from sales_engine.db_runtime import DatabaseConfigurationDriftError, DatabaseRuntimeConfig
 from sales_engine.inbox.store import InboxStore
 from sales_engine.inbox.sync import InboxSyncManager
 from sales_engine.inbox.reply_sender import ReplySendOrchestrator
@@ -21,43 +27,65 @@ from sales_engine.inbox.models import ConversationEvent
 router = APIRouter(prefix="/api/sales", tags=["Sales-Inbox-API"])
 
 
+def _get_active_http_db_runtime() -> Optional[DatabaseRuntimeConfig]:
+    main_mod = sys.modules.get("backend.main")
+    getter = getattr(main_mod, "get_active_http_db_runtime", None) if main_mod is not None else None
+    return getter() if callable(getter) else None
+
+
 def get_inbox_services(
     *,
     db_path: Optional[Union[str, os.PathLike[str]]] = None,
     db_mode: BackendDbMode = BackendDbMode.LEGACY_P2,
     protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+    runtime_config: Optional[DatabaseRuntimeConfig] = None,
 ):
     if not isinstance(db_mode, BackendDbMode):
         raise TypeError(f"db_mode must be a BackendDbMode, not {type(db_mode).__name__}")
 
-    centralized_modes = (
-        BackendDbMode.CENTRALIZED_OPERATIONAL,
-        BackendDbMode.CENTRALIZED_STRICT,
-        BackendDbMode.CENTRALIZED_LEGACY,
-    )
-    if db_mode not in centralized_modes and db_mode is not BackendDbMode.LEGACY_P2:
-        raise ValueError(
-            f"Unsupported db_mode {db_mode!r} for get_inbox_services; "
-            "use LEGACY_P2 or a centralized BackendDbMode."
-        )
-    if db_path is not None and db_mode not in centralized_modes:
-        raise ValueError(
-            "Explicit db_path in get_inbox_services requires a centralized db_mode "
-            "(CENTRALIZED_OPERATIONAL, CENTRALIZED_STRICT, or CENTRALIZED_LEGACY)."
-        )
-
-    if db_mode in centralized_modes:
-        resolved_db = resolve_backend_db_path(
-            db_path,
-            mode=db_mode,
-            allow_memory=False,
-            protected_roots=protected_roots,
-        )
+    active_runtime = runtime_config if runtime_config is not None else _get_active_http_db_runtime()
+    if active_runtime is not None:
+        if not isinstance(active_runtime, DatabaseRuntimeConfig):
+            raise TypeError(
+                f"runtime_config must be a DatabaseRuntimeConfig or None, not {type(active_runtime).__name__}"
+            )
+        expected_mode = backend_db_mode_for_policy(active_runtime.policy)
+        if db_mode is not BackendDbMode.LEGACY_P2 and db_mode is not expected_mode:
+            raise DatabaseConfigurationDriftError(
+                f"Inbox service db_mode {db_mode.value!r} conflicts with active runtime "
+                f"policy mode {expected_mode.value!r}."
+            )
+        active_runtime.validate_consistency(db_path=db_path, protected_roots=protected_roots)
+        resolved_db = active_runtime.db_path_str
     else:
-        resolved_db = resolve_backend_db_path(
-            mode=BackendDbMode.LEGACY_P2,
-            protected_roots=protected_roots,
+        centralized_modes = (
+            BackendDbMode.CENTRALIZED_OPERATIONAL,
+            BackendDbMode.CENTRALIZED_STRICT,
+            BackendDbMode.CENTRALIZED_LEGACY,
         )
+        if db_mode not in centralized_modes and db_mode is not BackendDbMode.LEGACY_P2:
+            raise ValueError(
+                f"Unsupported db_mode {db_mode!r} for get_inbox_services; "
+                "use LEGACY_P2 or a centralized BackendDbMode."
+            )
+        if db_path is not None and db_mode not in centralized_modes:
+            raise ValueError(
+                "Explicit db_path in get_inbox_services requires a centralized db_mode "
+                "(CENTRALIZED_OPERATIONAL, CENTRALIZED_STRICT, or CENTRALIZED_LEGACY)."
+            )
+
+        if db_mode in centralized_modes:
+            resolved_db = resolve_backend_db_path(
+                db_path,
+                mode=db_mode,
+                allow_memory=False,
+                protected_roots=protected_roots,
+            )
+        else:
+            resolved_db = resolve_backend_db_path(
+                mode=BackendDbMode.LEGACY_P2,
+                protected_roots=protected_roots,
+            )
 
     cand_store = CandidateStore(db_path=resolved_db)
     inbox_store = InboxStore(db_path=resolved_db)
