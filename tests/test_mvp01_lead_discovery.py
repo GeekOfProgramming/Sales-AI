@@ -29,21 +29,24 @@ import os
 import tempfile
 import pytest
 import openpyxl
-from fastapi.testclient import TestClient
 
-from backend.main import app
 from backend.sales_ui.router import get_console_services, sanitize_spreadsheet_cell
 from sales_engine.candidates.candidate_store import CandidateStore
 from sales_engine.historical.importer import HistoricalImporter, HistoricalRecord
-from sales_engine.discovery_v2.source_registry import SourceRegistry
-from sales_engine.discovery_v2.adapters import create_search_engine_adapter, create_ats_adapter, create_directory_adapter
+from sales_engine.discovery_v2.source_registry import SourceRegistry, SourceConfig
+from sales_engine.discovery_v2.adapters import (
+    create_search_engine_adapter,
+    create_ats_adapter,
+    create_directory_adapter,
+    get_default_adapter_for_source,
+)
 from backend.schemas import NormalizedSearchResult
+from tests.support.authenticated_client import open_authenticated_test_client
 
 
 @pytest.fixture
-def test_db():
-    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as f:
-        db_path = f.name
+def test_db(tmp_path):
+    db_path = str(tmp_path / "mvp01_lead_discovery.db")
     old_env = os.environ.get("SALES_OUTREACH_DB")
     os.environ["SALES_OUTREACH_DB"] = db_path
     yield db_path
@@ -51,16 +54,12 @@ def test_db():
         os.environ["SALES_OUTREACH_DB"] = old_env
     else:
         os.environ.pop("SALES_OUTREACH_DB", None)
-    if os.path.exists(db_path):
-        try:
-            os.remove(db_path)
-        except PermissionError:
-            pass
 
 
 @pytest.fixture
 def client(test_db):
-    return TestClient(app)
+    with open_authenticated_test_client(test_db) as session:
+        yield session.client
 
 
 def create_synthetic_pybim_workbook(file_path: str):
@@ -180,7 +179,7 @@ def test_brave_adapter_no_fabricated_defaults(monkeypatch):
 
     # Mock Brave provider returning realistic architectural search result
     class MockProvider:
-        async def search(self, query: str, num_results: int = 10):
+        async def search(self, query: str, num_results: int = 10, country=None, search_lang=None):
             return [
                 NormalizedSearchResult(
                     query=query,
@@ -230,11 +229,24 @@ def test_brave_adapter_no_fabricated_defaults(monkeypatch):
 # -----------------------------------------------------------------------------
 def test_unimplemented_adapters_report_not_available():
     registry = SourceRegistry()
-    ats_cfg = registry.get_source("ats_greenhouse")
-    assert ats_cfg is not None
-    assert ats_cfg.adapter_status == "NOT_AVAILABLE"
+    # Sources without a configured crawler/base_url or unknown adapter_id report NOT_AVAILABLE
+    dir_cfg = registry.get_source("italy_engineering_directory")
+    assert dir_cfg is not None
+    dir_adapter = create_directory_adapter(dir_cfg)
+    with pytest.raises(RuntimeError, match="NOT_AVAILABLE"):
+        dir_adapter("test query")
 
-    adapter = create_ats_adapter(ats_cfg)
+    unimpl_ats_cfg = SourceConfig(
+        id="unimplemented_ats_stub",
+        name="Unimplemented ATS Stub",
+        type="ats",
+        adapter_id="unimplemented_custom_ats",
+        base_url=None,
+    )
+    assert get_default_adapter_for_source(unimpl_ats_cfg) is None
+    assert unimpl_ats_cfg.adapter_status == "NOT_AVAILABLE"
+
+    adapter = create_ats_adapter(unimpl_ats_cfg)
     with pytest.raises(RuntimeError, match="NOT_AVAILABLE"):
         adapter("test query")
 
@@ -252,13 +264,13 @@ def test_candidate_review_actions(client, test_db):
     )
 
     csrf_resp = client.get(f"/sales/candidates/{cand.candidate_id}")
-    csrf_token = csrf_resp.cookies.get("sales_csrf_token")
+    assert csrf_resp.status_code == 200
+    csrf_token = csrf_resp.cookies.get("sales_csrf_token") or client.cookies.get("sales_csrf_token")
 
     # 1. Approve candidate
     resp_approve = client.post(
         f"/sales/candidates/{cand.candidate_id}/review",
-        data={"decision": "approve", "notes": "Target BIM consultant"},
-        cookies={"sales_csrf_token": csrf_token},
+        data={"decision": "approve", "notes": "Target BIM consultant", "csrf_token": csrf_token},
         headers={"x-csrf-token": csrf_token},
         follow_redirects=True,
     )
@@ -272,8 +284,7 @@ def test_candidate_review_actions(client, test_db):
     # 2. Reject candidate
     resp_reject = client.post(
         f"/sales/candidates/{cand.candidate_id}/review",
-        data={"decision": "reject", "notes": "No BIM operations"},
-        cookies={"sales_csrf_token": csrf_token},
+        data={"decision": "reject", "notes": "No BIM operations", "csrf_token": csrf_token},
         headers={"x-csrf-token": csrf_token},
         follow_redirects=True,
     )
@@ -296,11 +307,11 @@ def test_export_formula_injection_protection(client, test_db):
     )
     # Approve candidate via review action
     csrf_resp = client.get(f"/sales/candidates/{cand.candidate_id}")
-    csrf_token = csrf_resp.cookies.get("sales_csrf_token")
+    assert csrf_resp.status_code == 200
+    csrf_token = csrf_resp.cookies.get("sales_csrf_token") or client.cookies.get("sales_csrf_token")
     client.post(
         f"/sales/candidates/{cand.candidate_id}/review",
-        data={"decision": "approve", "notes": "Approved test lead"},
-        cookies={"sales_csrf_token": csrf_token},
+        data={"decision": "approve", "notes": "Approved test lead", "csrf_token": csrf_token},
         headers={"x-csrf-token": csrf_token},
     )
 

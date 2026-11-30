@@ -1,11 +1,14 @@
 import pytest
 from unittest.mock import patch, AsyncMock
-from fastapi.testclient import TestClient
-from backend.main import app
 from sales_engine.discovery.url_classifier import URLClassifier
 from backend.schemas import WebsiteProfile, GeneratedQueriesResponse, GeneratedQuery
+from tests.support.authenticated_client import open_authenticated_test_client
 
-client = TestClient(app)
+
+@pytest.fixture
+def auth_session(tmp_path):
+    with open_authenticated_test_client(tmp_path / "test_discovery_api.db") as session:
+        yield session
 
 def test_url_classifier_normalization():
     classifier = URLClassifier()
@@ -36,7 +39,7 @@ def test_url_classifier_path_clues():
 @patch('sales_engine.discovery.query_generator.QueryGenerator.generate_queries')
 @patch('sales_engine.analysis.website_analyzer.WebsiteAnalyzer.analyze_website')
 @patch('sales_engine.web.website_fetcher.WebsiteFetcher.fetch_website_content')
-async def test_discovery_endpoint_success(mock_fetch, mock_analyze, mock_generate, mock_search):
+async def test_discovery_endpoint_success(mock_fetch, mock_analyze, mock_generate, mock_search, auth_session):
     mock_fetch.return_value = {"pages": []}
     mock_analyze.return_value = WebsiteProfile(
         company_name="PyBIM",
@@ -63,12 +66,16 @@ async def test_discovery_endpoint_success(mock_fetch, mock_analyze, mock_generat
         ]
     ]
     
-    response = client.post("/api/sales/discover", json={
-        "website_url": "https://pybim.com",
-        "countries": ["Germany"],
-        "max_queries": 2,
-        "results_per_query": 2
-    })
+    response = auth_session.client.post(
+        "/api/sales/discover",
+        json={
+            "website_url": "https://pybim.com",
+            "countries": ["Germany"],
+            "max_queries": 2,
+            "results_per_query": 2,
+        },
+        headers=auth_session.csrf_headers(),
+    )
     
     assert response.status_code == 200
     data = response.json()
@@ -83,7 +90,7 @@ async def test_discovery_endpoint_success(mock_fetch, mock_analyze, mock_generat
 @patch('sales_engine.discovery.query_generator.QueryGenerator.generate_queries')
 @patch('sales_engine.analysis.website_analyzer.WebsiteAnalyzer.analyze_website')
 @patch('sales_engine.web.website_fetcher.WebsiteFetcher.fetch_website_content')
-async def test_discovery_limits(mock_fetch, mock_analyze, mock_generate, mock_search):
+async def test_discovery_limits(mock_fetch, mock_analyze, mock_generate, mock_search, auth_session):
     # Test that max_queries and results_per_query limits are enforced
     mock_fetch.return_value = {"pages": []}
     mock_analyze.return_value = WebsiteProfile()
@@ -93,12 +100,16 @@ async def test_discovery_limits(mock_fetch, mock_analyze, mock_generate, mock_se
     mock_generate.return_value = GeneratedQueriesResponse(queries=queries)
     mock_search.return_value = []
     
-    response = client.post("/api/sales/discover", json={
-        "website_url": "https://pybim.com",
-        "countries": [],
-        "max_queries": 20, # Valid maximum
-        "results_per_query": 10 # Valid maximum
-    })
+    response = auth_session.client.post(
+        "/api/sales/discover",
+        json={
+            "website_url": "https://pybim.com",
+            "countries": [],
+            "max_queries": 20, # Valid maximum
+            "results_per_query": 10, # Valid maximum
+        },
+        headers=auth_session.csrf_headers(),
+    )
     
     assert response.status_code == 200
     data = response.json()
@@ -147,13 +158,17 @@ async def test_sales_llm_model_env():
         assert analyzer.model_name == "test-sales-model"
         assert generator.model_name == "test-sales-model"
 
-def test_validation_limits():
+def test_validation_limits(auth_session):
     # Test valid
-    response = client.post("/api/sales/discover", json={
-        "website_url": "https://pybim.com",
-        "max_queries": 25,
-        "results_per_query": 15
-    })
+    response = auth_session.client.post(
+        "/api/sales/discover",
+        json={
+            "website_url": "https://pybim.com",
+            "max_queries": 25,
+            "results_per_query": 15,
+        },
+        headers=auth_session.csrf_headers(),
+    )
     # Should fail validation due to le=20 and le=10
     assert response.status_code == 422
 
@@ -171,7 +186,7 @@ def test_validation_limits():
 @patch('sales_engine.discovery.query_generator.QueryGenerator.generate_queries')
 @patch('sales_engine.analysis.website_analyzer.WebsiteAnalyzer.analyze_website')
 @patch('sales_engine.web.website_fetcher.WebsiteFetcher.fetch_website_content')
-async def test_discovery_priority_sorting(mock_fetch, mock_analyze, mock_generate, mock_search):
+async def test_discovery_priority_sorting(mock_fetch, mock_analyze, mock_generate, mock_search, auth_session):
     mock_fetch.return_value = {"pages": []}
     mock_analyze.return_value = WebsiteProfile()
     
@@ -183,10 +198,15 @@ async def test_discovery_priority_sorting(mock_fetch, mock_analyze, mock_generat
     ])
     mock_search.return_value = []
     
-    response = client.post("/api/sales/discover", json={
-        "website_url": "https://pybim.com",
-        "max_queries": 2, # Will only take top 2 priorities
-    })
+    response = auth_session.client.post(
+        "/api/sales/discover",
+        json={
+            "website_url": "https://pybim.com",
+            "max_queries": 2, # Will only take top 2 priorities
+        },
+        headers=auth_session.csrf_headers(),
+    )
+    assert response.status_code == 200
     
     # Q2 (10) and Q3 (5) should be executed, Q1 (2) should be dropped
     executed_queries = [call.args[0] for call in mock_search.call_args_list]

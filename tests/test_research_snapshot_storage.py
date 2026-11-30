@@ -32,11 +32,10 @@ import sqlite3
 import pytest
 from pathlib import Path
 from unittest.mock import patch, MagicMock
-from fastapi.testclient import TestClient
 
-from backend.main import app
-from backend.sales_ui.router import CSRF_COOKIE_NAME, _RESEARCH_SESSION_CACHE
+from backend.sales_ui.router import _RESEARCH_SESSION_CACHE
 from sales_engine.candidates.candidate_store import CandidateStore
+from tests.support.authenticated_client import open_authenticated_test_client
 from sales_engine.candidates.models import CandidateCompany
 from sales_engine.leads.register_store import LeadRegisterStore
 from sales_engine.leads.register_models import LeadRegisterRecord
@@ -526,6 +525,14 @@ def test_08_refreshing_research_view_makes_zero_network_requests(test_env, monke
         use_llm=False,
         snapshot_store=snap_store,
     )
+    history = snap_store.list_snapshots_for_candidate(cand_id)
+    assert len(history) == 1
+    snap_id = history[0]["snapshot_id"]
+    checksum_prefix = history[0]["content_checksum"][:12]
+    loaded_snap = snap_store.get_snapshot_by_id(snap_id)
+    assert loaded_snap is not None
+    assert loaded_snap.candidate_id == cand_id
+    assert loaded_snap.pages_succeeded >= 1
 
     # Clear memory cache to force database load
     _RESEARCH_SESSION_CACHE.clear()
@@ -539,16 +546,21 @@ def test_08_refreshing_research_view_makes_zero_network_requests(test_env, monke
 
     monkeypatch.setattr("sales_engine.research.company_research_service.fetch_bounded_page", forbidden_fetch)
 
-    client = TestClient(app)
-    # Refresh/load page 3 times
-    for _ in range(3):
-        resp = client.get(f"/sales/candidates/{cand_id}/research")
-        assert resp.status_code == 200
-        assert "BS Progetti S.r.l." in resp.text
-        assert "04095420271" in resp.text
-        assert "Stored Snapshot (Offline Replay)" in resp.text
+    with open_authenticated_test_client(test_env["db_path"]) as session:
+        client = session.client
+        # Refresh/load page 3 times
+        for _ in range(3):
+            resp = client.get(f"/sales/candidates/{cand_id}/research")
+            assert resp.status_code == 200
+            assert "BS Progetti S.r.l." in resp.text
+            assert "04095420271" in resp.text
+            assert "Active Snapshot:" in resp.text
+            assert snap_id in resp.text
+            assert checksum_prefix in resp.text
+            assert "Research Snapshot History" in resp.text
 
     assert call_count == 0
+    assert len(snap_store.list_snapshots_for_candidate(cand_id)) == 1
 
 
 def test_09_research_again_creates_new_snapshot_preserving_history(test_env, monkeypatch):
@@ -875,14 +887,14 @@ def test_e2e_01_get_no_snapshot_displays_explicit_research_action(test_env):
     """Phase C Req 1: Initial GET when candidate has no snapshot displays explicit start action card."""
     _RESEARCH_SESSION_CACHE.clear()
     cand_id = "cand:domain:bs-eng.net"
-    client = TestClient(app)
-
-    resp = client.get(f"/sales/candidates/{cand_id}/research")
-    assert resp.status_code == 200
-    assert "No Research Snapshot Found" in resp.text
-    assert "Start Company Research" in resp.text
-    assert "BS Progetti S.r.l." in resp.text
-    assert "bs-eng.net" in resp.text
+    with open_authenticated_test_client(test_env["db_path"]) as session:
+        resp = session.client.get(f"/sales/candidates/{cand_id}/research")
+        assert resp.status_code == 200
+        assert "Not Crawled" in resp.text
+        assert "Active Snapshot: <code>None</code>" in resp.text
+        assert "Crawl Website" in resp.text
+        assert "BS Progetti S.r.l." in resp.text
+        assert "bs-eng.net" in resp.text
 
 
 def test_e2e_02_post_crawl_creates_snapshot_and_redirects(test_env, monkeypatch):
@@ -904,33 +916,32 @@ def test_e2e_02_post_crawl_creates_snapshot_and_redirects(test_env, monkeypatch)
         mock_crawl_6_pages,
     )
 
-    client = TestClient(app)
-    csrf_token = generate_csrf_token()
-    client.cookies.set(CSRF_COOKIE_NAME, csrf_token)
+    with open_authenticated_test_client(test_env["db_path"]) as session:
+        client = session.client
+        # POST triggers crawl and redirects
+        resp_post = client.post(
+            f"/sales/candidates/{cand_id}/research",
+            data=session.csrf_form(),
+            headers=session.csrf_headers(),
+            follow_redirects=False,
+        )
+        assert resp_post.status_code == 303
+        assert resp_post.headers["location"] == f"/sales/candidates/{cand_id}/research"
 
-    # POST triggers crawl and redirects
-    resp_post = client.post(
-        f"/sales/candidates/{cand_id}/research",
-        data={"csrf_token": csrf_token},
-        follow_redirects=False,
-    )
-    assert resp_post.status_code == 303
-    assert resp_post.headers["location"] == f"/sales/candidates/{cand_id}/research"
+        # Exactly 1 snapshot created
+        history = snap_store.list_snapshots_for_candidate(cand_id)
+        assert len(history) == 1
+        snap_id = history[0]["snapshot_id"]
+        assert snap_id.startswith("snap_")
 
-    # Exactly 1 snapshot created
-    history = snap_store.list_snapshots_for_candidate(cand_id)
-    assert len(history) == 1
-    snap_id = history[0]["snapshot_id"]
-    assert snap_id.startswith("snap_")
-
-    # Follow redirect with GET
-    resp_get = client.get(resp_post.headers["location"])
-    assert resp_get.status_code == 200
-    assert "Company Research &amp; Enrichment Review" in resp_get.text
-    assert "04095420271" in resp_get.text
-    assert "Via Roma 130" in resp_get.text
-    assert snap_id in resp_get.text
-    assert history[0]["content_checksum"][:16] in resp_get.text
+        # Follow redirect with GET
+        resp_get = client.get(resp_post.headers["location"])
+        assert resp_get.status_code == 200
+        assert "Company Research &amp; Enrichment Review" in resp_get.text
+        assert "04095420271" in resp_get.text
+        assert "Via Roma 130" in resp_get.text
+        assert snap_id in resp_get.text
+        assert history[0]["content_checksum"][:12] in resp_get.text
 
 
 def test_e2e_07_restart_clears_memory_reads_snapshot_without_networking(test_env, monkeypatch):
@@ -948,30 +959,48 @@ def test_e2e_07_restart_clears_memory_reads_snapshot_without_networking(test_env
         mock_crawl_6_pages,
     )
 
-    client = TestClient(app)
-    csrf_token = generate_csrf_token()
-    client.cookies.set(CSRF_COOKIE_NAME, csrf_token)
-    client.post(
-        f"/sales/candidates/{cand_id}/research",
-        data={"csrf_token": csrf_token},
-        follow_redirects=True,
-    )
+    with open_authenticated_test_client(test_env["db_path"]) as session:
+        client = session.client
+        post_resp = client.post(
+            f"/sales/candidates/{cand_id}/research",
+            data=session.csrf_form(),
+            headers=session.csrf_headers(),
+            follow_redirects=True,
+        )
+        assert post_resp.status_code == 200
 
-    # Simulate full process restart: clear in-memory session cache
-    _RESEARCH_SESSION_CACHE.clear()
+        history = snap_store.list_snapshots_for_candidate(cand_id)
+        assert len(history) == 1
+        snap_id = history[0]["snapshot_id"]
+        checksum_prefix = history[0]["content_checksum"][:12]
+        persisted_snap = snap_store.get_snapshot_by_id(snap_id)
+        assert persisted_snap is not None
+        assert persisted_snap.candidate_id == cand_id
+        assert persisted_snap.pages_succeeded >= 1
 
-    # Forbid all network calls
-    def forbidden_call(*args, **kwargs):
-        raise AssertionError("CRITICAL VIOLATION: Network call executed on restart GET view!")
+        # Simulate full process restart: clear in-memory session cache
+        _RESEARCH_SESSION_CACHE.clear()
 
-    monkeypatch.setattr("urllib.request.urlopen", forbidden_call)
-    monkeypatch.setattr("sales_engine.research.company_research_service.fetch_bounded_page", forbidden_call)
+        # Forbid all network calls
+        network_calls = 0
+        def forbidden_call(*args, **kwargs):
+            nonlocal network_calls
+            network_calls += 1
+            raise AssertionError("CRITICAL VIOLATION: Network call executed on restart GET view!")
 
-    # Fresh client GET
-    resp = client.get(f"/sales/candidates/{cand_id}/research")
-    assert resp.status_code == 200
-    assert "04095420271" in resp.text
-    assert "Stored Snapshot (Offline Replay)" in resp.text
+        monkeypatch.setattr("urllib.request.urlopen", forbidden_call)
+        monkeypatch.setattr("sales_engine.research.company_research_service.fetch_bounded_page", forbidden_call)
+
+        # Authenticated GET reads snapshot from disk with zero network calls
+        resp = client.get(f"/sales/candidates/{cand_id}/research")
+        assert resp.status_code == 200
+        assert "04095420271" in resp.text
+        assert "Active Snapshot:" in resp.text
+        assert snap_id in resp.text
+        assert checksum_prefix in resp.text
+        assert "Research Snapshot History" in resp.text
+        assert network_calls == 0
+        assert len(snap_store.list_snapshots_for_candidate(cand_id)) == 1
 
 
 def test_e2e_10_sqlite_write_failure_sanitized_without_unhandled_500(test_env, monkeypatch):
@@ -994,15 +1023,13 @@ def test_e2e_10_sqlite_write_failure_sanitized_without_unhandled_500(test_env, m
 
     monkeypatch.setattr("sales_engine.research.research_store.ResearchSnapshotStore.create_snapshot", failing_create_snapshot)
 
-    client = TestClient(app)
-    csrf_token = generate_csrf_token()
-    client.cookies.set(CSRF_COOKIE_NAME, csrf_token)
-
-    resp = client.post(
-        f"/sales/candidates/{cand_id}/research",
-        data={"csrf_token": csrf_token},
-        follow_redirects=True,
-    )
-    # Must redirect safely to review screen with clean operator error, NOT 500
-    assert resp.status_code == 200
-    assert "snapshot persistence failed" in resp.text.lower() or "error" in resp.text.lower()
+    with open_authenticated_test_client(test_env["db_path"]) as session:
+        resp = session.client.post(
+            f"/sales/candidates/{cand_id}/research",
+            data=session.csrf_form(),
+            headers=session.csrf_headers(),
+            follow_redirects=True,
+        )
+        # Must redirect safely to review screen with clean operator error, NOT 500
+        assert resp.status_code == 200
+        assert "snapshot persistence failed" in resp.text.lower() or "error" in resp.text.lower()

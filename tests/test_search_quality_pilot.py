@@ -20,11 +20,10 @@ Tests focused search quality improvements:
 import os
 import pytest
 from unittest.mock import patch, MagicMock, AsyncMock
-from fastapi.testclient import TestClient
 
-from backend.main import app
 from backend.schemas import NormalizedSearchResult
 from sales_engine.candidates.candidate_store import CandidateStore
+from tests.support.authenticated_client import open_authenticated_test_client
 from sales_engine.discovery.presets import (
     CATEGORY_PRESETS,
     REGIONAL_MARKET_SETTINGS,
@@ -271,11 +270,12 @@ def test_discovery_ui_dry_run_transparency(tmp_path):
     test_db = str(tmp_path / "dry_run_test.db")
     store = CandidateStore(db_path=test_db)
 
-    with patch.dict(os.environ, {"SALES_OUTREACH_DB": test_db, "BRAVE_SEARCH_API_KEY": "dummy_key_for_ui"}):
-        with TestClient(app) as client:
+    with patch.dict(os.environ, {"BRAVE_SEARCH_API_KEY": "dummy_key_for_ui"}):
+        with open_authenticated_test_client(test_db) as session:
+            client = session.client
             resp = client.get("/sales/discovery")
             assert resp.status_code == 200
-            csrf_token = resp.cookies.get("sales_csrf_token")
+            csrf_token = client.cookies.get("sales_csrf_token") or session.csrf_token
 
             # Post preview (Dry Run) with MEP Design in Padova
             dry_run_resp = client.post(
@@ -287,8 +287,8 @@ def test_discovery_ui_dry_run_transparency(tmp_path):
                     "category": "MEP Design",
                     "is_preview": "true",
                     "billing_confirmed": "true",
+                    "csrf_token": csrf_token,
                 },
-                cookies={"sales_csrf_token": csrf_token},
                 headers={"X-CSRF-Token": csrf_token},
                 follow_redirects=False,
             )

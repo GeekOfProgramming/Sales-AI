@@ -5,9 +5,7 @@ import os
 import uuid
 import pytest
 from unittest.mock import patch, MagicMock
-from fastapi.testclient import TestClient
 
-from backend.main import app
 from backend.sales_ui.router import get_console_services
 from sales_engine.candidates.candidate_store import CandidateStore
 from sales_engine.discovery_v2.source_registry import SourceRegistry, SourceConfig
@@ -18,15 +16,22 @@ from sales_engine.discovery_v2.scope import (
     DiscoveryRunner,
     preview_discovery_plan,
 )
+from tests.support.authenticated_client import open_authenticated_test_client
 
 
-class CsrfAwareClient(TestClient):
-    """TestClient that automatically supplies valid CSRF token and local origin."""
+class AuthenticatedCsrfClient:
+    """Authenticated client wrapper that supplies valid session CSRF token and local origin on POST."""
+
+    def __init__(self, session):
+        self.session = session
+        self.raw_client = session.client
+        self.csrf_token = session.csrf_token
+
+    def get(self, url, *args, **kwargs):
+        return self.session.client.get(url, *args, **kwargs)
+
     def post(self, url, *args, **kwargs):
-        token = self.cookies.get("sales_csrf_token") or "test_csrf_token_step3_valid"
-        if "sales_csrf_token" not in self.cookies:
-            self.cookies.set("sales_csrf_token", token)
-
+        token = self.session.client.cookies.get("sales_csrf_token") or self.csrf_token
         data = kwargs.get("data")
         if data is None:
             kwargs["data"] = {"csrf_token": token}
@@ -37,13 +42,14 @@ class CsrfAwareClient(TestClient):
 
         headers = kwargs.get("headers")
         if headers is None:
-            kwargs["headers"] = {"Origin": "http://testserver"}
-        elif "Origin" not in headers:
+            kwargs["headers"] = {"Origin": "http://testserver", "x-csrf-token": token}
+        else:
             headers_copy = dict(headers)
-            headers_copy["Origin"] = "http://testserver"
+            headers_copy.setdefault("Origin", "http://testserver")
+            headers_copy.setdefault("x-csrf-token", token)
             kwargs["headers"] = headers_copy
 
-        return super().post(url, *args, **kwargs)
+        return self.session.client.post(url, *args, **kwargs)
 
 
 @pytest.fixture
@@ -69,11 +75,6 @@ def temp_registry(tmp_path, temp_db):
 
 @pytest.fixture
 def client(temp_db, temp_cand_store, temp_scope_store, temp_registry, monkeypatch):
-    monkeypatch.setenv("SALESAI_DB_PATH", temp_db)
-    monkeypatch.setenv("SALES_OUTREACH_DB", temp_db)
-    monkeypatch.setenv("SALESAI_CANDIDATES_DB", temp_db)
-
-    # Override get_console_services in router
     def mock_get_console_services():
         svcs = get_console_services()
         svcs["cand_store"] = temp_cand_store
@@ -87,10 +88,9 @@ def client(temp_db, temp_cand_store, temp_scope_store, temp_registry, monkeypatc
         )
         return svcs
 
-    monkeypatch.setattr("backend.sales_ui.router.get_console_services", mock_get_console_services)
-    c = CsrfAwareClient(app)
-    c.cookies.set("sales_csrf_token", "test_csrf_token_step3_valid")
-    return c
+    with open_authenticated_test_client(temp_db) as session:
+        monkeypatch.setattr("backend.sales_ui.router.get_console_services", mock_get_console_services)
+        yield AuthenticatedCsrfClient(session)
 
 
 # ============================================================================
@@ -108,7 +108,7 @@ def test_prd_discui_001_discovery_page_renders_with_zero_llm_calls(client):
         html = resp.text
         assert "Discovery Control" in html
         assert "Search Profiles" in html
-        assert "Recent Discovery Runs" in html
+        assert "Discovery Execution History" in html
         assert mock_native_generate.call_count == 0, "Page render must perform ZERO native sync LLM calls"
         assert mock_native_generate_async.call_count == 0, "Page render must perform ZERO native async LLM calls"
         assert mock_sync_factory.call_count == 0, "Page render must perform ZERO Ollama sync client creations"
@@ -602,9 +602,9 @@ def test_prd_discui_017_no_mutating_get(client):
 # PRD-DISCUI-018: CSRF / same-origin protects mutations
 # ============================================================================
 def test_prd_discui_018_csrf_same_origin_protects_mutations(client, temp_scope_store):
-    raw_client = TestClient(app)
+    raw_client = client.raw_client
 
-    # 1. Missing CSRF token
+    # 1. Authenticated session WITHOUT submitted CSRF token is rejected with 403
     resp_no_csrf = raw_client.post(
         "/sales/discovery/profiles/create",
         data={"scope_name": "Attacker Profile", "discovery_modes": ["company_first"], "markets": ["Italy"]},
@@ -612,14 +612,14 @@ def test_prd_discui_018_csrf_same_origin_protects_mutations(client, temp_scope_s
     )
     assert resp_no_csrf.status_code == 403
 
-    # 2. Cross-origin request
+    # 2. Cross-origin request with valid CSRF token is still rejected with 403
     resp_cross_origin = raw_client.post(
         "/sales/discovery/profiles/create",
-        data={"scope_name": "Attacker Profile", "csrf_token": "valid_token"},
-        headers={"Origin": "http://malicious-website.com"},
-        cookies={"sales_csrf_token": "valid_token"},
+        data={"scope_name": "Attacker Profile", "csrf_token": client.csrf_token},
+        headers={"Origin": "http://malicious-website.com", "x-csrf-token": client.csrf_token},
     )
     assert resp_cross_origin.status_code == 403
+    assert len(temp_scope_store.list_scopes()) == 0
 
 
 # ============================================================================
