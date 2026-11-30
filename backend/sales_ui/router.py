@@ -3602,6 +3602,11 @@ async def preview_historical_import_action(
     # HV-02.5: Detect if uploaded/specified workbook is the 13-column pyBIM Lead Research workbook
     lead_res_analysis = {}
     if is_lead_res:
+        if not svcs["cand_store"].db_path or svcs["cand_store"].db_path == ":memory:":
+            raise HTTPException(
+                status_code=400,
+                detail="Strict Lead Research import requires a persistent file-backed SQLite database identity.",
+            )
         from sales_engine.candidates.exclusion_store import ExcludedCompaniesStore
         excl_store = ExcludedCompaniesStore(svcs["cand_store"].db_path)
         lead_res_analysis = importer.preview_lead_research_import(records, excl_store=excl_store)
@@ -3763,6 +3768,7 @@ async def confirm_historical_import_action(
     if resolved.suffix.lower() == ".csv":
         records = importer.parse_csv(resolved)
         unmapped_count = 0
+        missing_essential_identity_count = 0
         domain_collisions_count = 0
         distinct_canonical_domains = len(records)
         multiple_plausible_domains_count = 0
@@ -3815,6 +3821,12 @@ async def confirm_historical_import_action(
                 status_code=400,
                 detail=f"Malformed operator_decisions_json payload: {str(e)}",
             )
+
+    if is_lead_res and parsed_decisions:
+        raise HTTPException(
+            status_code=400,
+            detail="Operator decision overrides are not supported for Lead Research workbooks; excluded and ambiguous identities cannot be overridden during import.",
+        )
 
     # Collect required review rows: ambiguous rows + missing-domain rows
     ambiguous_rows = inspection.get("ambiguous_rows", []) if resolved.suffix.lower() in (".xlsx", ".xlsm") else []
@@ -4019,7 +4031,10 @@ async def confirm_historical_import_action(
                     except Exception as e:
                         logger.warning(f"Error pre-reconciling sent emails: {e}")
 
-                result = staged_importer.import_records(records, operator_decisions=parsed_decisions)
+                if is_lead_res:
+                    result = staged_importer.import_lead_research_records(records, source_file_name=resolved.name)
+                else:
+                    result = staged_importer.import_records(records, operator_decisions=parsed_decisions)
 
                 # 2b. If Sent_Emails sheet exists, import sent messages into staging store
                 sent_emails_stats = None
@@ -4110,6 +4125,23 @@ async def confirm_historical_import_action(
                     sorted_tables = sorted(stg_tables, key=lambda t: table_priority.get(t, 99))
 
                     for tbl in sorted_tables:
+                        main_exists = target_check_conn.execute(
+                            "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=?;",
+                            (tbl,),
+                        ).fetchone()
+                        if not main_exists:
+                            stg_ddl = target_check_conn.execute(
+                                "SELECT sql FROM staging.sqlite_master WHERE type='table' AND name=?;",
+                                (tbl,),
+                            ).fetchone()
+                            if stg_ddl and stg_ddl[0]:
+                                target_check_conn.execute(stg_ddl[0])
+                                for extra_ddl in target_check_conn.execute(
+                                    "SELECT sql FROM staging.sqlite_master WHERE type IN ('index', 'trigger') AND tbl_name = ? AND sql IS NOT NULL;",
+                                    (tbl,),
+                                ).fetchall():
+                                    target_check_conn.execute(extra_ddl[0])
+
                         cols = [r[1] for r in target_check_conn.execute(f"PRAGMA staging.table_info({tbl});").fetchall()]
                         cols_str = ", ".join(f'"{c}"' for c in cols)
                         pk_cols = [r[1] for r in target_check_conn.execute(f"PRAGMA main.table_info({tbl});").fetchall() if r[5] > 0]
@@ -4163,6 +4195,11 @@ async def confirm_historical_import_action(
                 pass
     else:
         # In-memory execution
+        if is_lead_res:
+            raise HTTPException(
+                status_code=400,
+                detail="Strict Lead Research import requires a persistent file-backed SQLite database identity.",
+            )
         result = importer.import_records(records, operator_decisions=parsed_decisions)
         if resolved.suffix.lower() in (".xlsx", ".xlsm"):
             sent_msgs = importer.parse_sent_emails(resolved)

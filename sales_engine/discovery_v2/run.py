@@ -348,12 +348,17 @@ def main(
         importer = HistoricalImporter(store=store)
         if path.suffix.lower() == ".csv":
             records = importer.parse_csv(path)
+            is_lead_res = False
         elif path.suffix.lower() in (".xlsx", ".xlsm"):
             records = importer.parse_xlsx(path)
+            is_lead_res = importer.is_lead_research_workbook(path)
         else:
             print("Error: Only CSV and XLSX files are supported", file=sys.stderr)
             return 1
-        res = importer.import_records(records)
+        if is_lead_res:
+            res = importer.import_lead_research_records(records, source_file_name=path.name)
+        else:
+            res = importer.import_records(records)
         print(f"Imported from {path.name}:")
         print(f"  Rows read: {res.total_rows_read}")
         print(f"  Companies created: {res.companies_created}")

@@ -1787,12 +1787,17 @@ def import_historical_data_endpoint(req: HistoricalImportApiRequest):
 
     if resolved_path.suffix.lower() == ".csv":
         records = importer.parse_csv(resolved_path)
+        is_lead_res = False
     elif resolved_path.suffix.lower() in (".xlsx", ".xlsm"):
         records = importer.parse_xlsx(resolved_path)
+        is_lead_res = importer.is_lead_research_workbook(resolved_path)
     else:
         raise HTTPException(status_code=400, detail="Only CSV and XLSX files are supported")
 
-    result = importer.import_records(records)
+    if is_lead_res:
+        result = importer.import_lead_research_records(records, source_file_name=resolved_path.name)
+    else:
+        result = importer.import_records(records)
     return {
         "status": "completed",
         "file": resolved_path.name,

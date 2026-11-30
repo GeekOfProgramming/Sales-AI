@@ -18,6 +18,7 @@ import hashlib
 import io
 import json
 import logging
+import os
 import re
 import sqlite3
 from enum import Enum
@@ -1281,6 +1282,164 @@ class HistoricalImporter:
             return False
         return False
 
+    def _resolve_exclusion_store(self, excl_store: Optional[Any] = None) -> Any:
+        """
+        Resolves ExcludedCompaniesStore pinned to the same logical SQLite database
+        as the importer's CandidateStore. Rejects unshared ':memory:' stores and
+        mismatched file-backed database identities fail-closed.
+        """
+        from sales_engine.candidates.exclusion_store import ExcludedCompaniesStore
+
+        def _norm_db_id(raw_path: Any) -> str:
+            text = str(raw_path or "").strip()
+            if not text:
+                raise ValueError("Database path cannot be empty for strict Research Import.")
+            if text == ":memory:":
+                return ":memory:"
+            return os.path.normcase(os.path.realpath(text))
+
+        expected_db = _norm_db_id(getattr(self.store, "db_path", None))
+
+        if excl_store is not None:
+            injected_db = getattr(excl_store, "db_path", None)
+            if injected_db is not None:
+                actual_db = _norm_db_id(injected_db)
+                if expected_db == ":memory:" or actual_db == ":memory:":
+                    get_store_conn = getattr(self.store, "_get_connection", None)
+                    get_excl_conn = getattr(excl_store, "_get_connection", None)
+                    if not (
+                        callable(get_store_conn)
+                        and callable(get_excl_conn)
+                        and get_store_conn() is get_excl_conn()
+                    ):
+                        raise ValueError(
+                            "Injected excl_store ':memory:' database is not shared with importer store; "
+                            "strict Research Import requires a shared file-backed SQLite database identity."
+                        )
+                elif actual_db != expected_db:
+                    raise ValueError(
+                        f"Injected excl_store database identity {injected_db!r} does not match "
+                        f"importer store database identity {self.store.db_path!r}."
+                    )
+            elif expected_db == ":memory:":
+                raise ValueError(
+                    "Strict Research Import requires a shared file-backed SQLite database identity "
+                    "for exclusion enforcement."
+                )
+            return excl_store
+
+        if expected_db == ":memory:":
+            raise ValueError(
+                "Strict Research Import cannot use ':memory:' without a shared SQLite connection "
+                "for ExcludedCompaniesStore; use a shared file-backed SQLite database."
+            )
+        return ExcludedCompaniesStore(self.store.db_path)
+
+    def _evaluate_research_record_decision(
+        self,
+        rec: HistoricalRecord,
+        excl_store: Any,
+    ) -> Dict[str, Any]:
+        """
+        Evaluates strict Research Import exclusion and identity matching rules
+        consistently across preview and import execution without mutating state.
+        """
+        cname = (rec.company_name or "").strip()
+        raw_dom = rec.domain
+        dom = self.store.canonicalize_domain(raw_dom) if raw_dom else None
+
+        # 1. Genuinely ambiguous / invalid company name identity
+        if not cname or len(cname) < 2 or cname.lower() in ("none", "null", "unknown", "تأیید نشد", "#n/a"):
+            return {
+                "status": "AMBIGUOUS_UNRESOLVED",
+                "company_name": cname,
+                "domain": dom,
+                "reason": "Missing or invalid company name identity; quarantined for operator review",
+                "company": None,
+                "candidate_id": None,
+            }
+
+        # 2. Check Excluded Companies Registry before identity resolution (fail-closed on errors)
+        if excl_store.is_company_excluded(company_domain=dom, company_name=cname):
+            return {
+                "status": "EXCLUDED",
+                "company_name": cname,
+                "domain": dom,
+                "reason": "Active exclusion in Excluded Companies Registry",
+                "company": None,
+                "candidate_id": None,
+            }
+
+        # 3. Match candidate strictly: exact canonical domain, then unambiguous normalized name
+        existing = None
+        if dom:
+            existing = self.store.get_by_domain(dom)
+
+        if not existing:
+            matches = self.store.find_by_name(cname, country=rec.country) if hasattr(self.store, "find_by_name") else []
+            if len(matches) > 1:
+                return {
+                    "status": "AMBIGUOUS_UNRESOLVED",
+                    "company_name": cname,
+                    "domain": dom,
+                    "reason": f"Multiple existing candidates ({len(matches)}) match normalized company name '{cname}'; quarantined for operator review",
+                    "company": None,
+                    "candidate_id": None,
+                }
+            if len(matches) == 1:
+                cand_match = matches[0]
+                if dom and cand_match.company_domain and cand_match.company_domain != dom:
+                    return {
+                        "status": "AMBIGUOUS_UNRESOLVED",
+                        "company_name": cname,
+                        "domain": dom,
+                        "reason": f"Domain conflict: row domain '{dom}' conflicts with existing candidate domain '{cand_match.company_domain}' for '{cname}'",
+                        "company": None,
+                        "candidate_id": None,
+                    }
+                existing = cand_match
+
+        # 4. Re-check Excluded Companies Registry against resolved candidate identity
+        target_cid = (
+            existing.candidate_id
+            if existing
+            else self.store.generate_company_id(cname, dom, rec.country or "it")
+        )
+        existing_dom = existing.company_domain if existing else dom
+        existing_name = existing.company_name if existing else cname
+        if excl_store.is_company_excluded(
+            candidate_id=target_cid,
+            company_domain=existing_dom,
+            company_name=existing_name,
+        ):
+            return {
+                "status": "EXCLUDED",
+                "company_name": cname,
+                "domain": dom,
+                "reason": "Active exclusion in Excluded Companies Registry",
+                "company": None,
+                "candidate_id": target_cid,
+            }
+
+        if existing:
+            return {
+                "status": "EXISTING_MATCH",
+                "company_name": cname,
+                "domain": dom,
+                "reason": None,
+                "company": existing,
+                "candidate_id": existing.candidate_id,
+            }
+
+        return {
+            "status": "NEW_PROPOSAL",
+            "company_name": cname,
+            "domain": dom,
+            "reason": None,
+            "company": None,
+            "candidate_id": target_cid,
+        }
+
     def preview_lead_research_import(
         self,
         records: List[HistoricalRecord],
@@ -1290,10 +1449,7 @@ class HistoricalImporter:
         Analyzes 13-column Lead Research records against existing Candidates, Exclusions, and Research.
         Returns match counts, proposals, and previews with ZERO mutations.
         """
-        from sales_engine.candidates.exclusion_store import ExcludedCompaniesStore
-
-        if excl_store is None:
-            excl_store = ExcludedCompaniesStore(self.store.db_path)
+        excl_store = self._resolve_exclusion_store(excl_store)
 
         rows_parsed = len(records)
         new_proposals = 0
@@ -1317,72 +1473,33 @@ class HistoricalImporter:
 
         proposals_detail = []
         for r in records:
-            cname = (r.company_name or "").strip()
-            raw_dom = r.domain
-            dom = self.store.canonicalize_domain(raw_dom) if raw_dom else None
+            decision = self._evaluate_research_record_decision(r, excl_store)
+            status = decision["status"]
+            cname = decision["company_name"]
+            dom = decision["domain"]
 
-            # 1. Genuinely ambiguous identity check
-            if not cname or len(cname) < 2 or cname.lower() in ("none", "null", "unknown", "تأیید نشد", "#n/a"):
+            if status == "AMBIGUOUS_UNRESOLVED":
                 ambiguous_unresolved += 1
                 proposals_detail.append({
                     "company_name": cname,
                     "domain": dom,
                     "status": "AMBIGUOUS_UNRESOLVED",
-                    "reason": "Missing or invalid company name identity; quarantined for operator review",
+                    "reason": decision["reason"],
                 })
                 continue
 
-            # 2. Respect Excluded Companies Registry
-            if excl_store.is_company_excluded(company_domain=dom, company_name=cname):
+            if status == "EXCLUDED":
                 excluded_dnc += 1
                 proposals_detail.append({
                     "company_name": cname,
                     "domain": dom,
                     "status": "EXCLUDED",
-                    "reason": "Active exclusion in Excluded Companies Registry",
+                    "reason": decision["reason"],
                 })
                 continue
 
-            # 3. Match candidate:
-            # - First by verified canonical domain if present
-            # - Second by exact normalized company name
-            # - Safety checks:
-            #     a) If matching solely by name and multiple candidates match, treat as ambiguous.
-            #     b) If matching solely by name and row domain conflicts with candidate domain, treat as ambiguous.
-            #     c) Never overwrite an existing verified domain based on an uncertain match.
-            existing = None
-            is_ambiguous_identity = False
-            ambiguous_reason = None
-
-            if dom:
-                existing = self.store.get_by_domain(dom)
-
-            if not existing:
-                matches = self.store.find_by_name(cname, country=r.country) if hasattr(self.store, "find_by_name") else []
-                if len(matches) > 1:
-                    is_ambiguous_identity = True
-                    ambiguous_reason = f"Multiple existing candidates ({len(matches)}) match normalized company name '{cname}'; quarantined for operator review"
-                elif len(matches) == 1:
-                    cand_match = matches[0]
-                    # Check domain conflict: if row has a domain and candidate has a different domain
-                    if dom and cand_match.company_domain and cand_match.company_domain != dom:
-                        is_ambiguous_identity = True
-                        ambiguous_reason = f"Domain conflict: row domain '{dom}' conflicts with existing candidate domain '{cand_match.company_domain}' for '{cname}'"
-                    else:
-                        existing = cand_match
-
-            if is_ambiguous_identity:
-                ambiguous_unresolved += 1
-                proposals_detail.append({
-                    "company_name": cname,
-                    "domain": dom,
-                    "status": "AMBIGUOUS_UNRESOLVED",
-                    "reason": ambiguous_reason,
-                })
-                continue
-
-            if existing:
-                cid = existing.candidate_id
+            if status == "EXISTING_MATCH":
+                cid = decision["candidate_id"]
                 existing_matches += 1
                 is_reviewed = cid in reviewed_cids
                 if not is_reviewed:
@@ -1395,7 +1512,7 @@ class HistoricalImporter:
                     "operator_reviewed": is_reviewed,
                 })
             else:
-                cid = self.store.generate_company_id(cname, dom, r.country or "it")
+                cid = decision["candidate_id"]
                 new_proposals += 1
                 if dom:
                     new_candidates_with_domain += 1
@@ -1427,18 +1544,21 @@ class HistoricalImporter:
         self,
         records: List[HistoricalRecord],
         source_file_name: str = "pyBIM_Lead_Research.xlsx",
+        excl_store: Optional[Any] = None,
     ) -> HistoricalImportResult:
         """
-        HV-02.6 / IMPORT-NEW-02: Unified Automatic Lead Research & Historical Import.
-        - Applies operator-approved flexible policies and full provenance.
-        - Matches existing candidates using reliable canonical domain or exact company identity.
-        - Creates new Candidates with Needs Research status when no reliable match exists.
-        - Never invents or assigns an unverified domain (leaves company_domain=None).
-        - Attaches all original research data as LeadRegisterRecord + DiscoveryObservation provenance.
-        - Preserves operator-reviewed data, historical emails, DNC, and exclusions.
+        HV-02.6 / IMPORT-NEW-02: Strict Research Candidate Import.
+        - Enforces ExcludedCompaniesStore exclusions before writes (fail-closed).
+        - Quarantines multiple normalized-name matches and domain conflicts without creating duplicates.
+        - Initializes newly created research-only Candidates with cold_outreach_allowed=False.
+        - Never overwrites an existing verified domain or OPERATOR_REVIEWED Lead Register records.
         - Strictly idempotent.
         """
-        return self.import_records(records)
+        return self.import_records(
+            records,
+            _strict_research_policy=True,
+            _excl_store=excl_store,
+        )
 
     def parse_sent_emails(self, file_path: Union[str, Path], sheet_name: str = "Sent_Emails") -> List[SentEmailRecord]:
         """
@@ -2030,11 +2150,16 @@ class HistoricalImporter:
         self,
         records: List[HistoricalRecord],
         operator_decisions: Optional[List[Dict[str, Any]]] = None,
+        _strict_research_policy: bool = False,
+        _excl_store: Optional[Any] = None,
     ) -> HistoricalImportResult:
         from sales_engine.leads.register_store import LeadRegisterStore
         from sales_engine.leads.register_models import LeadRegisterRecord
 
         result = HistoricalImportResult(total_rows_read=len(records))
+        if _strict_research_policy and operator_decisions:
+            raise ValueError("Operator decision overrides are not supported under strict Research Import policy.")
+        excl_store = self._resolve_exclusion_store(_excl_store) if _strict_research_policy else None
 
         reg_store = None
         reviewed_cids = set()
@@ -2092,55 +2217,73 @@ class HistoricalImporter:
 
             # Check idempotency: have we imported this exact row before?
             with self.store._get_connection() as conn:
-                existing = conn.execute(
+                existing_hist = conn.execute(
                     "SELECT import_hash FROM historical_imports WHERE import_hash = ?",
                     (import_hash,),
                 ).fetchone()
 
-            if existing:
-                result.duplicates_skipped += 1
-                continue
+            if _strict_research_policy:
+                # Strict Research Import policy re-evaluates exclusion and identity state live before any writes
+                decision = self._evaluate_research_record_decision(rec, excl_store)
+                if decision["status"] in ("AMBIGUOUS_UNRESOLVED", "EXCLUDED"):
+                    result.duplicates_skipped += 1
+                    continue
 
-            # Process CandidateCompany in CandidateStore
-            canon_domain = self.store.canonicalize_domain(rec.domain) if rec.domain else None
-            company = None
+                canon_domain = decision["domain"]
+                company = decision["company"]
+                company_id = decision["candidate_id"]
+                candidate_name = decision["company_name"]
+                norm_name = normalize_company_name(candidate_name)
+                source_tag = "research_lead_excel"
+            else:
+                if existing_hist:
+                    result.duplicates_skipped += 1
+                    continue
 
-            if canon_domain:
-                company = self.store.get_by_domain(canon_domain)
+                canon_domain = self.store.canonicalize_domain(rec.domain) if rec.domain else None
+                company = self.store.get_by_domain(canon_domain) if canon_domain else None
 
-            is_new = False
-            if not company:
-                company_id = self.store.generate_company_id(rec.company_name, canon_domain, rec.country)
-                # Check by ID
-                company = self.store.get_by_id(company_id)
+                if not company:
+                    company_id = self.store.generate_company_id(rec.company_name, canon_domain, rec.country)
+                    company = self.store.get_by_id(company_id)
 
-            if not company and not canon_domain:
-                matches = self.store.find_by_name(rec.company_name, country=rec.country) if hasattr(self.store, "find_by_name") else []
-                if len(matches) == 1:
-                    company = matches[0]
+                if not company and not canon_domain:
+                    matches = self.store.find_by_name(rec.company_name, country=rec.country) if hasattr(self.store, "find_by_name") else []
+                    if len(matches) == 1:
+                        company = matches[0]
 
-            if not company:
-                is_new = True
-                company_id = self.store.generate_company_id(rec.company_name, canon_domain, rec.country)
+                if not company:
+                    company_id = self.store.generate_company_id(rec.company_name, canon_domain, rec.country)
+                candidate_name = rec.company_name
+                norm_name = None
+                source_tag = "historical_seed"
+
+            is_new = company is None
+            if is_new:
                 tier_val = (
                     CompanyTier.tier_1 if rec.tier_hint in ("A", "1")
                     else (CompanyTier.tier_2 if rec.tier_hint in ("B", "2")
                           else (CompanyTier.tier_3 if rec.tier_hint in ("C", "3") else CompanyTier.unknown))
                 )
-                disc_status = DiscoveryStatus.researching if not canon_domain else DiscoveryStatus.discovered
-                qual_outcome = QualificationOutcome.research_more if not canon_domain else None
-                company = CandidateCompany(
-                    company_id=company_id,
-                    name=rec.company_name,
-                    canonical_domain=canon_domain,
-                    country=rec.country,
-                    city=rec.city,
-                    company_tier=tier_val,
-                    tier_evidence=[rec.priority_reason] if rec.priority_reason else [],
-                    discovery_sources=["historical_seed"],
-                    status=disc_status,
-                    qualification_outcome=qual_outcome,
-                )
+                disc_status = DiscoveryStatus.researching if (_strict_research_policy or not canon_domain) else DiscoveryStatus.discovered
+                qual_outcome = QualificationOutcome.research_more if (_strict_research_policy or not canon_domain) else None
+                cand_kwargs: Dict[str, Any] = {
+                    "company_id": company_id,
+                    "name": candidate_name,
+                    "canonical_domain": canon_domain,
+                    "country": rec.country,
+                    "city": rec.city,
+                    "company_tier": tier_val,
+                    "tier_evidence": [rec.priority_reason] if rec.priority_reason else [],
+                    "discovery_sources": [source_tag],
+                    "status": disc_status,
+                    "qualification_outcome": qual_outcome,
+                }
+                if norm_name is not None:
+                    cand_kwargs["normalized_company_name"] = norm_name
+                if _strict_research_policy:
+                    cand_kwargs["cold_outreach_allowed"] = False
+                company = CandidateCompany(**cand_kwargs)
                 if not canon_domain:
                     result.companies_unverified_website += 1
             else:
@@ -2150,10 +2293,10 @@ class HistoricalImporter:
                     company.city = rec.city
                 if canon_domain and not company.company_domain:
                     company.company_domain = canon_domain
-                if rec.company_name not in company.aliases:
+                if rec.company_name and rec.company_name not in company.aliases:
                     company.aliases.append(rec.company_name)
-                if "historical_seed" not in company.discovery_sources:
-                    company.discovery_sources.append("historical_seed")
+                if source_tag not in company.source_refs:
+                    company.source_refs.append(source_tag)
                 result.duplicates_consolidated += 1
 
             web_info = getattr(rec, "primary_website_info", {})
@@ -2176,14 +2319,21 @@ class HistoricalImporter:
                 # Do NOT mark company as DNC or all contacts invalid!
                 company.suppressed = False
                 if not (rec.contact_date or rec.reply_date or has_past_contact):
-                    company.cold_outreach_allowed = True
+                    if not _strict_research_policy:
+                        company.cold_outreach_allowed = True
+                    elif is_new:
+                        company.cold_outreach_allowed = False
                     company.historical_contact_status = "uncontacted"
                     company.previous_outreach_detected = False
             elif norm_status["historical_contact_status"] == "uncontacted":
                 # Explicit uncontacted / under initial review (e.g. بررسی اولیه)
-                # Keep cold outreach allowed unless independent contact date/reply exists!
+                # Generic historical import allows cold outreach when no contact/reply date exists;
+                # strict Research Import never auto-authorizes cold outreach on uncontacted records.
                 if not (rec.contact_date or rec.reply_date):
-                    company.cold_outreach_allowed = True
+                    if not _strict_research_policy:
+                        company.cold_outreach_allowed = True
+                    elif is_new:
+                        company.cold_outreach_allowed = False
                     company.historical_contact_status = "uncontacted"
                     company.previous_outreach_detected = False
                 else:
@@ -2297,30 +2447,57 @@ class HistoricalImporter:
             # Save to historical_imports table
             now_iso = datetime.now(timezone.utc).isoformat()
             with self.store._get_connection() as conn:
-                conn.execute(
-                    """
-                    INSERT INTO historical_imports (
-                        import_hash, source_file, sheet_name, row_number, canonical_domain,
-                        company_name, emails_json, has_outreach, has_reply,
-                        is_active_conversation, is_dnc, raw_row_json, imported_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        import_hash,
-                        rec.source_file,
-                        rec.sheet_name,
-                        rec.row_number,
-                        saved_company.canonical_domain,
-                        rec.company_name,
-                        json.dumps(rec.emails),
-                        1 if has_past_contact else 0,
-                        1 if rec.reply_date or rec.reply_status else 0,
-                        1 if rec.has_active_conversation else 0,
-                        1 if rec.is_dnc else 0,
-                        json.dumps(rec.raw_row),
-                        now_iso,
-                    ),
-                )
+                if _strict_research_policy:
+                    conn.execute(
+                        """
+                        INSERT INTO historical_imports (
+                            import_hash, source_file, sheet_name, row_number, canonical_domain,
+                            company_name, emails_json, has_outreach, has_reply,
+                            is_active_conversation, is_dnc, raw_row_json, imported_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(import_hash) DO NOTHING
+                        """,
+                        (
+                            import_hash,
+                            rec.source_file,
+                            rec.sheet_name,
+                            rec.row_number,
+                            saved_company.canonical_domain,
+                            rec.company_name,
+                            json.dumps(rec.emails),
+                            1 if has_past_contact else 0,
+                            1 if rec.reply_date or rec.reply_status else 0,
+                            1 if rec.has_active_conversation else 0,
+                            1 if rec.is_dnc else 0,
+                            json.dumps(rec.raw_row),
+                            now_iso,
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO historical_imports (
+                            import_hash, source_file, sheet_name, row_number, canonical_domain,
+                            company_name, emails_json, has_outreach, has_reply,
+                            is_active_conversation, is_dnc, raw_row_json, imported_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            import_hash,
+                            rec.source_file,
+                            rec.sheet_name,
+                            rec.row_number,
+                            saved_company.canonical_domain,
+                            rec.company_name,
+                            json.dumps(rec.emails),
+                            1 if has_past_contact else 0,
+                            1 if rec.reply_date or rec.reply_status else 0,
+                            1 if rec.has_active_conversation else 0,
+                            1 if rec.is_dnc else 0,
+                            json.dumps(rec.raw_row),
+                            now_iso,
+                        ),
+                    )
 
                 # Contacts storage with deduplication and email normalization
                 clean_extracted_emails = []
@@ -2447,7 +2624,7 @@ class HistoricalImporter:
                     job_advertisement_links=job_link_str,
                     other_links_and_references=other_links_str,
                     contact_email_addresses=emails_str,
-                    provenance_source="historical_excel_import",
+                    provenance_source="research_excel_import" if _strict_research_policy else "historical_excel_import",
                     verification_status="Unverified",
                 )
                 reg_store.save_record(reg_rec)
