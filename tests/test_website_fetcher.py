@@ -2,10 +2,12 @@ import pytest
 from unittest.mock import patch, MagicMock
 from sales_engine.web.website_fetcher import WebsiteFetcher
 
-def test_fetch_invalid_url():
+@patch('sales_engine.web.website_fetcher.Fetcher.get', side_effect=OSError("Mocked offline DNS resolution failure"))
+def test_fetch_invalid_url(mock_get):
     fetcher = WebsiteFetcher()
     with pytest.raises(ValueError):
         fetcher.fetch_website_content("this_is_not_a_url")
+    mock_get.assert_called_once()
 
 def test_fetch_inaccessible_url():
     fetcher = WebsiteFetcher()
