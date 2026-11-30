@@ -1,0 +1,641 @@
+#!/usr/bin/env python3
+"""
+scripts/run_isolated_qa.py
+Controlled, disposable-tree QA runner for Sales-AI (QA-01A).
+
+Guarantees:
+1. Requires explicit reviewed test module/node selection (no unrestricted discovery).
+2. Uses only the verified development repository Python interpreter (.venv).
+3. Creates a unique runner-owned disposable source-only tree copying ONLY an
+   allowlist of source, test, template, static, and config files — strictly
+   excluding .git, .venv, .env*, data/, *.db*, backups, credentials, and caches.
+4. Rejects symlinks and Windows NTFS junctions encountered in copied trees so
+   source copying cannot reach protected operational resources.
+5. Executes pytest inside a scrubbed allowlisted subprocess environment with:
+   - PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
+   - PYTHONDONTWRITEBYTECODE=1
+   - Scrubbed PYTEST_ADDOPTS / PYTEST_PLUGINS / real credentials / real APPDATA
+   - Redirected APPDATA, LOCALAPPDATA, SALESAI_API_SECRETS_DIR, and synthetic temp DBs
+6. Preserves stdout, stderr, warnings, and exact exit status.
+7. Cleans up ONLY its own unique temporary directory on exit.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from typing import Optional, Sequence
+import uuid
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tests.support.isolated_subprocess import (
+    DEFAULT_PROTECTED_OPERATIONAL_DATA_ROOT,
+    _validate_trusted_dir,
+    build_scrubbed_qa_env,
+)
+
+# Explicit source-only copy allowlist
+ALLOWED_COPY_DIRS: tuple[str, ...] = (
+    "backend",
+    "sales_engine",
+    "scripts",
+    "tests",
+    "config",
+)
+ALLOWED_COPY_ROOT_FILES: tuple[str, ...] = (
+    "pytest.ini",
+    "backup_sales_ai.ps1",
+    "start_sales_ai.ps1",
+)
+
+# Strict exclusion rules (checked at every copied directory level)
+EXCLUDED_DIR_NAMES: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "data",
+        "backups",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        "reports",
+        "logs",
+        "tmp",
+        "api-secrets",
+        "node_modules",
+    }
+)
+EXCLUDED_FILE_SUFFIXES: tuple[str, ...] = (
+    ".db",
+    ".db-wal",
+    ".db-shm",
+    ".db-journal",
+    ".db.backup",
+    ".db.bak",
+    ".sqlite",
+    ".sqlite3",
+    ".enc",
+    ".pyc",
+    ".pyo",
+    ".key",
+    ".pem",
+)
+EXCLUDED_FILE_NAMES: frozenset[str] = frozenset(
+    {
+        ".env",
+        ".analysis_auth_secret",
+        ".preview_signing_secret",
+        ".mailbox_credentials.enc",
+        ".mailbox_sync.lock",
+    }
+)
+
+# Explicit allowlist of optional third-party pytest plugins permitted only when requested
+REVIEWED_OPTIONAL_PLUGINS: frozenset[str] = frozenset({"pytest_asyncio"})
+
+# Explicitly approved uncommitted relative prefixes/files for QA-in-progress execution
+APPROVED_UNTRACKED_QA_PATHS: tuple[str, ...] = (
+    "scripts/run_isolated_qa.py",
+    "tests/support/authenticated_client.py",
+    "tests/support/isolated_subprocess.py",
+    "tests/conftest.py",
+)
+
+# Flags that callers must not override through raw pytest_args
+FORBIDDEN_EXTRA_PYTEST_PREFIXES: tuple[str, ...] = (
+    "-p",
+    "--override-ini",
+    "-o",
+    "-c",
+    "--noconftest",
+    "--rootdir",
+    "--confcutdir",
+    "--basetemp",
+)
+
+
+def _remove_tree_force(root: Path) -> None:
+    """Remove runner-owned temp directory reliably on Windows even when read-only files exist (e.g. .git objects)."""
+    def _onexc(func, path, exc_info):
+        try:
+            os.chmod(path, stat.S_IWRITE)
+            func(path)
+        except OSError:
+            pass
+
+    if root.exists():
+        shutil.rmtree(root, onexc=_onexc)
+
+
+def _is_reparse_point_or_symlink(path: Path) -> bool:
+    """Detect POSIX/Windows symlinks AND Windows NTFS directory junctions without following them."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    file_attrs = getattr(st, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    return bool(file_attrs & reparse_flag)
+
+
+def _is_excluded_file(filename: str) -> bool:
+    lower = filename.lower()
+    if lower in EXCLUDED_FILE_NAMES:
+        return True
+    if lower == ".env" or lower.startswith(".env.") or lower.endswith(".env"):
+        return True
+    return any(lower.endswith(sfx) for sfx in EXCLUDED_FILE_SUFFIXES)
+
+
+def resolve_dev_python_interpreter(
+    repo_root: Path = REPO_ROOT,
+    override: Optional[Path] = None,
+) -> Path:
+    """
+    Return the verified development repository Python interpreter.
+    Rejects interpreters pointing outside the development checkout (or operational paths).
+    """
+    resolved_repo = repo_root.resolve()
+    if override is not None:
+        candidate = Path(override)
+        if not candidate.is_absolute():
+            raise ValueError(f"python_exe override must be an absolute path: '{override}'")
+        if _is_reparse_point_or_symlink(candidate):
+            raise PermissionError(f"Refusing symlink/reparse Python interpreter: '{candidate}'")
+        resolved = candidate.resolve()
+        if os.name == "nt":
+            op_root = DEFAULT_PROTECTED_OPERATIONAL_DATA_ROOT.parent.resolve()
+            if resolved == op_root or resolved.is_relative_to(op_root):
+                raise PermissionError(
+                    f"Refusing Python interpreter inside protected operational checkout: '{resolved}'"
+                )
+        if not resolved.is_file():
+            raise FileNotFoundError(f"Configured Python interpreter does not exist: '{resolved}'")
+        return resolved
+
+    venv_py = (
+        resolved_repo / ".venv" / "Scripts" / "python.exe"
+        if os.name == "nt"
+        else resolved_repo / ".venv" / "bin" / "python"
+    )
+    if not venv_py.is_file():
+        raise FileNotFoundError(
+            f"Development virtual environment Python not found at expected path: '{venv_py}'"
+        )
+    return venv_py
+
+
+def validate_selected_test_targets(
+    targets: Sequence[str],
+    *,
+    source_root: Path = REPO_ROOT,
+) -> list[str]:
+    """
+    Validate explicit test module/node selections:
+    - Non-empty (no unrestricted discovery).
+    - Every file target resides strictly inside `<source_root>/tests/` without `..`, NUL,
+      or symlink/junction escapes.
+    """
+    if not targets:
+        raise ValueError(
+            "At least one explicit reviewed test module must be specified. "
+            "Unrestricted pytest discovery is disabled by design."
+        )
+
+    resolved_root = source_root.resolve()
+    tests_dir = (resolved_root / "tests").resolve()
+    normalized_targets: list[str] = []
+
+    for raw in targets:
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError(f"Invalid empty test target: {raw!r}")
+        if "\x00" in raw:
+            raise ValueError(f"Test target contains NUL byte: {raw!r}")
+        if raw.startswith("-"):
+            raise ValueError(f"Option-like string is not a valid test target: {raw!r}")
+
+        file_part, sep, node_part = raw.partition("::")
+        if Path(file_part).is_absolute():
+            raise ValueError(f"Test target must be relative to repository root (tests/...): {raw!r}")
+
+        rel_path = Path(file_part)
+        if ".." in rel_path.parts:
+            raise ValueError(f"Path traversal '..' is forbidden in test target: {raw!r}")
+
+        full_path = resolved_root / rel_path
+        # Check every component for symlinks/junctions before resolving
+        cur = resolved_root
+        for part in rel_path.parts:
+            cur = cur / part
+            if _is_reparse_point_or_symlink(cur):
+                raise PermissionError(f"Symlink/junction forbidden in test target path: '{cur}'")
+
+        resolved_target = full_path.resolve()
+        if not (resolved_target == tests_dir or resolved_target.is_relative_to(tests_dir)):
+            raise ValueError(f"Test target must reside under 'tests/': {raw!r}")
+        if not resolved_target.exists():
+            raise FileNotFoundError(f"Selected test target does not exist: '{rel_path}'")
+
+        clean_rel = resolved_target.relative_to(resolved_root).as_posix()
+        normalized_targets.append(f"{clean_rel}{sep}{node_part}" if sep else clean_rel)
+
+    return normalized_targets
+
+
+def _copy_directory_safe(src_dir: Path, dst_dir: Path) -> None:
+    """Recursively copy a source directory while rejecting symlinks/junctions and excluding non-source files."""
+    if _is_reparse_point_or_symlink(src_dir):
+        raise PermissionError(
+            f"CRITICAL QA ISOLATION FAILURE: Refusing to copy symlink or junction directory '{src_dir}'"
+        )
+
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    with os.scandir(src_dir) as entries:
+        for entry in entries:
+            entry_path = Path(entry.path)
+            name = entry.name
+            if _is_reparse_point_or_symlink(entry_path):
+                raise PermissionError(
+                    f"CRITICAL QA ISOLATION FAILURE: Refusing to copy symlink or junction '{entry_path}'"
+                )
+            if entry.is_dir(follow_symlinks=False):
+                if name.lower() in EXCLUDED_DIR_NAMES:
+                    continue
+                _copy_directory_safe(entry_path, dst_dir / name)
+            elif entry.is_file(follow_symlinks=False):
+                if _is_excluded_file(name):
+                    continue
+                shutil.copy2(entry_path, dst_dir / name)
+
+
+def _is_in_allowed_copy_scope(rel_posix: str) -> bool:
+    if rel_posix in ALLOWED_COPY_ROOT_FILES:
+        return True
+    parts = rel_posix.split("/")
+    if not parts or parts[0] not in ALLOWED_COPY_DIRS:
+        return False
+    if any(part.lower() in EXCLUDED_DIR_NAMES for part in parts[:-1]):
+        return False
+    return not _is_excluded_file(parts[-1])
+
+
+def _is_approved_untracked_file(
+    rel_posix: str,
+    *,
+    validated_targets: Sequence[str],
+    approved_untracked: Sequence[str],
+) -> bool:
+    target_files = {t.partition("::")[0] for t in validated_targets}
+    if rel_posix in target_files or rel_posix in APPROVED_UNTRACKED_QA_PATHS or rel_posix in approved_untracked:
+        return _is_in_allowed_copy_scope(rel_posix)
+    return False
+
+
+def _enumerate_git_files(source_root: Path) -> Optional[tuple[list[str], list[str]]]:
+    """
+    When ``source_root`` is a genuine Git worktree, return (tracked_paths, untracked_paths)
+    via ``git ls-files``. Returns ``None`` if ``source_root`` is not a Git repository.
+    """
+    if not (source_root / ".git").exists():
+        return None
+    chk = subprocess.run(
+        ["git", "-C", str(source_root), "rev-parse", "--is-inside-work-tree"],
+        capture_output=True,
+        text=True,
+    )
+    if chk.returncode != 0 or chk.stdout.strip().lower() != "true":
+        return None
+
+    tracked_res = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(source_root),
+            "ls-files",
+            "-z",
+            "--",
+            *ALLOWED_COPY_DIRS,
+            *ALLOWED_COPY_ROOT_FILES,
+        ],
+        capture_output=True,
+    )
+    if tracked_res.returncode != 0:
+        return None
+
+    untracked_res = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(source_root),
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            *ALLOWED_COPY_DIRS,
+            *ALLOWED_COPY_ROOT_FILES,
+        ],
+        capture_output=True,
+    )
+    if untracked_res.returncode != 0:
+        return None
+
+    tracked = [
+        p.decode("utf-8", errors="surrogateescape")
+        for p in tracked_res.stdout.split(b"\x00")
+        if p
+    ]
+    untracked = [
+        p.decode("utf-8", errors="surrogateescape")
+        for p in untracked_res.stdout.split(b"\x00")
+        if p
+    ]
+    return tracked, untracked
+
+
+def _copy_listed_relative_files(
+    source_root: Path,
+    dest_tree: Path,
+    rel_paths: Sequence[str],
+) -> None:
+    resolved_root = source_root.resolve()
+    for rel_posix in rel_paths:
+        if not _is_in_allowed_copy_scope(rel_posix):
+            continue
+        rel_path = Path(rel_posix)
+        if rel_path.is_absolute() or ".." in rel_path.parts:
+            continue
+        cur = resolved_root
+        for part in rel_path.parts:
+            cur = cur / part
+            if _is_reparse_point_or_symlink(cur):
+                raise PermissionError(
+                    f"CRITICAL QA ISOLATION FAILURE: Refusing to copy symlink or junction '{cur}'"
+                )
+        src_file = resolved_root / rel_path
+        if not src_file.is_file():
+            continue
+        dst_file = dest_tree / rel_path
+        dst_file.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_file, dst_file)
+
+
+def build_disposable_source_tree(
+    source_root: Path,
+    dest_tree: Path,
+    *,
+    include_conftest: bool = True,
+    validated_targets: Sequence[str] = (),
+    approved_untracked: Sequence[str] = (),
+) -> Path:
+    """
+    Populate ``dest_tree`` with ONLY the reviewed source/test/config allowlist from
+    ``source_root``.
+
+    When ``source_root`` is a Git worktree, copies ONLY reviewed Git-tracked files plus
+    explicitly approved uncommitted/target files (preventing arbitrary untracked private
+    files inside allowed directories from entering the disposable tree). For non-Git
+    synthetic test repositories, falls back to the strict safe directory copy filter.
+    Rejects symlinks and Windows NTFS junctions in all modes.
+    """
+    resolved_src = source_root.resolve()
+    dest_tree.mkdir(parents=True, exist_ok=True)
+
+    git_lists = _enumerate_git_files(resolved_src)
+    if git_lists is not None:
+        tracked_files, untracked_files = git_lists
+        approved_extra = [
+            rel
+            for rel in untracked_files
+            if _is_approved_untracked_file(
+                rel,
+                validated_targets=validated_targets,
+                approved_untracked=approved_untracked,
+            )
+        ]
+        # Verify directory trees don't harbor sneaky symlinks even before individual copies
+        _copy_listed_relative_files(resolved_src, dest_tree, [*tracked_files, *approved_extra])
+    else:
+        for rel_dir in ALLOWED_COPY_DIRS:
+            src_dir = resolved_src / rel_dir
+            if src_dir.exists():
+                _copy_directory_safe(src_dir, dest_tree / rel_dir)
+
+        for root_file in ALLOWED_COPY_ROOT_FILES:
+            src_file = resolved_src / root_file
+            if src_file.exists():
+                if _is_reparse_point_or_symlink(src_file):
+                    raise PermissionError(
+                        f"CRITICAL QA ISOLATION FAILURE: Refusing to copy symlink/junction '{src_file}'"
+                    )
+                if src_file.is_file() and not _is_excluded_file(src_file.name):
+                    shutil.copy2(src_file, dest_tree / root_file)
+
+    if not include_conftest:
+        conftest_copy = dest_tree / "tests" / "conftest.py"
+        if conftest_copy.exists():
+            conftest_copy.unlink()
+
+    return dest_tree
+
+
+def run_isolated_qa(
+    targets: Sequence[str],
+    *,
+    source_root: Path = REPO_ROOT,
+    python_exe: Optional[Path] = None,
+    temp_base: Optional[Path] = None,
+    plugins: Sequence[str] = (),
+    noconftest: bool = False,
+    trace_plugins: bool = False,
+    pytest_args: Sequence[str] = (),
+    extra_protected_roots: Sequence[Path] = (),
+    extra_env: Optional[dict[str, str]] = None,
+    capture_output: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    """
+    Execute explicitly selected pytest modules inside a unique disposable source-only tree
+    with scrubbed allowlisted environment, controlled plugin loading, and guaranteed
+    runner-owned temporary cleanup.
+    """
+    resolved_src = source_root.resolve()
+    validated_targets = validate_selected_test_targets(targets, source_root=resolved_src)
+    interpreter = resolve_dev_python_interpreter(repo_root=resolved_src, override=python_exe)
+
+    for plugin in plugins:
+        if plugin not in REVIEWED_OPTIONAL_PLUGINS:
+            raise ValueError(
+                f"Unreviewed pytest plugin '{plugin}' is not in REVIEWED_OPTIONAL_PLUGINS "
+                f"({sorted(REVIEWED_OPTIONAL_PLUGINS)})."
+            )
+
+    for arg in pytest_args:
+        if not isinstance(arg, str):
+            raise TypeError(f"pytest_args entries must be str, not {type(arg).__name__}")
+        for forbidden in FORBIDDEN_EXTRA_PYTEST_PREFIXES:
+            if arg == forbidden or arg.startswith(forbidden + "="):
+                raise ValueError(
+                    f"Pytest isolation/plugin override argument '{arg}' is forbidden in pytest_args."
+                )
+        if arg.startswith("-p") and len(arg) > 2:
+            raise ValueError(
+                f"Pytest plugin override '{arg}' is forbidden; use explicit reviewed 'plugins='."
+            )
+
+    if temp_base is not None:
+        resolved_base, _ = _validate_trusted_dir(temp_base, label="temp_base")
+    else:
+        resolved_base, _ = _validate_trusted_dir(tempfile.gettempdir(), label="default temp_base")
+
+    run_dir = (resolved_base / f"sqa_{uuid.uuid4().hex[:10]}").resolve()
+    tree_dir = run_dir / "src"
+    db_dir = run_dir / "db"
+    secrets_dir = run_dir / "sec"
+    pytest_basetemp = run_dir / "tmp" / "p"
+
+    protected_roots: list[Path] = [resolved_src / "data"]
+    if os.name == "nt":
+        protected_roots.append(DEFAULT_PROTECTED_OPERATIONAL_DATA_ROOT)
+    protected_roots.extend(Path(p).resolve() for p in extra_protected_roots)
+
+    try:
+        run_dir.mkdir(parents=True, exist_ok=False)
+        db_dir.mkdir(parents=True, exist_ok=True)
+        secrets_dir.mkdir(parents=True, exist_ok=True)
+
+        build_disposable_source_tree(
+            source_root=resolved_src,
+            dest_tree=tree_dir,
+            include_conftest=not noconftest,
+            validated_targets=validated_targets,
+        )
+
+        child_env = build_scrubbed_qa_env(
+            temp_root=run_dir,
+            source_tree=tree_dir,
+            primary_db_path=db_dir / "sales_outreach_qa.db",
+            research_cache_db_path=db_dir / "research_cache_qa.db",
+            api_secrets_dir=secrets_dir,
+            protected_roots=protected_roots,
+            extra_env=extra_env,
+        )
+
+        pytest_cli_args: list[str] = [
+            "-o",
+            "addopts=",
+            "-p",
+            "no:cacheprovider",
+            f"--basetemp={pytest_basetemp}",
+        ]
+        if noconftest:
+            pytest_cli_args.append("--noconftest")
+        if trace_plugins:
+            pytest_cli_args.append("--trace-config")
+        for plugin in plugins:
+            pytest_cli_args.extend(["-p", plugin])
+        pytest_cli_args.extend(pytest_args)
+        pytest_cli_args.extend(validated_targets)
+
+        if noconftest:
+            # Install pre-collection SQLite connection guard even when tests/conftest.py is excluded
+            bootstrap_code = (
+                "import sys; "
+                "from tests.support.isolated_subprocess import install_sqlite_connection_guard; "
+                "install_sqlite_connection_guard(); "
+                "import pytest; "
+                "sys.exit(pytest.main(sys.argv[1:]))"
+            )
+            cmd = [str(interpreter), "-c", bootstrap_code, *pytest_cli_args]
+        else:
+            cmd = [str(interpreter), "-m", "pytest", *pytest_cli_args]
+
+        return subprocess.run(
+            cmd,
+            cwd=str(tree_dir),
+            env=child_env,
+            text=True,
+            capture_output=capture_output,
+        )
+    finally:
+        # Clean up ONLY this invocation's uniquely created directory
+        if run_dir.exists() and run_dir.name.startswith("sqa_"):
+            _remove_tree_force(run_dir)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Sales-AI Isolated Disposable-Tree QA Runner (QA-01A)"
+    )
+    parser.add_argument(
+        "targets",
+        nargs="+",
+        help="Explicit test module paths under tests/ (e.g. tests/test_qa_safety_contract.py)",
+    )
+    parser.add_argument(
+        "--noconftest",
+        action="store_true",
+        help="Exclude tests/conftest.py and pass --noconftest to pytest",
+    )
+    parser.add_argument(
+        "--plugin",
+        action="append",
+        default=[],
+        help="Explicitly enable a reviewed optional pytest plugin (e.g. pytest_asyncio)",
+    )
+    parser.add_argument(
+        "--trace-plugins",
+        action="store_true",
+        help="Pass --trace-config to pytest to display loaded plugin identities",
+    )
+    parser.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        help="Pass -q to pytest",
+    )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Pass -v to pytest",
+    )
+    parser.add_argument(
+        "--temp-base",
+        type=Path,
+        default=None,
+        help="Optional approved temporary base directory for disposable runner directory",
+    )
+    args = parser.parse_args(argv)
+
+    extra_pytest_args: list[str] = []
+    if args.quiet:
+        extra_pytest_args.append("-q")
+    if args.verbose:
+        extra_pytest_args.append("-v")
+
+    result = run_isolated_qa(
+        args.targets,
+        temp_base=args.temp_base,
+        plugins=args.plugin,
+        noconftest=args.noconftest,
+        trace_plugins=args.trace_plugins,
+        pytest_args=extra_pytest_args,
+    )
+    return result.returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())
