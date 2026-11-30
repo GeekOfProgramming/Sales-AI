@@ -101,8 +101,11 @@ EXCLUDED_FILE_NAMES: frozenset[str] = frozenset(
     }
 )
 
-# Explicit allowlist of optional third-party pytest plugins permitted only when requested
-REVIEWED_OPTIONAL_PLUGINS: frozenset[str] = frozenset({"pytest_asyncio"})
+# Explicit allowlist mapping logical CLI plugin names to verified pytest11 entry-point targets.
+# Keeps PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 active while ensuring real pytest hook registration.
+REVIEWED_OPTIONAL_PLUGINS: dict[str, str] = {
+    "pytest_asyncio": "pytest_asyncio.plugin",
+}
 
 # Explicitly approved uncommitted relative prefixes/files for QA-in-progress execution
 APPROVED_UNTRACKED_QA_PATHS: tuple[str, ...] = (
@@ -475,12 +478,18 @@ def run_isolated_qa(
     validated_targets = validate_selected_test_targets(targets, source_root=resolved_src)
     interpreter = resolve_dev_python_interpreter(repo_root=resolved_src, override=python_exe)
 
+    resolved_plugins: list[str] = []
+    seen_plugins: set[str] = set()
     for plugin in plugins:
         if plugin not in REVIEWED_OPTIONAL_PLUGINS:
             raise ValueError(
                 f"Unreviewed pytest plugin '{plugin}' is not in REVIEWED_OPTIONAL_PLUGINS "
                 f"({sorted(REVIEWED_OPTIONAL_PLUGINS)})."
             )
+        target_module = REVIEWED_OPTIONAL_PLUGINS[plugin]
+        if target_module not in seen_plugins:
+            seen_plugins.add(target_module)
+            resolved_plugins.append(target_module)
 
     for arg in pytest_args:
         if not isinstance(arg, str):
@@ -544,8 +553,8 @@ def run_isolated_qa(
             pytest_cli_args.append("--noconftest")
         if trace_plugins:
             pytest_cli_args.append("--trace-config")
-        for plugin in plugins:
-            pytest_cli_args.extend(["-p", plugin])
+        for plugin_module in resolved_plugins:
+            pytest_cli_args.extend(["-p", plugin_module])
         pytest_cli_args.extend(pytest_args)
         pytest_cli_args.extend(validated_targets)
 

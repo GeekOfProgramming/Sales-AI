@@ -559,3 +559,156 @@ def test_git_repo_source_copy_excludes_unapproved_untracked_files_and_noconftest
             temp_base=temp_base,
             pytest_args=["-p", "pytest_asyncio"],
         )
+
+
+def test_explicit_optional_async_plugin_loading_and_safety_boundaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify --plugin pytest_asyncio loads pytest_asyncio.plugin, executes async tests, rejects unapproved plugins, and preserves guards."""
+    fake_repo = _create_synthetic_repo(tmp_path)
+    temp_base = tmp_path / "async_plugin_temp"
+    temp_base.mkdir()
+    sibling_marker = temp_base / "sibling_keep.txt"
+    sibling_marker.write_text("KEEP", encoding="utf-8")
+
+    synthetic_protected = (tmp_path / "async_protected_data").resolve()
+    synthetic_protected.mkdir()
+    forbidden_db = synthetic_protected / "sales_outreach.db"
+
+    # Inject secrets & plugin bypass env vars in parent to verify scrubbed plugin init
+    monkeypatch.setenv("GEMINI_API_KEY", "FAKE_GEMINI_SECRET")
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-p some_unapproved_plugin")
+    monkeypatch.setenv("PYTEST_PLUGINS", "evil_plugin_env")
+
+    # A. Default mode (no --plugin): pytest_asyncio & pytest_asyncio.plugin remain unloaded
+    default_probe = fake_repo / "tests" / "test_default_no_async_plugin.py"
+    default_probe.write_text(
+        "import sys\n"
+        "def test_no_async_plugin_loaded_by_default():\n"
+        "    assert 'pytest_asyncio' not in sys.modules\n"
+        "    assert 'pytest_asyncio.plugin' not in sys.modules\n",
+        encoding="utf-8",
+    )
+
+    # E. Rejects unknown names and unreviewed direct module paths
+    for bad_plugin in ("unknown_plugin", "pytest_asyncio.plugin", "os"):
+        with pytest.raises(ValueError, match="Unreviewed pytest plugin"):
+            qa_runner.run_isolated_qa(
+                ["tests/test_default_no_async_plugin.py"],
+                source_root=fake_repo,
+                python_exe=Path(sys.executable),
+                temp_base=temp_base,
+                plugins=[bad_plugin],
+            )
+    res_default = qa_runner.run_isolated_qa(
+        ["tests/test_default_no_async_plugin.py"],
+        source_root=fake_repo,
+        python_exe=Path(sys.executable),
+        temp_base=temp_base,
+        trace_plugins=True,
+        capture_output=True,
+    )
+    assert res_default.returncode == 0, res_default.stdout + res_default.stderr
+    assert "pytest_asyncio.plugin" not in (res_default.stdout + res_default.stderr)
+    assert not list(temp_base.glob("sqa_*"))
+
+    # B, C, F, G, H. Explicit approved pytest_asyncio (and duplicate deduction) registers real hooks,
+    # awaits async coroutines, preserves env scrubbing + source isolation + SQLite guard, and produces no UnknownMarkWarning.
+    async_pass_test = fake_repo / "tests" / "test_async_plugin_pass.py"
+    async_pass_test.write_text(
+        "import asyncio, os, sqlite3, sys\n"
+        "from pathlib import Path\n"
+        "import pytest\n"
+        "async def _compute_async():\n"
+        "    await asyncio.sleep(0)\n"
+        "    return 'async_awaited_ok'\n"
+        "@pytest.mark.asyncio\n"
+        "async def test_marked_async_coroutine_runs_and_guards_remain_active(request):\n"
+        "    result = await _compute_async()\n"
+        "    assert result == 'async_awaited_ok'\n"
+        "    assert request.config.pluginmanager.hasplugin('pytest_asyncio.plugin')\n"
+        "    assert os.environ.get('PYTEST_DISABLE_PLUGIN_AUTOLOAD') == '1'\n"
+        "    assert 'GEMINI_API_KEY' not in os.environ\n"
+        "    assert 'PYTEST_ADDOPTS' not in os.environ\n"
+        "    assert 'PYTEST_PLUGINS' not in os.environ\n"
+        "    assert not Path('.env').exists()\n"
+        "    assert not Path('data').exists()\n"
+        f"    with pytest.raises(PermissionError, match='CRITICAL QA ISOLATION GUARD'):\n"
+        f"        sqlite3.connect({str(forbidden_db)!r})\n"
+        "    print('ASYNC_PASS_MARKER:' + result)\n",
+        encoding="utf-8",
+    )
+    res_async_pass = qa_runner.run_isolated_qa(
+        ["tests/test_async_plugin_pass.py"],
+        source_root=fake_repo,
+        python_exe=Path(sys.executable),
+        temp_base=temp_base,
+        plugins=["pytest_asyncio", "pytest_asyncio"],
+        trace_plugins=True,
+        extra_protected_roots=[synthetic_protected],
+        pytest_args=["-s"],
+        capture_output=True,
+    )
+    out_pass = res_async_pass.stdout + res_async_pass.stderr
+    assert res_async_pass.returncode == 0, out_pass
+    assert "ASYNC_PASS_MARKER:async_awaited_ok" in out_pass
+    assert "pytest_asyncio.plugin" in out_pass
+    assert "PytestUnknownMarkWarning" not in out_pass
+    assert not forbidden_db.exists()
+    assert sibling_marker.is_file()
+    assert not list(temp_base.glob("sqa_*"))
+
+    # Verify CLI `--plugin pytest_asyncio` argument parsing through qa_runner.main()
+    # against the synthetic repo (disposable copies omit .venv, so resolve via Path(sys.executable)).
+    cli_async_test = fake_repo / "tests" / "test_async_plugin_cli.py"
+    cli_async_test.write_text(
+        "import asyncio, pytest\n"
+        "@pytest.mark.asyncio\n"
+        "async def test_cli_async_plugin_smoke(request):\n"
+        "    await asyncio.sleep(0)\n"
+        "    assert request.config.pluginmanager.hasplugin('pytest_asyncio.plugin')\n",
+        encoding="utf-8",
+    )
+    orig_run_isolated = qa_runner.run_isolated_qa
+
+    def _run_for_fake_repo(*args, **kwargs):
+        kwargs["source_root"] = fake_repo
+        kwargs["python_exe"] = Path(sys.executable)
+        return orig_run_isolated(*args, **kwargs)
+
+    monkeypatch.setattr(qa_runner, "run_isolated_qa", _run_for_fake_repo)
+    cli_exit = qa_runner.main(
+        [
+            "--plugin",
+            "pytest_asyncio",
+            "--temp-base",
+            str(temp_base),
+            "-q",
+            "tests/test_async_plugin_cli.py",
+        ]
+    )
+    assert cli_exit == 0
+    assert not list(temp_base.glob("sqa_*"))
+
+    # D, I. Deliberately failing async test propagates non-zero exit code and still cleans runner dir
+    async_fail_test = fake_repo / "tests" / "test_async_plugin_fail.py"
+    async_fail_test.write_text(
+        "import asyncio, pytest\n"
+        "@pytest.mark.asyncio\n"
+        "async def test_marked_async_failure_returns_nonzero():\n"
+        "    await asyncio.sleep(0)\n"
+        "    assert 'actual' == 'expected'\n",
+        encoding="utf-8",
+    )
+    res_async_fail = qa_runner.run_isolated_qa(
+        ["tests/test_async_plugin_fail.py"],
+        source_root=fake_repo,
+        python_exe=Path(sys.executable),
+        temp_base=temp_base,
+        plugins=["pytest_asyncio"],
+        capture_output=True,
+    )
+    assert res_async_fail.returncode == 1
+    assert "AssertionError" in (res_async_fail.stdout + res_async_fail.stderr)
+    assert sibling_marker.read_text(encoding="utf-8") == "KEEP"
+    assert not list(temp_base.glob("sqa_*"))
