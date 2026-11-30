@@ -21,7 +21,8 @@ import pytest
 import openpyxl
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from fastapi.testclient import TestClient
+
+from tests.support.authenticated_client import open_authenticated_test_client
 
 from sales_engine.historical.importer import (
     HistoricalImporter,
@@ -421,18 +422,18 @@ def test_08_sent_history_view_displays_reconciled_and_unmatched_queue(temp_db_pa
     ]
     importer.import_sent_emails(msgs)
 
-    # Point get_console_services to this store without recursive call
-    import backend.sales_ui.router as router_mod
-    real_svcs = router_mod.get_console_services()
-    mock_svcs = {
-        "cand_store": store,
-        "rev_store": real_svcs["rev_store"],
-        "suppression_svc": real_svcs["suppression_svc"],
-    }
-    monkeypatch.setattr(router_mod, "get_console_services", lambda: mock_svcs)
+    with open_authenticated_test_client(temp_db_path, role="admin") as session:
+        # Point get_console_services to this store without recursive call
+        import backend.sales_ui.router as router_mod
+        orig_get_svcs = router_mod.get_console_services
+        real_svcs = orig_get_svcs()
+        mock_svcs = {
+            **real_svcs,
+            "cand_store": store,
+        }
+        monkeypatch.setattr(router_mod, "get_console_services", lambda **kw: mock_svcs)
 
-    client = TestClient(app)
-    resp = client.get("/sales/sent")
+        resp = session.client.get("/sales/sent")
     assert resp.status_code == 200
     html = resp.text
 

@@ -13,8 +13,7 @@ import pytest
 from pathlib import Path
 from sales_engine.candidates.candidate_store import CandidateStore, CandidateCompany
 from sales_engine.historical.importer import HistoricalImporter, HistoricalRecord, SentEmailRecord
-from fastapi.testclient import TestClient
-from backend.main import app
+from tests.support.authenticated_client import open_authenticated_test_client
 
 
 def test_cross_source_combined_evidence_deduplication(tmp_path):
@@ -160,28 +159,34 @@ def test_sqlite_promotion_preserves_relational_data_and_auto_increment_ids(tmp_p
         encoding="utf-8",
     )
 
-    monkeypatch.setenv("SALES_OUTREACH_DB", str(db_file))
     monkeypatch.setenv("SALESAI_ALLOWED_IMPORT_ROOT", str(tmp_path.resolve()))
     monkeypatch.setenv("EMAIL_SEND_ENABLED", "false")
     monkeypatch.setenv("PREVIEW_SIGNING_SECRET", "test_signing_key_32bytes_long_secret!")
 
-    client = TestClient(app)
-    client.cookies.set("sales_csrf_token", "test_csrf")
-    headers = {"X-CSRF-Token": "test_csrf", "Referer": "http://testserver/sales/sources", "Accept": "application/json"}
+    with open_authenticated_test_client(db_file, role="admin") as session:
+        headers = session.csrf_headers({"Referer": "http://testserver/sales/sources", "Accept": "application/json"})
 
-    # Preview
-    p_resp = client.post("/sales/sources/import-history/preview", data={"file_path": str(staging_file)}, headers=headers)
-    assert p_resp.status_code == 200
-    pdata = p_resp.json()
+        # Preview
+        p_resp = session.client.post(
+            "/sales/sources/import-history/preview",
+            data=session.csrf_form({"file_path": str(staging_file)}),
+            headers=headers,
+        )
+        assert p_resp.status_code == 200
+        pdata = p_resp.json()
 
-    # Confirm
-    c_resp = client.post(
-        "/sales/sources/import-history/confirm",
-        data={"file_path": str(staging_file), "file_hash": pdata["file_hash"], "preview_token": pdata["preview_token"]},
-        headers=headers,
-    )
-    assert c_resp.status_code == 200
-    assert c_resp.json()["status"] == "completed"
+        # Confirm
+        c_resp = session.client.post(
+            "/sales/sources/import-history/confirm",
+            data=session.csrf_form({
+                "file_path": str(staging_file),
+                "file_hash": pdata["file_hash"],
+                "preview_token": pdata["preview_token"],
+            }),
+            headers=headers,
+        )
+        assert c_resp.status_code == 200
+        assert c_resp.json()["status"] == "completed"
 
     # Verify live DB relational integrity:
     with store._get_connection() as conn:
