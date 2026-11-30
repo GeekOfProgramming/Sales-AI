@@ -535,3 +535,564 @@ def test_06_register_it_imap_fields_present_in_schema():
     }
     for col in expected_cols:
         assert col in cols, f"Expected column {col} missing from manual_outreach_log schema"
+
+
+def _seed_flow02_ready_candidate(db_path: str, slug: str, recip_email: str):
+    svcs = get_console_services()
+    cand_store = svcs["cand_store"]
+    reg_store = LeadRegisterStore(db_path=db_path)
+
+    cid = f"cand:domain:{slug}.example"
+    dom = f"{slug}.example"
+    cand = CandidateCompany(
+        candidate_id=cid,
+        canonical_domain=dom,
+        company_name=f"Flow02 Fault Studio {slug}",
+        discovery_source="fault_injection_test",
+        discovery_status="qualified",
+        qualification_outcome="qualified_for_enrichment",
+        research_status="finalized",
+        manual_review_decision="APPROVED",
+        cold_outreach_allowed=True,
+        historical_contact_status="uncontacted",
+        previous_outreach_detected=False,
+    )
+    cand_store.save_candidate(cand)
+
+    contact = ContactCandidate(
+        contact_id=f"cnt:{slug}:01",
+        candidate_id=cid,
+        full_name="Elena Ferrari",
+        work_email=recip_email,
+        job_title="Managing Partner",
+        email_status="verified",
+        email_confidence=98,
+    )
+    cand_store.save_contact(contact, candidate_id=cid)
+
+    reg_store.save_record(
+        LeadRegisterRecord(
+            candidate_id=cid,
+            company_name=cand.company_name,
+            official_website=f"https://{dom}",
+            contact_email_addresses=recip_email,
+            verification_status="OPERATOR_REVIEWED",
+        )
+    )
+    return cid, contact
+
+
+def test_07_fault_a_mark_sent_failure_before_historical_outreach_prevents_duplicate_eligibility(
+    isolated_flow02_db_env, client, csrf_setup, monkeypatch
+):
+    """
+    Fault A (FLOW-02 mark-sent):
+    Inject SQLite I/O failure immediately BEFORE record_historical_outreach after
+    log_operator_manual_sent commits to manual_outreach_log.
+    Verify before and after restart/retry recovery:
+      - Truthful error returned; active manual_outreach_log blocks fresh cold outreach BEFORE retry.
+      - Retrying exact request converges historical outreach and candidate state without duplicate rows.
+    """
+    import sqlite3
+    from sales_engine.candidates.candidate_store import CandidateStore
+    from backend.sales_ui.router import is_candidate_outreach_eligible
+
+    db_path = isolated_flow02_db_env
+    recip_email = "elena@flow02-fault-a.example"
+    cid, contact = _seed_flow02_ready_candidate(db_path, "flow02-fault-a", recip_email)
+    csrf_token = csrf_setup["token"]
+    headers = csrf_setup["headers"]
+    rome_time = "2026-11-30 14:00:00"
+    idemp = f"tb-fault-a-{uuid.uuid4().hex[:8]}"
+    fault_hits = {"count": 0}
+
+    monkeypatch.setenv("SMTP_ALLOWED_SENDERS", "info@pybim.it")
+
+    def _fail_record_historical_outreach(*args, **kwargs):
+        fault_hits["count"] += 1
+        raise sqlite3.OperationalError("simulated I/O failure before record_historical_outreach")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(CandidateStore, "record_historical_outreach", _fail_record_historical_outreach)
+        first_resp = client.post(
+            f"/sales/candidates/{cid}/mark-sent",
+            data={
+                "sender_account": "info@pybim.it",
+                "recipient_email": recip_email,
+                "sent_at": rome_time,
+                "subject": "Manual Sent Fault A",
+                "confirm_thunderbird_sent": "1",
+                "idempotency_token": idemp,
+                "csrf_token": csrf_token,
+            },
+            headers=headers,
+            follow_redirects=False,
+        )
+        assert fault_hits["count"] == 1
+        assert first_resp.status_code == 303
+        first_loc = urllib.parse.unquote(first_resp.headers.get("location", ""))
+        assert "error=" in first_loc.lower()
+        assert "requires repair" in first_loc.lower()
+        assert "successfully confirmed" not in first_loc.lower()
+
+    # Before retry: durable manual log present and fresh cold draft already blocked
+    pre_rev = ReviewStore(db_path=db_path)
+    pre_cand_store = CandidateStore(db_path=db_path)
+    pre_reg_store = LeadRegisterStore(db_path=db_path)
+    svcs = get_console_services()
+    pre_logs = [m for m in pre_rev.list_manual_outreach_logs(cid) if not m.get("is_voided")]
+    assert len(pre_logs) == 1
+    orig_log_id = pre_logs[0]["log_id"]
+    assert pre_cand_store.get_historical_outreach_for_candidate(cid) == []
+
+    pre_cand = pre_cand_store.get_candidate(cid)
+    assert is_candidate_outreach_eligible(pre_cand, rev_store=pre_rev, cand_store=pre_cand_store) is False
+    pre_readiness = evaluate_candidate_readiness(
+        pre_cand,
+        cand_store=pre_cand_store,
+        suppression_svc=svcs["suppression_svc"],
+        reg_store=pre_reg_store,
+        rev_store=pre_rev,
+    )
+    assert pre_readiness["is_previously_contacted"] is True
+    assert pre_readiness["can_generate_draft"] is False
+
+    blocked_draft = client.post(
+        f"/sales/candidates/{cid}/create-manual-draft",
+        data={
+            "contact_id": contact.contact_id,
+            "recipient_email": recip_email,
+            "sender_email": "info@pybim.it",
+            "subject": "Cold Attempt Before FLOW-02 Repair",
+            "body": "Must be rejected due to active manual_outreach_log",
+            "csrf_token": csrf_token,
+        },
+        headers=headers,
+        follow_redirects=False,
+    )
+    assert blocked_draft.status_code == 303
+    assert "error=" in blocked_draft.headers.get("location", "").lower()
+
+    retry_resp = client.post(
+        f"/sales/candidates/{cid}/mark-sent",
+        data={
+            "sender_account": "info@pybim.it",
+            "recipient_email": recip_email,
+            "sent_at": rome_time,
+            "subject": "Manual Sent Fault A",
+            "confirm_thunderbird_sent": "1",
+            "idempotency_token": idemp,
+            "csrf_token": csrf_token,
+        },
+        headers=headers,
+        follow_redirects=False,
+    )
+    assert retry_resp.status_code == 303
+    assert "message=" in retry_resp.headers.get("location", "").lower()
+
+    fresh_rev = ReviewStore(db_path=db_path)
+    fresh_cand_store = CandidateStore(db_path=db_path)
+    fresh_reg_store = LeadRegisterStore(db_path=db_path)
+
+    logs = [m for m in fresh_rev.list_manual_outreach_logs(cid) if not m.get("is_voided")]
+    assert len(logs) == 1
+    assert logs[0]["log_id"] == orig_log_id
+    reloaded_cand = fresh_cand_store.get_candidate(cid)
+    hist_events = fresh_cand_store.get_historical_outreach_for_candidate(cid)
+    readiness = evaluate_candidate_readiness(
+        reloaded_cand,
+        cand_store=fresh_cand_store,
+        suppression_svc=svcs["suppression_svc"],
+        reg_store=fresh_reg_store,
+        rev_store=fresh_rev,
+    )
+
+    assert len(hist_events) == 1
+    assert hist_events[0]["raw_row_hash"] == orig_log_id
+    assert reloaded_cand.historical_contact_status == "contacted"
+    assert reloaded_cand.previous_outreach_detected is True
+    assert reloaded_cand.cold_outreach_allowed is False
+    assert is_candidate_outreach_eligible(reloaded_cand, rev_store=fresh_rev, cand_store=fresh_cand_store) is False
+    assert readiness["is_previously_contacted"] is True
+    assert readiness["can_generate_draft"] is False
+
+
+def test_08_fault_b_mark_sent_failure_before_save_candidate_repairs_on_retry(
+    isolated_flow02_db_env, client, csrf_setup, monkeypatch
+):
+    """
+    Fault B (FLOW-02 mark-sent):
+    Inject SQLite I/O failure immediately BEFORE mark_candidate_contacted inside the atomic
+    downstream BEGIN IMMEDIATE transaction after log_operator_manual_sent commits.
+    """
+    import sqlite3
+    from sales_engine.candidates.candidate_store import CandidateStore
+
+    db_path = isolated_flow02_db_env
+    recip_email = "elena@flow02-fault-b.example"
+    cid, _ = _seed_flow02_ready_candidate(db_path, "flow02-fault-b", recip_email)
+    csrf_token = csrf_setup["token"]
+    headers = csrf_setup["headers"]
+    rome_time = "2026-11-30 14:15:00"
+    idemp = f"tb-fault-b-{uuid.uuid4().hex[:8]}"
+    fault_hits = {"count": 0}
+
+    def _fail_mark_candidate_contacted(*args, **kwargs):
+        fault_hits["count"] += 1
+        raise sqlite3.OperationalError("simulated I/O failure before mark_candidate_contacted")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(CandidateStore, "mark_candidate_contacted", _fail_mark_candidate_contacted)
+        first_resp = client.post(
+            f"/sales/candidates/{cid}/mark-sent",
+            data={
+                "sender_account": "info@pybim.it",
+                "recipient_email": recip_email,
+                "sent_at": rome_time,
+                "subject": "Manual Sent Fault B",
+                "confirm_thunderbird_sent": "1",
+                "idempotency_token": idemp,
+                "csrf_token": csrf_token,
+            },
+            headers=headers,
+            follow_redirects=False,
+        )
+        assert fault_hits["count"] == 1
+        assert first_resp.status_code == 303
+        assert "error=" in first_resp.headers.get("location", "").lower()
+
+    # Downstream atomic rollback leaves historical_outreach_events empty while keeping durable manual_outreach_log
+    pre_cand_store = CandidateStore(db_path=db_path)
+    assert pre_cand_store.get_historical_outreach_for_candidate(cid) == []
+    assert pre_cand_store.get_candidate(cid).historical_contact_status == "uncontacted"
+
+    retry_resp = client.post(
+        f"/sales/candidates/{cid}/mark-sent",
+        data={
+            "sender_account": "info@pybim.it",
+            "recipient_email": recip_email,
+            "sent_at": rome_time,
+            "subject": "Manual Sent Fault B",
+            "confirm_thunderbird_sent": "1",
+            "idempotency_token": idemp,
+            "csrf_token": csrf_token,
+        },
+        headers=headers,
+        follow_redirects=False,
+    )
+    assert retry_resp.status_code == 303
+    assert "message=" in retry_resp.headers.get("location", "").lower()
+
+    fresh_rev = ReviewStore(db_path=db_path)
+    fresh_cand_store = CandidateStore(db_path=db_path)
+    reloaded_cand = fresh_cand_store.get_candidate(cid)
+    assert len(fresh_rev.list_manual_outreach_logs(cid)) == 1
+    assert len(fresh_cand_store.get_historical_outreach_for_candidate(cid)) == 1
+    assert reloaded_cand.historical_contact_status == "contacted"
+    assert reloaded_cand.cold_outreach_allowed is False
+
+
+def test_09_mark_sent_conflicts_void_resurrection_followup_and_db_drift(
+    isolated_flow02_db_env, client, csrf_setup, monkeypatch
+):
+    """
+    Covers 16C/F/G/H:
+    - 16C: Conflicting candidate / recipient / sender for the same idempotency_token rejected cleanly.
+    - 16F: Retrying with an already-voided idempotency_token never resurrects voided log; void respects suppression.
+    - 16G: Legitimate second external follow-up send (distinct timestamp + token) permitted while preserving cold-outreach lock.
+    - 16H: Legacy split-DB per-store recovery & centralized runtime database drift rejection before mutation.
+    """
+    from pathlib import Path
+    from sales_engine.candidates.candidate_store import CandidateStore
+    from sales_engine.db_resolver import ResolutionPolicy
+    from sales_engine.db_runtime import resolve_database_runtime_config
+    import backend.main as backend_main
+
+    db_path = isolated_flow02_db_env
+    recip_email = "elena@flow02-edge.example"
+    cid, _ = _seed_flow02_ready_candidate(db_path, "flow02-edge", recip_email)
+    cid2, _ = _seed_flow02_ready_candidate(db_path, "flow02-edge2", "other@flow02-edge2.example")
+    csrf_token = csrf_setup["token"]
+    headers = csrf_setup["headers"]
+    tok = f"tb-edge-{uuid.uuid4().hex[:8]}"
+
+    # Seed valid mark-sent
+    resp1 = client.post(
+        f"/sales/candidates/{cid}/mark-sent",
+        data={
+            "sender_account": "info@pybim.it",
+            "recipient_email": recip_email,
+            "sent_at": "2026-11-30 15:00:00",
+            "subject": "Initial TB Send",
+            "confirm_thunderbird_sent": "1",
+            "idempotency_token": tok,
+            "csrf_token": csrf_token,
+        },
+        headers=headers,
+        follow_redirects=False,
+    )
+    assert resp1.status_code == 303
+    assert "successfully" in resp1.headers.get("location", "").lower()
+
+    # 16C: Conflicting candidate_id with same idempotency_token -> rejected cleanly without second log
+    resp_conflict = client.post(
+        f"/sales/candidates/{cid2}/mark-sent",
+        data={
+            "sender_account": "info@pybim.it",
+            "recipient_email": "other@flow02-edge2.example",
+            "sent_at": "2026-11-30 15:05:00",
+            "confirm_thunderbird_sent": "1",
+            "idempotency_token": tok,
+            "csrf_token": csrf_token,
+        },
+        headers=headers,
+        follow_redirects=False,
+    )
+    assert resp_conflict.status_code == 303
+    assert "error=" in resp_conflict.headers.get("location", "").lower()
+    rev_store = ReviewStore(db_path=db_path)
+    assert rev_store.list_manual_outreach_logs(cid2) == []
+
+    # 16G: Legitimate follow-up communication with distinct timestamp & token succeeds without enabling cold outreach
+    tok_followup = f"tb-followup-{uuid.uuid4().hex[:8]}"
+    resp_followup = client.post(
+        f"/sales/candidates/{cid}/mark-sent",
+        data={
+            "sender_account": "info@pybim.it",
+            "recipient_email": recip_email,
+            "sent_at": "2026-12-01 10:00:00",
+            "subject": "Follow-up after reply",
+            "confirm_thunderbird_sent": "1",
+            "idempotency_token": tok_followup,
+            "csrf_token": csrf_token,
+        },
+        headers=headers,
+        follow_redirects=False,
+    )
+    assert resp_followup.status_code == 303
+    assert "successfully" in resp_followup.headers.get("location", "").lower()
+    assert len(rev_store.list_manual_outreach_logs(cid)) == 2
+    assert CandidateStore(db_path=db_path).get_candidate(cid).cold_outreach_allowed is False
+
+    # 16F: Void tok; retry using voided token MUST NOT resurrect voided log
+    logs_cid = rev_store.list_manual_outreach_logs(cid)
+    log_tok = next(l for l in logs_cid if l["external_ref"] == tok)
+    void_resp = client.post(
+        f"/sales/manual-sent/{log_tok['log_id']}/void",
+        data={"void_reason": "Logged under wrong token", "csrf_token": csrf_token},
+        headers=headers,
+        follow_redirects=False,
+    )
+    assert void_resp.status_code == 303
+    # Other active follow-up remains -> candidate stays contacted/locked!
+    assert CandidateStore(db_path=db_path).get_candidate(cid).cold_outreach_allowed is False
+
+    resurrect_resp = client.post(
+        f"/sales/candidates/{cid}/mark-sent",
+        data={
+            "sender_account": "info@pybim.it",
+            "recipient_email": recip_email,
+            "sent_at": "2026-11-30 15:00:00",
+            "confirm_thunderbird_sent": "1",
+            "idempotency_token": tok,
+            "csrf_token": csrf_token,
+        },
+        headers=headers,
+        follow_redirects=False,
+    )
+    assert resurrect_resp.status_code == 303
+    assert "error=" in resurrect_resp.headers.get("location", "").lower()
+    assert rev_store.get_manual_outreach_log(log_tok["log_id"])["is_voided"] == 1
+
+    # 16H-1: Real centralized runtime config mismatch fails closed with 503 before any mutation
+    from backend.sales_ui.router import _resolve_shared_manual_send_db, _synchronize_manual_send_downstream
+    from sales_engine.db_runtime import DatabaseConfigurationDriftError
+
+    other_db = str(Path(db_path).parent / "drift_target.db")
+    runtime_cfg = resolve_database_runtime_config(
+        db_path=other_db,
+        policy=ResolutionPolicy.STRICT_EXPLICIT,
+    )
+    stale_svcs = {"rev_store": rev_store, "cand_store": CandidateStore(db_path=db_path)}
+    with monkeypatch.context() as mp:
+        mp.setattr(backend_main, "get_active_http_db_runtime", lambda: runtime_cfg)
+        with pytest.raises(DatabaseConfigurationDriftError):
+            _resolve_shared_manual_send_db(stale_svcs)
+        mp.setattr("backend.sales_ui.router.get_console_services", lambda: stale_svcs)
+        drift_resp = client.post(
+            f"/sales/candidates/{cid2}/mark-sent",
+            data={
+                "sender_account": "info@pybim.it",
+                "recipient_email": "other@flow02-edge2.example",
+                "sent_at": "2026-11-30 16:00:00",
+                "confirm_thunderbird_sent": "1",
+                "csrf_token": csrf_token,
+            },
+            headers=headers,
+            follow_redirects=False,
+        )
+        assert drift_resp.status_code == 503
+        assert rev_store.list_manual_outreach_logs(cid2) == []
+
+    # 16H-2: Legacy split-DB stores resolve shared_db=None and synchronize idempotently per store
+    split_rev_db = str(Path(db_path).parent / "split_rev.db")
+    split_cand_db = str(Path(db_path).parent / "split_cand.db")
+    split_rev = ReviewStore(db_path=split_rev_db)
+    split_cand = CandidateStore(db_path=split_cand_db)
+    split_cid = "cand:domain:split-db-cand.example"
+    split_cand.save_candidate(CandidateCompany(
+        candidate_id=split_cid,
+        canonical_domain="split-db-cand.example",
+        company_name="Split DB Studio",
+        discovery_status="qualified",
+        qualification_outcome="qualified_for_enrichment",
+        cold_outreach_allowed=True,
+        historical_contact_status="uncontacted",
+    ))
+    split_svcs = {"rev_store": split_rev, "cand_store": split_cand}
+    assert _resolve_shared_manual_send_db(split_svcs) is None
+    log_split = split_rev.log_operator_manual_sent(
+        candidate_id=split_cid,
+        sender_account="info@pybim.it",
+        recipient_email="split@example.com",
+        sent_at="2026-11-30 16:30:00",
+        idempotency_token="split-tok-01",
+    )
+    _synchronize_manual_send_downstream(
+        split_svcs,
+        shared_db_path=None,
+        candidate_id=split_cid,
+        cand=split_cand.get_candidate(split_cid),
+        log_id=log_split["log_id"],
+        source_ref="operator_manual_confirmation:thunderbird",
+        contact_name="Split DB Studio",
+        contact_email="split@example.com",
+        contacted_at="2026-11-30 16:30:00",
+        channel="email",
+        notes="Split DB sync",
+    )
+    assert len(split_cand.get_historical_outreach_for_candidate(split_cid)) == 1
+    assert split_cand.get_candidate(split_cid).cold_outreach_allowed is False
+
+
+def test_10_void_race_between_tx1_and_tx2_aborts_stale_downstream_sync(
+    isolated_flow02_db_env, client, csrf_setup, monkeypatch
+):
+    """
+    Deterministic concurrency & void-race regressions (Sections 7 & 8):
+    1. If a confirmation is voided concurrently AFTER tx1 commits and BEFORE tx2 runs,
+       tx2 MUST revalidate under BEGIN IMMEDIATE and abort without writing historical outreach
+       or marking candidate contacted or resurrecting voided state.
+    2. Concurrent downstream synchronization calls across separate SQLite connections
+       converge to exactly one historical outreach record without deadlock or duplication.
+    """
+    import threading
+    from sales_engine.candidates.candidate_store import CandidateStore
+    from backend.sales_ui.router import _synchronize_manual_send_downstream
+
+    db_path = isolated_flow02_db_env
+    recip_email = "elena@void-race.example"
+    cid, _ = _seed_flow02_ready_candidate(db_path, "void-race", recip_email)
+    csrf_token = csrf_setup["token"]
+    headers = csrf_setup["headers"]
+
+    orig_sync = _synchronize_manual_send_downstream
+    hook_state = {"called": 0, "error": None}
+
+    def _void_before_tx2(*args, **kwargs):
+        hook_state["called"] += 1
+        log_id = kwargs["log_id"]
+        # Separate ReviewStore / SQLite connection voids tx1's committed row right before tx2 acquires BEGIN IMMEDIATE
+        def _void_worker():
+            try:
+                other_rev = ReviewStore(db_path=db_path)
+                voided = other_rev.void_manual_outreach_log(
+                    log_id,
+                    void_reason="Concurrent void between tx1 and tx2",
+                    voided_by="op_void",
+                )
+                assert voided is not None and voided["is_voided"] == 1
+            except Exception as exc:
+                hook_state["error"] = repr(exc)
+
+        t = threading.Thread(target=_void_worker)
+        t.start()
+        t.join(timeout=10)
+        return orig_sync(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr("backend.sales_ui.router._synchronize_manual_send_downstream", _void_before_tx2)
+        race_resp = client.post(
+            f"/sales/candidates/{cid}/mark-sent",
+            data={
+                "sender_account": "info@pybim.it",
+                "recipient_email": recip_email,
+                "sent_at": "2026-11-30 17:00:00",
+                "confirm_thunderbird_sent": "1",
+                "idempotency_token": "tok-void-race-01",
+                "csrf_token": csrf_token,
+            },
+            headers=headers,
+            follow_redirects=False,
+        )
+
+    assert hook_state["called"] == 1
+    assert hook_state["error"] is None
+    assert race_resp.status_code == 303
+    race_loc = urllib.parse.unquote(race_resp.headers.get("location", ""))
+    assert "error=" in race_loc.lower()
+    assert "voided" in race_loc.lower()
+
+    rev_store = ReviewStore(db_path=db_path)
+    cand_store = CandidateStore(db_path=db_path)
+    logs = rev_store.list_manual_outreach_logs(cid)
+    assert len(logs) == 1
+    assert logs[0]["is_voided"] == 1
+    assert cand_store.get_historical_outreach_for_candidate(cid) == []
+    cand_after_void = cand_store.get_candidate(cid)
+    assert cand_after_void.historical_contact_status == "uncontacted"
+    assert cand_after_void.cold_outreach_allowed is True
+
+    # Part 2: Concurrent tx2 synchronization across separate connections converges cleanly
+    from pathlib import Path
+    cid_sync, _ = _seed_flow02_ready_candidate(db_path, "conc-tx2-sync", "sync@example.com")
+    conc_log = rev_store.log_operator_manual_sent(
+        candidate_id=cid_sync,
+        sender_account="info@pybim.it",
+        recipient_email="sync@example.com",
+        sent_at="2026-11-30 17:15:00",
+        idempotency_token="tok-conc-tx2-01",
+    )
+    barrier = threading.Barrier(2)
+    tx2_errors = []
+
+    def _tx2_worker():
+        try:
+            s_rev = ReviewStore(db_path=db_path)
+            s_cand = CandidateStore(db_path=db_path)
+            barrier.wait()
+            orig_sync(
+                {"rev_store": s_rev, "cand_store": s_cand},
+                shared_db_path=Path(db_path),
+                candidate_id=cid_sync,
+                cand=s_cand.get_candidate(cid_sync),
+                log_id=conc_log["log_id"],
+                source_ref="operator_manual_confirmation:thunderbird",
+                contact_name="Concurrent Sync",
+                contact_email="sync@example.com",
+                contacted_at="2026-11-30 17:15:00",
+                channel="email",
+                notes="Concurrent tx2 test",
+            )
+        except Exception as exc:
+            tx2_errors.append(repr(exc))
+
+    w1 = threading.Thread(target=_tx2_worker)
+    w2 = threading.Thread(target=_tx2_worker)
+    w1.start()
+    w2.start()
+    w1.join(timeout=10)
+    w2.join(timeout=10)
+    assert not tx2_errors
+    assert len(cand_store.get_historical_outreach_for_candidate(cid_sync)) == 1
+    assert cand_store.get_candidate(cid_sync).cold_outreach_allowed is False

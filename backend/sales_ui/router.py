@@ -1662,9 +1662,11 @@ def evaluate_candidate_readiness(
     cand_store: Any,
     suppression_svc: Any,
     reg_store: Optional[Any] = None,
+    rev_store: Optional[Any] = None,
     prefetched_contacts: Optional[List[Any]] = None,
     prefetched_reg_record: Optional[Any] = None,
     prefetched_has_history: Optional[bool] = None,
+    prefetched_has_manual_sent: Optional[bool] = None,
     prefetched_suppressed_domains: Optional[Set[str]] = None,
     prefetched_suppressed_emails: Optional[Set[str]] = None,
     prefetched_field_reviews: Optional[Dict[str, Any]] = None,
@@ -1675,7 +1677,7 @@ def evaluate_candidate_readiness(
     Evaluates:
       1. Candidate ID validity
       2. Authoritative domain/candidate suppression
-      3. Historical contact / active conversation
+      3. Historical contact, active manual-send confirmations, and active conversation (fail-closed on unreadable state)
       4. Candidate policy qualification & cold outreach permission
       5. Available recipient verification / Lead Register approved evidence
     Returns a unified dictionary with:
@@ -1703,13 +1705,14 @@ def evaluate_candidate_readiness(
     cand_flag_supp = bool(getattr(cand, "suppressed", False))
     is_supp = bool(auth_supp or cand_flag_supp)
 
-    # 2. Historical contact status and active conversation
+    # 2. Historical contact status, active manual-send logs, and active conversation (fail closed if unreadable)
     hist_status = getattr(cand, "historical_contact_status", None)
     is_contacted = bool(
         hist_status in ("contacted", "replied", "converted", "dnc")
         or getattr(cand, "previous_outreach_detected", False)
         or getattr(cand, "active_conversation", False)
     )
+    confirmation_read_error = False
     if cid and not is_contacted:
         if has_prefetched and prefetched_has_history is not None:
             if prefetched_has_history:
@@ -1720,10 +1723,40 @@ def evaluate_candidate_readiness(
                 if hist_events:
                     is_contacted = True
             except Exception:
-                pass
+                confirmation_read_error = True
 
-    # 3. Base qualification & policy outreach eligibility
-    base_eligible = is_candidate_outreach_eligible(cand)
+    if cid and not is_contacted and not confirmation_read_error:
+        if has_prefetched and prefetched_has_manual_sent is not None:
+            if prefetched_has_manual_sent:
+                is_contacted = True
+        elif rev_store is not None:
+            try:
+                if rev_store.has_active_manual_outreach(candidate_id=cid):
+                    is_contacted = True
+            except Exception:
+                confirmation_read_error = True
+        elif cand_store is not None and callable(getattr(cand_store, "_get_connection", None)):
+            try:
+                with cand_store._get_connection() as _mconn:
+                    has_tbl = _mconn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='manual_outreach_log' LIMIT 1"
+                    ).fetchone()
+                    if has_tbl:
+                        m_hit = _mconn.execute(
+                            "SELECT 1 FROM manual_outreach_log WHERE candidate_id = ? AND (is_voided IS NULL OR is_voided = 0) LIMIT 1",
+                            (cid,),
+                        ).fetchone()
+                        if m_hit:
+                            is_contacted = True
+            except Exception:
+                confirmation_read_error = True
+
+    # 3. Base qualification & policy outreach eligibility (fail closed on confirmation read error)
+    base_eligible = is_candidate_outreach_eligible(
+        cand,
+        rev_store=rev_store,
+        cand_store=cand_store if not has_prefetched else None,
+    ) and not confirmation_read_error
 
     # Fail closed for empty or invalid candidate_id (prevents draft creation on malformed records)
     if not cid.strip():
@@ -2041,8 +2074,8 @@ def derive_company_outreach_status(
     if str(q_outcome) == "reengagement_review" or str(disc_status) == "historical_pending":
         return "HISTORICAL_CONTACT_REVIEW"
 
-    # 3. Sent Manually Confirmed
-    if manual_logs and len(manual_logs) > 0:
+    # 3. Sent Manually Confirmed (active non-voided manual logs only)
+    if manual_logs and any(not (isinstance(m, dict) and m.get("is_voided")) for m in manual_logs):
         return "SENT_MANUALLY_CONFIRMED"
     if historical_sent_emails and len(historical_sent_emails) > 0:
         return "SENT_MANUALLY_CONFIRMED"
@@ -2060,7 +2093,12 @@ def derive_company_outreach_status(
     return "NOT_SENT"
 
 
-def is_candidate_outreach_eligible(cand: Any) -> bool:
+def is_candidate_outreach_eligible(
+    cand: Any,
+    *,
+    rev_store: Optional[Any] = None,
+    cand_store: Optional[Any] = None,
+) -> bool:
     """
     Authoritative eligibility for outreach draft generation:
     - qualification_outcome == 'qualified_for_enrichment' (or legacy discovery_status == 'qualified' / outcome == 'qualified')
@@ -2068,6 +2106,7 @@ def is_candidate_outreach_eligible(cand: Any) -> bool:
     - suppressed == False
     - active_conversation == False
     - historical_contact_status in ('uncontacted', None, '')
+    - no active non-voided manual_outreach_log or historical outreach events when stores are supplied (fail closed on read error)
     - not watchlist
     - non-qualified outcomes (watchlist, known_company, reengagement_review, suppressed, reject, research_more) strictly ineligible
     """
@@ -2103,6 +2142,25 @@ def is_candidate_outreach_eligible(cand: Any) -> bool:
         return False
     if getattr(cand, "previous_outreach_detected", False):
         return False
+
+    cid = (getattr(cand, "candidate_id", None) or "").strip()
+    if cid:
+        if rev_store is not None:
+            try:
+                if rev_store.has_active_manual_outreach(candidate_id=cid):
+                    return False
+            except Exception:
+                return False
+        if cand_store is not None:
+            try:
+                if hasattr(cand_store, "has_historical_outreach"):
+                    if cand_store.has_historical_outreach(cid):
+                        return False
+                elif hasattr(cand_store, "get_historical_outreach_for_candidate"):
+                    if cand_store.get_historical_outreach_for_candidate(cid):
+                        return False
+            except Exception:
+                return False
 
     return True
 
@@ -5401,6 +5459,7 @@ async def candidate_detail_view(
         cand_store=svcs["cand_store"],
         suppression_svc=svcs["suppression_svc"],
         reg_store=reg_store,
+        rev_store=svcs["rev_store"],
         prefetched_field_reviews=field_reviews,
     )
 
@@ -7152,7 +7211,7 @@ async def generate_candidate_draft_action(
             status_code=status.HTTP_303_SEE_OTHER,
         )
 
-    if not is_candidate_outreach_eligible(cand):
+    if not is_candidate_outreach_eligible(cand, rev_store=svcs["rev_store"], cand_store=svcs["cand_store"]):
         disc_status = getattr(cand, "discovery_status", "")
         if hasattr(disc_status, "value"):
             disc_status = disc_status.value
@@ -7162,7 +7221,13 @@ async def generate_candidate_draft_action(
 
         if disc_status == "watchlist" or str(outcome) == "watchlist":
             err_msg = "Candidate is currently watchlisted; fresh cold draft blocked."
-        elif getattr(cand, "historical_contact_status", None) in ("contacted", "replied", "converted", "dnc") or getattr(cand, "active_conversation", False) or getattr(cand, "previous_outreach_detected", False):
+        elif (
+            getattr(cand, "historical_contact_status", None) in ("contacted", "replied", "converted", "dnc")
+            or getattr(cand, "active_conversation", False)
+            or getattr(cand, "previous_outreach_detected", False)
+            or svcs["rev_store"].has_active_manual_outreach(candidate_id=candidate_id)
+            or svcs["cand_store"].has_historical_outreach(candidate_id)
+        ):
             err_msg = "Candidate was historically contacted; fresh cold outreach blocked."
         elif getattr(cand, "suppressed", False):
             err_msg = "Candidate is marked as suppressed."
@@ -7435,6 +7500,7 @@ async def create_manual_draft_action(
         cand_store=svcs["cand_store"],
         suppression_svc=svcs["suppression_svc"],
         reg_store=reg_store,
+        rev_store=svcs["rev_store"],
     )
 
     # 1. Historical contact status and prior outreach check
@@ -7633,7 +7699,16 @@ async def create_manual_draft_action(
     }
     fingerprint = compute_content_fingerprint(draft_dict)
     stored_draft = StoredDraft(**draft_dict, content_hash=fingerprint)
-    svcs["rev_store"].save_draft(stored_draft)
+    with svcs["rev_store"]._lock:
+        if (
+            svcs["rev_store"].has_active_manual_outreach(candidate_id=candidate_id)
+            or svcs["cand_store"].has_historical_outreach(candidate_id)
+        ):
+            return RedirectResponse(
+                f"/sales/candidates/{candidate_id}?error=Candidate has prior outreach history; cold outreach drafting is blocked.",
+                status_code=status.HTTP_303_SEE_OTHER,
+            )
+        svcs["rev_store"].save_draft(stored_draft)
 
     return RedirectResponse(
         f"/sales/drafts/{draft_id}?message=Manual draft r1 created and staged in Pending Review.",
@@ -7736,12 +7811,8 @@ async def leads_view(
             prefetched_field_reviews_by_cid = reg_store.get_field_reviews_for_candidates(
                 all_candidate_ids, field_name="contact_email_addresses"
             )
-            # 6. FLOW-02 Confirmed manual sent logs batch
-            if _chk_table(conn, "manual_outreach_log"):
-                m_rows = conn.execute("SELECT DISTINCT candidate_id FROM manual_outreach_log WHERE (is_voided IS NULL OR is_voided = 0)").fetchall()
-                for mr in m_rows:
-                    if mr[0]:
-                        prefetched_manual_sent_cids.add(str(mr[0]))
+            # 6. FLOW-02 Confirmed manual sent logs batch (works across both unified and split-DB configurations)
+            prefetched_manual_sent_cids.update(svcs["rev_store"].get_active_manual_outreach_candidate_ids())
     except Exception:
         prefetched_field_reviews_by_cid = {}
 
@@ -7799,6 +7870,7 @@ async def leads_view(
             prefetched_contacts=p_contacts,
             prefetched_reg_record=p_reg,
             prefetched_has_history=p_has_hist,
+            prefetched_has_manual_sent=(cid in prefetched_manual_sent_cids),
             prefetched_suppressed_domains=prefetched_supp_domains,
             prefetched_suppressed_emails=prefetched_supp_emails,
             prefetched_field_reviews=p_field_revs,
@@ -8340,6 +8412,18 @@ async def approve_draft_action(
             f"/sales/drafts/{draft_id}?error=stale_revision: Stale revision r{revision} submitted. Latest is r{latest.revision}.",
             status_code=status.HTTP_303_SEE_OTHER,
         )
+    if latest.send_status == "sent" or svcs["rev_store"].has_active_manual_outreach(draft_id=draft_id):
+        return RedirectResponse(
+            f"/sales/drafts/{draft_id}?error={quote('Draft has already been manually dispatched and cannot be re-approved.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+    explicit_cid = (getattr(latest, "candidate_id", None) or "").strip()
+    fallback_cid = explicit_cid or (latest.lead_id if latest.lead_id.startswith("cand:") else f"cand:{latest.lead_id}")
+    if fallback_cid and svcs["rev_store"].has_active_manual_outreach(candidate_id=fallback_cid):
+        return RedirectResponse(
+            f"/sales/drafts/{draft_id}?error={quote('Candidate has an active confirmed manual outreach log; cold draft approval is blocked.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
     try:
         approved = svcs["approval_svc"].approve_draft(
             draft_id=draft_id,
@@ -8537,6 +8621,255 @@ async def suppress_draft_recipient_action(
     return RedirectResponse(f"/sales/drafts/{draft_id}?message=Recipient suppressed.", status_code=status.HTTP_303_SEE_OTHER)
 
 
+def _resolve_shared_manual_send_db(svcs: Dict[str, Any]) -> Optional[Path]:
+    """
+    Validates ReviewStore and CandidateStore database identity before manual-send mutation.
+    Returns resolved shared SQLite Path when both share one logical file database,
+    or None only in inactive legacy split-DB / :memory: configurations.
+    Fails closed with DatabaseConfigurationDriftError in centralized runtime mode on mismatch.
+    """
+    rev_store = svcs["rev_store"]
+    cand_store = svcs["cand_store"]
+    raw_rev = os.fspath(rev_store.db_path)
+    raw_cand = os.fspath(cand_store.db_path)
+    rev_is_mem = (str(raw_rev).strip().lower() == ":memory:")
+    cand_is_mem = (str(raw_cand).strip().lower() == ":memory:")
+
+    active_runtime = _get_active_http_db_runtime()
+    if active_runtime is not None:
+        expected = active_runtime.normalized_identity
+        if rev_is_mem or cand_is_mem:
+            raise DatabaseConfigurationDriftError(
+                "Manual-send stores cannot use ':memory:' when centralized runtime configuration is active."
+            )
+        resolved_rev = os.path.normcase(str(Path(raw_rev).resolve()))
+        resolved_cand = os.path.normcase(str(Path(raw_cand).resolve()))
+        if resolved_rev != expected or resolved_cand != expected:
+            raise DatabaseConfigurationDriftError(
+                "Manual-send stores diverged from active centralized DatabaseRuntimeConfig."
+            )
+        return active_runtime.canonical_db_path
+
+    if rev_is_mem or cand_is_mem:
+        return None
+    resolved_rev = Path(raw_rev).resolve()
+    resolved_cand = Path(raw_cand).resolve()
+    if os.path.normcase(str(resolved_rev)) != os.path.normcase(str(resolved_cand)):
+        return None
+    return resolved_cand
+
+
+def _resolve_draft_candidate(svcs: Dict[str, Any], draft: Any) -> Tuple[str, Optional[Any]]:
+    explicit_cid = (getattr(draft, "candidate_id", None) or "").strip()
+    lead_id = (getattr(draft, "lead_id", None) or "").strip()
+    fallback_cid = lead_id if lead_id.startswith("cand:") else f"cand:{lead_id}"
+    cand = None
+    if explicit_cid:
+        cand = svcs["cand_store"].get_by_id(explicit_cid)
+    if not cand and fallback_cid:
+        cand = svcs["cand_store"].get_by_id(fallback_cid)
+    if not cand and lead_id.startswith("domain:"):
+        cand = svcs["cand_store"].get_by_domain(lead_id.replace("domain:", "", 1))
+    candidate_id = getattr(cand, "candidate_id", None) or explicit_cid or fallback_cid
+    return candidate_id, cand
+
+
+def _check_manual_send_downstream_sync(
+    svcs: Dict[str, Any],
+    *,
+    shared_db_path: Optional[Path],
+    candidate_id: str,
+    cand: Optional[Any],
+    log_id: str,
+    recipient_email: str,
+    draft: Optional[Any] = None,
+) -> bool:
+    """Returns True when all required downstream projections (historical outreach, candidate state, draft status) match."""
+    cand_store = svcs["cand_store"]
+    rev_store = svcs["rev_store"]
+
+    def _has_hist(conn: Optional[sqlite3.Connection]) -> bool:
+        if cand_store.has_historical_outreach(candidate_id, raw_row_hash=log_id, conn=conn):
+            return True
+        if conn is not None:
+            row = conn.execute(
+                """
+                SELECT 1 FROM historical_outreach_events
+                WHERE candidate_id = ? AND raw_row_hash IS NULL
+                  AND source_ref IN ('manual_operator_dispatch', 'retrospective_audit_log')
+                  AND LOWER(COALESCE(contact_email, '')) = ?
+                LIMIT 1
+                """,
+                (candidate_id, recipient_email.strip().lower()),
+            ).fetchone()
+            return bool(row)
+        for ev in cand_store.get_historical_outreach_for_candidate(candidate_id):
+            if (
+                ev.get("raw_row_hash") is None
+                and ev.get("source_ref") in ("manual_operator_dispatch", "retrospective_audit_log")
+                and (ev.get("contact_email") or "").strip().lower() == recipient_email.strip().lower()
+            ):
+                return True
+        return False
+
+    if shared_db_path is not None:
+        with rev_store._get_connection() as conn:
+            if cand is not None:
+                if not _has_hist(conn):
+                    return False
+                if not cand_store.is_candidate_contacted_state_synced(candidate_id, conn=conn):
+                    return False
+            if draft is not None:
+                d_row = conn.execute(
+                    "SELECT send_status FROM drafts WHERE draft_id = ? AND revision = ?",
+                    (draft.draft_id, draft.revision),
+                ).fetchone()
+                if d_row and d_row["send_status"] != "sent":
+                    return False
+        return True
+
+    if cand is not None:
+        if not _has_hist(None):
+            return False
+        if not cand_store.is_candidate_contacted_state_synced(candidate_id):
+            return False
+    if draft is not None:
+        latest_draft = rev_store.get_draft(draft.draft_id, draft.revision)
+        if latest_draft and latest_draft.send_status != "sent":
+            return False
+    return True
+
+
+class ManualSendVoidedBeforeSyncError(Exception):
+    """Raised when an authoritative manual_outreach_log confirmation was voided before downstream sync completed."""
+
+
+def _synchronize_manual_send_downstream(
+    svcs: Dict[str, Any],
+    *,
+    shared_db_path: Optional[Path],
+    candidate_id: str,
+    cand: Optional[Any],
+    log_id: str,
+    source_ref: str,
+    contact_name: Optional[str],
+    contact_email: str,
+    contacted_at: Optional[str],
+    channel: str,
+    notes: str,
+    draft: Optional[Any] = None,
+) -> None:
+    """
+    Synchronizes downstream projections (historical_outreach_events, candidate_companies, drafts)
+    idempotently. Uses ONE explicit BEGIN IMMEDIATE transaction when stores share one SQLite DB,
+    and revalidates inside the transaction lock that `log_id` remains active and non-voided.
+    """
+    cand_store = svcs["cand_store"]
+    rev_store = svcs["rev_store"]
+
+    def _assert_log_active(conn: Optional[sqlite3.Connection]) -> None:
+        if conn is not None:
+            row = conn.execute(
+                "SELECT is_voided FROM manual_outreach_log WHERE log_id = ? LIMIT 1",
+                (log_id,),
+            ).fetchone()
+            row_dict = dict(row) if row else None
+        else:
+            row_dict = rev_store.get_manual_outreach_log(log_id)
+        if not row_dict or row_dict.get("is_voided"):
+            raise ManualSendVoidedBeforeSyncError(
+                f"Manual dispatch confirmation {log_id} was voided before synchronization completed."
+            )
+
+    def _needs_hist(conn: Optional[sqlite3.Connection]) -> bool:
+        if cand is None:
+            return False
+        if cand_store.has_historical_outreach(candidate_id, raw_row_hash=log_id, conn=conn):
+            return False
+        if conn is not None:
+            legacy_row = conn.execute(
+                """
+                SELECT 1 FROM historical_outreach_events
+                WHERE candidate_id = ? AND raw_row_hash IS NULL
+                  AND source_ref IN ('manual_operator_dispatch', 'retrospective_audit_log')
+                  AND LOWER(COALESCE(contact_email, '')) = ?
+                LIMIT 1
+                """,
+                (candidate_id, contact_email.strip().lower()),
+            ).fetchone()
+            return not bool(legacy_row)
+        return True
+
+    if shared_db_path is not None:
+        with rev_store._lock, rev_store._immediate_transaction() as tx_conn:
+            _assert_log_active(tx_conn)
+            if cand is not None:
+                if _needs_hist(tx_conn):
+                    cand_store.record_historical_outreach(
+                        candidate_id=candidate_id,
+                        source_ref=source_ref,
+                        contact_name=contact_name,
+                        contact_email=contact_email,
+                        contacted_at=contacted_at,
+                        channel=channel,
+                        notes=notes,
+                        raw_row_hash=log_id,
+                        conn=tx_conn,
+                    )
+                if not cand_store.is_candidate_contacted_state_synced(candidate_id, conn=tx_conn):
+                    cand_store.mark_candidate_contacted(
+                        candidate_id,
+                        contacted_at=contacted_at,
+                        conn=tx_conn,
+                    )
+            if draft is not None:
+                d_row = tx_conn.execute(
+                    "SELECT send_status FROM drafts WHERE draft_id = ? AND revision = ?",
+                    (draft.draft_id, draft.revision),
+                ).fetchone()
+                if d_row and d_row["send_status"] != "sent":
+                    rev_store.update_draft_status(
+                        draft.draft_id,
+                        draft.revision,
+                        send_status="sent",
+                        sent_at=contacted_at,
+                        conn=tx_conn,
+                    )
+        return
+
+    # Legacy split-DB / :memory: fallback: revalidate before each store write
+    _assert_log_active(None)
+    if cand is not None:
+        if _needs_hist(None):
+            _assert_log_active(None)
+            cand_store.record_historical_outreach(
+                candidate_id=candidate_id,
+                source_ref=source_ref,
+                contact_name=contact_name,
+                contact_email=contact_email,
+                contacted_at=contacted_at,
+                channel=channel,
+                notes=notes,
+                raw_row_hash=log_id,
+            )
+        if not cand_store.is_candidate_contacted_state_synced(candidate_id):
+            _assert_log_active(None)
+            cand_store.mark_candidate_contacted(
+                candidate_id,
+                contacted_at=contacted_at,
+            )
+    if draft is not None:
+        latest_draft = rev_store.get_draft(draft.draft_id, draft.revision)
+        if latest_draft and latest_draft.send_status != "sent":
+            _assert_log_active(None)
+            rev_store.update_draft_status(
+                draft.draft_id,
+                draft.revision,
+                send_status="sent",
+                sent_at=contacted_at,
+            )
+
+
 @router.post("/drafts/{draft_id}/log-manual-send")
 async def log_manual_send_action(
     request: Request,
@@ -8548,11 +8881,20 @@ async def log_manual_send_action(
     is_retrospective_audit: Optional[str] = Form(None),
     csrf: None = Depends(validate_csrf),
 ):
-    """Records an explicit operator manual dispatch event for an existing draft with strict safety and duplicate guards.
-    Distinguishes newly initiated outreach from retrospective logging of completed historical events."""
+    """Records an explicit operator manual dispatch event for an existing draft with durable confirmation,
+    atomic downstream state sync, idempotent retry recovery, and strict conflict/void guards."""
     current_user = getattr(request.state, "current_user", None)
     acting_user = current_user.username if current_user else "local_operator"
     svcs = get_console_services()
+    try:
+        shared_db_path = _resolve_shared_manual_send_db(svcs)
+    except DatabaseConfigurationDriftError as drift_err:
+        logger.error("Manual-send runtime database drift rejected: %s", drift_err)
+        raise HTTPException(
+            status_code=503,
+            detail="Database configuration mismatch blocked manual dispatch recording.",
+        )
+
     rev_store = svcs["rev_store"]
     draft = rev_store.get_draft(draft_id)
     if not draft:
@@ -8573,84 +8915,156 @@ async def log_manual_send_action(
             status_code=status.HTTP_303_SEE_OTHER,
         )
 
-    candidate_id = draft.lead_id if draft.lead_id.startswith("cand:") else f"cand:{draft.lead_id}"
-    cand = svcs["cand_store"].get_by_id(candidate_id)
+    candidate_id, cand = _resolve_draft_candidate(svcs, draft)
     cand_domain = getattr(cand, "company_domain", None) or getattr(cand, "domain", None) if cand else None
-
     is_retro = bool(is_retrospective_audit and is_retrospective_audit.strip().lower() in ("1", "true", "yes", "on"))
+    clean_ext_ref = external_ref.strip() if external_ref and external_ref.strip() else None
 
-    # 1. First check if this exact event has already been recorded (idempotent duplicate detection)
+    # 1. Inspect existing matching confirmations (including voided/conflicting) BEFORE eligibility rejection so valid retries can recover
     existing = rev_store.check_duplicate_manual_outreach(
         candidate_id=candidate_id,
         recipient_email=draft.recipient_email,
         draft_id=draft.draft_id,
-        external_ref=external_ref.strip() if external_ref else None,
+        external_ref=clean_ext_ref,
+        include_voided=True,
     )
+    if not existing and clean_ext_ref:
+        existing = rev_store.get_manual_outreach_by_external_ref(clean_ext_ref)
+
     if existing:
-        msg = f"Notice: Duplicate manual dispatch event detected ({existing.get('log_id')}). Record preserved without duplicate entry."
+        if existing.get("is_voided"):
+            err = "Manual dispatch confirmation matches a previously voided record and cannot be silently reused."
+            return RedirectResponse(
+                f"/sales/drafts/{draft_id}?error={quote(err)}",
+                status_code=status.HTTP_303_SEE_OTHER,
+            )
+        row_email = (existing.get("recipient_email") or "").strip().lower()
+        row_ext = (existing.get("external_ref") or "").strip() or None
+        row_draft = (existing.get("draft_id") or "").strip() or None
+        if (
+            existing.get("candidate_id") != candidate_id
+            or row_email != (draft.recipient_email or "").strip().lower()
+            or (row_draft and row_draft != draft.draft_id)
+            or (clean_ext_ref and row_ext and row_ext != clean_ext_ref)
+        ):
+            err = "Manual dispatch confirmation conflicts with an existing record for a different identity or external reference."
+            return RedirectResponse(
+                f"/sales/drafts/{draft_id}?error={quote(err)}",
+                status_code=status.HTTP_303_SEE_OTHER,
+            )
+
+        already_synced = _check_manual_send_downstream_sync(
+            svcs,
+            shared_db_path=shared_db_path,
+            candidate_id=candidate_id,
+            cand=cand,
+            log_id=existing["log_id"],
+            recipient_email=existing["recipient_email"],
+            draft=draft,
+        )
+        if already_synced:
+            msg = f"Notice: Duplicate manual dispatch event detected ({existing.get('log_id')}). Record preserved without duplicate entry."
+            return RedirectResponse(
+                f"/sales/drafts/{draft_id}?message={quote(msg)}",
+                status_code=status.HTTP_303_SEE_OTHER,
+            )
+        log_res = dict(existing)
+        log_res["duplicate"] = True
+        log_res["was_repaired"] = True
+    else:
+        # 2. For newly initiated outreach (non-retrospective), strictly verify candidate eligibility & suppression
+        if not is_retro:
+            if cand and not is_candidate_outreach_eligible(cand, rev_store=rev_store, cand_store=svcs["cand_store"]):
+                return RedirectResponse(
+                    f"/sales/drafts/{draft_id}?error=Candidate is not eligible for new outreach dispatch.",
+                    status_code=status.HTTP_303_SEE_OTHER,
+                )
+            if check_authoritative_suppression(svcs["suppression_svc"], email=draft.recipient_email, domain=cand_domain):
+                return RedirectResponse(
+                    f"/sales/drafts/{draft_id}?error=Recipient email or domain is suppressed; new outreach transmission is blocked.",
+                    status_code=status.HTTP_303_SEE_OTHER,
+                )
+
+        try:
+            log_res = rev_store.log_manual_outreach(
+                candidate_id=candidate_id,
+                recipient_email=draft.recipient_email,
+                subject=draft.subject,
+                draft_id=draft.draft_id,
+                revision=draft.revision,
+                contact_id=draft.contact_id,
+                recipient_name=draft.recipient_name,
+                channel=clean_channel,
+                logged_by=acting_user,
+                external_ref=clean_ext_ref,
+                operator_notes=operator_notes,
+                confirmed_sent_externally=True,
+            )
+        except Exception as persist_err:
+            logger.error("Failed initial manual dispatch confirmation persistence for draft %s: %s", draft_id, persist_err)
+            err = "Manual send confirmation could not be recorded due to a database error. Retry logging confirmation; do not send the email again."
+            return RedirectResponse(
+                f"/sales/drafts/{draft_id}?error={quote(err)}",
+                status_code=status.HTTP_303_SEE_OTHER,
+            )
+
+        if log_res.get("conflict"):
+            reason = log_res.get("conflict_reason")
+            err = (
+                "Manual dispatch confirmation matches a previously voided record and cannot be silently reused."
+                if reason == "voided_record"
+                else "Manual dispatch confirmation conflicts with an existing record for a different identity or external reference."
+            )
+            return RedirectResponse(
+                f"/sales/drafts/{draft_id}?error={quote(err)}",
+                status_code=status.HTTP_303_SEE_OTHER,
+            )
+        log_res["was_repaired"] = False
+
+    # 3. Synchronize downstream historical outreach, candidate lock, and draft send_status atomically
+    try:
+        src_ref = "manual_operator_dispatch" if not is_retro else "retrospective_audit_log"
+        orig_notes = log_res.get("operator_notes") or operator_notes or f"Manual dispatch external ref: {log_res.get('external_ref') or 'None'}"
+        _synchronize_manual_send_downstream(
+            svcs,
+            shared_db_path=shared_db_path,
+            candidate_id=candidate_id,
+            cand=cand,
+            log_id=log_res["log_id"],
+            source_ref=src_ref,
+            contact_name=log_res.get("recipient_name") or draft.recipient_name,
+            contact_email=log_res.get("recipient_email") or draft.recipient_email,
+            contacted_at=log_res.get("logged_at"),
+            channel=log_res.get("channel") or clean_channel,
+            notes=orig_notes,
+            draft=draft,
+        )
+    except ManualSendVoidedBeforeSyncError:
+        err = f"Manual dispatch confirmation ({log_res.get('log_id')}) was voided before downstream synchronization completed; downstream state was left untouched."
         return RedirectResponse(
-            f"/sales/drafts/{draft_id}?message={urllib.parse.quote(msg)}",
+            f"/sales/drafts/{draft_id}?error={quote(err)}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+    except Exception as sync_err:
+        logger.error("Manual dispatch downstream synchronization failed for draft %s (log %s): %s", draft_id, log_res.get("log_id"), sync_err)
+        repair_err = (
+            f"Manual send confirmation ({log_res.get('log_id')}) was saved locally, but downstream state "
+            "synchronization failed and requires repair. Retry confirmation without resending externally."
+        )
+        return RedirectResponse(
+            f"/sales/drafts/{draft_id}?error={quote(repair_err)}",
             status_code=status.HTTP_303_SEE_OTHER,
         )
 
-    # 2. For newly initiated outreach (non-retrospective), strictly verify candidate eligibility & suppression
-    if not is_retro:
-        if cand and not is_candidate_outreach_eligible(cand):
-            return RedirectResponse(
-                f"/sales/drafts/{draft_id}?error=Candidate is not eligible for new outreach dispatch.",
-                status_code=status.HTTP_303_SEE_OTHER,
-            )
-        if check_authoritative_suppression(svcs["suppression_svc"], email=draft.recipient_email, domain=cand_domain):
-            return RedirectResponse(
-                f"/sales/drafts/{draft_id}?error=Recipient email or domain is suppressed; new outreach transmission is blocked.",
-                status_code=status.HTTP_303_SEE_OTHER,
-            )
-
-    log_res = rev_store.log_manual_outreach(
-        candidate_id=candidate_id,
-        recipient_email=draft.recipient_email,
-        subject=draft.subject,
-        draft_id=draft.draft_id,
-        revision=draft.revision,
-        contact_id=draft.contact_id,
-        recipient_name=draft.recipient_name,
-        channel=clean_channel,
-        logged_by=acting_user,
-        external_ref=external_ref,
-        operator_notes=operator_notes,
-        confirmed_sent_externally=True,
-    )
-
-    if log_res.get("duplicate"):
+    if log_res.get("was_repaired"):
+        msg = f"Notice: Duplicate manual dispatch event detected ({log_res.get('log_id')}). Incomplete downstream state repaired without duplicate entry."
+    elif log_res.get("duplicate"):
         msg = f"Notice: Duplicate manual dispatch event detected ({log_res.get('log_id')}). Record preserved without duplicate entry."
     else:
-        # Also record in candidate store historical outreach atomically so future cold outreach checks detect manual contact
-        if cand:
-            svcs["cand_store"].record_historical_outreach(
-                candidate_id=candidate_id,
-                source_ref="manual_operator_dispatch" if not is_retro else "retrospective_audit_log",
-                contact_name=draft.recipient_name,
-                contact_email=draft.recipient_email,
-                channel=clean_channel,
-                notes=operator_notes or f"Manual dispatch external ref: {external_ref or 'None'}",
-            )
-            # Update candidate status so is_candidate_outreach_eligible detects prior contact
-            cand.historical_contact_status = "contacted"
-            cand.previous_outreach_detected = True
-            cand.cold_outreach_allowed = False
-            svcs["cand_store"].save_candidate(cand)
-
-        # Mark draft as sent in rev_store so queue projections update consistently
-        try:
-            draft.send_status = "sent"
-            rev_store.save_draft(draft)
-        except Exception as e:
-            logger.warning(f"Failed to update draft send_status after manual dispatch: {e}")
-
         msg = "Manual external dispatch event successfully confirmed and logged." if not is_retro else "Retrospective historical outreach event successfully recorded for audit."
 
     return RedirectResponse(
-        f"/sales/drafts/{draft_id}?message={urllib.parse.quote(msg)}",
+        f"/sales/drafts/{draft_id}?message={quote(msg)}",
         status_code=status.HTTP_303_SEE_OTHER,
     )
 
@@ -8675,94 +9089,146 @@ async def mark_candidate_sent_action(
 ):
     """
     FLOW-02: Operator manual sent confirmation without requiring a draft or SMTP configuration.
-    Records confirmed Thunderbird outbound message with exact sender, recipient, and Europe/Rome timestamp.
+    Records confirmed Thunderbird outbound message durably, synchronizes downstream state
+    transactionally, and supports idempotent retry recovery.
     """
     current_user = getattr(request.state, "current_user", None)
     acting_user = current_user.username if current_user else "local_operator"
     svcs = get_console_services()
+    try:
+        shared_db_path = _resolve_shared_manual_send_db(svcs)
+    except DatabaseConfigurationDriftError as drift_err:
+        logger.error("Manual-sent runtime database drift rejected: %s", drift_err)
+        raise HTTPException(
+            status_code=503,
+            detail="Database configuration mismatch blocked manual confirmation.",
+        )
+
     cand = svcs["cand_store"].get_by_id(candidate_id)
     if not cand:
         raise HTTPException(status_code=404, detail="Candidate not found")
 
     target_redirect = return_to if return_to and return_to.startswith("/sales/") else f"/sales/candidates/{candidate_id}?tab=outreach"
+    sep = "&" if "?" in target_redirect else "?"
 
     # 1. P0 Safety: Explicit confirmation of Thunderbird transmission required
     if not confirm_thunderbird_sent or confirm_thunderbird_sent.strip().lower() not in ("1", "true", "yes", "on"):
         err = "Explicit operator confirmation that the email was actually sent in Thunderbird is required."
-        sep = "&" if "?" in target_redirect else "?"
-        return RedirectResponse(f"{target_redirect}{sep}error={urllib.parse.quote(err)}", status_code=status.HTTP_303_SEE_OTHER)
+        return RedirectResponse(f"{target_redirect}{sep}error={quote(err)}", status_code=status.HTTP_303_SEE_OTHER)
 
-    # 2. Validate sender account is one of the 6 authorized pyBIM company accounts
+    # 2. Validate sender account is one of the authorized pyBIM company accounts
     clean_sender = sender_account.strip().lower() if sender_account else ""
     if clean_sender not in AUTHORIZED_MANUAL_SENDER_ACCOUNTS:
         err = f"Invalid sender account '{sender_account}'. Must be one of the authorized pyBIM company accounts: {', '.join(AUTHORIZED_MANUAL_SENDER_ACCOUNTS)}."
-        sep = "&" if "?" in target_redirect else "?"
-        return RedirectResponse(f"{target_redirect}{sep}error={urllib.parse.quote(err)}", status_code=status.HTTP_303_SEE_OTHER)
+        return RedirectResponse(f"{target_redirect}{sep}error={quote(err)}", status_code=status.HTTP_303_SEE_OTHER)
 
     # 3. Validate recipient email syntax and suppression
     clean_recipient = recipient_email.strip().lower() if recipient_email else ""
     if not clean_recipient or not EMAIL_REGEX.match(clean_recipient):
         err = f"Invalid recipient email format: '{recipient_email}'."
-        sep = "&" if "?" in target_redirect else "?"
-        return RedirectResponse(f"{target_redirect}{sep}error={urllib.parse.quote(err)}", status_code=status.HTTP_303_SEE_OTHER)
+        return RedirectResponse(f"{target_redirect}{sep}error={quote(err)}", status_code=status.HTTP_303_SEE_OTHER)
 
     cand_domain = getattr(cand, "company_domain", None) or getattr(cand, "domain", None)
     if check_authoritative_suppression(svcs["suppression_svc"], email=clean_recipient, domain=cand_domain) or bool(getattr(cand, "suppressed", False)):
         err = "Recipient email or company domain is suppressed (DNC). Manual dispatch is blocked."
-        sep = "&" if "?" in target_redirect else "?"
-        return RedirectResponse(f"{target_redirect}{sep}error={urllib.parse.quote(err)}", status_code=status.HTTP_303_SEE_OTHER)
+        return RedirectResponse(f"{target_redirect}{sep}error={quote(err)}", status_code=status.HTTP_303_SEE_OTHER)
 
     c_name = getattr(cand, "company_name", None) or getattr(cand, "name", "")
     if svcs["exclusion_store"].is_company_excluded(candidate_id=candidate_id, company_domain=cand_domain, company_name=c_name):
         err = "Company is on the Excluded Companies Registry. Manual dispatch is blocked."
-        sep = "&" if "?" in target_redirect else "?"
-        return RedirectResponse(f"{target_redirect}{sep}error={urllib.parse.quote(err)}", status_code=status.HTTP_303_SEE_OTHER)
+        return RedirectResponse(f"{target_redirect}{sep}error={quote(err)}", status_code=status.HTTP_303_SEE_OTHER)
 
     # 4. Determine sent timestamp in Europe/Rome
     clean_sent_at = sent_at.strip() if sent_at and sent_at.strip() else ""
     if not clean_sent_at:
         clean_sent_at = get_europe_rome_now().strftime("%Y-%m-%d %H:%M:%S")
 
-    # 5. Record manual dispatch event in review store (draft-less)
+    # 5. Record durable manual dispatch confirmation (or locate existing matching record)
     rev_store = svcs["rev_store"]
     clean_subj = subject.strip() if subject and subject.strip() else f"Manual Outreach via Thunderbird ({clean_sender})"
     clean_notes = operator_notes.strip() if operator_notes and operator_notes.strip() else None
 
-    log_res = rev_store.log_operator_manual_sent(
-        candidate_id=candidate_id,
-        sender_account=clean_sender,
-        recipient_email=clean_recipient,
-        sent_at=clean_sent_at,
-        subject=clean_subj,
-        operator_notes=clean_notes,
-        recipient_name=getattr(cand, "company_name", None) or "Recipient",
-        client_app="thunderbird",
-        idempotency_token=idempotency_token,
-        logged_by=acting_user,
-    )
+    try:
+        log_res = rev_store.log_operator_manual_sent(
+            candidate_id=candidate_id,
+            sender_account=clean_sender,
+            recipient_email=clean_recipient,
+            sent_at=clean_sent_at,
+            subject=clean_subj,
+            operator_notes=clean_notes,
+            recipient_name=getattr(cand, "company_name", None) or "Recipient",
+            client_app="thunderbird",
+            idempotency_token=idempotency_token,
+            logged_by=acting_user,
+        )
+    except Exception as persist_err:
+        logger.error("Failed initial manual sent persistence for candidate %s: %s", candidate_id, persist_err)
+        err = "Manual send confirmation could not be recorded due to a database error. Retry confirming the dispatch; do not send the email again."
+        return RedirectResponse(f"{target_redirect}{sep}error={quote(err)}", status_code=status.HTTP_303_SEE_OTHER)
 
-    if log_res.get("duplicate"):
+    if log_res.get("conflict"):
+        reason = log_res.get("conflict_reason")
+        err = (
+            "Manual confirmation reference matches a previously voided record and cannot be silently reused."
+            if reason == "voided_record"
+            else "Manual confirmation conflicts with an existing record for a different candidate, sender, recipient, or token."
+        )
+        return RedirectResponse(f"{target_redirect}{sep}error={quote(err)}", status_code=status.HTTP_303_SEE_OTHER)
+
+    # 6. Synchronize downstream historical outreach and candidate state (including idempotent retry recovery)
+    was_dup = bool(log_res.get("duplicate"))
+    already_synced = False
+    if was_dup:
+        already_synced = _check_manual_send_downstream_sync(
+            svcs,
+            shared_db_path=shared_db_path,
+            candidate_id=candidate_id,
+            cand=cand,
+            log_id=log_res["log_id"],
+            recipient_email=log_res.get("recipient_email") or clean_recipient,
+            draft=None,
+        )
+
+    if not (was_dup and already_synced):
+        try:
+            orig_sender = log_res.get("sender_account") or clean_sender
+            orig_recip = log_res.get("recipient_email") or clean_recipient
+            orig_sent_at = log_res.get("sent_at") or clean_sent_at
+            orig_subj = log_res.get("subject") or clean_subj
+            orig_notes = log_res.get("operator_notes") or clean_notes
+            _synchronize_manual_send_downstream(
+                svcs,
+                shared_db_path=shared_db_path,
+                candidate_id=candidate_id,
+                cand=cand,
+                log_id=log_res["log_id"],
+                source_ref="operator_manual_confirmation:thunderbird",
+                contact_name=log_res.get("recipient_name") or getattr(cand, "company_name", None) or "Recipient",
+                contact_email=orig_recip,
+                contacted_at=orig_sent_at,
+                channel="email",
+                notes=f"Thunderbird manual dispatch by {orig_sender} to {orig_recip}. Subject: {orig_subj}. Notes: {orig_notes or 'None'}",
+                draft=None,
+            )
+        except ManualSendVoidedBeforeSyncError:
+            err = f"Manual send confirmation ({log_res.get('log_id')}) was voided before downstream synchronization completed; downstream state was left untouched."
+            return RedirectResponse(f"{target_redirect}{sep}error={quote(err)}", status_code=status.HTTP_303_SEE_OTHER)
+        except Exception as sync_err:
+            logger.error("Manual sent downstream synchronization failed for candidate %s (log %s): %s", candidate_id, log_res.get("log_id"), sync_err)
+            repair_err = (
+                f"Manual send confirmation ({log_res.get('log_id')}) was saved locally, but downstream state "
+                "synchronization failed and requires repair. Retry confirmation without resending externally."
+            )
+            return RedirectResponse(f"{target_redirect}{sep}error={quote(repair_err)}", status_code=status.HTTP_303_SEE_OTHER)
+
+    if was_dup and not already_synced:
+        msg = f"Notice: Duplicate manual dispatch event detected ({log_res.get('log_id')}). Incomplete downstream state repaired without creating duplicate."
+    elif was_dup:
         msg = f"Notice: Duplicate manual dispatch event detected ({log_res.get('log_id')}). Preserved existing record without creating duplicate."
     else:
-        # Record into candidate store historical outreach atomically
-        svcs["cand_store"].record_historical_outreach(
-            candidate_id=candidate_id,
-            source_ref="operator_manual_confirmation:thunderbird",
-            contact_email=clean_recipient,
-            contacted_at=clean_sent_at,
-            channel="email",
-            notes=f"Thunderbird manual dispatch by {clean_sender} to {clean_recipient}. Subject: {clean_subj}. Notes: {clean_notes or 'None'}",
-            raw_row_hash=log_res.get("log_id"),
-        )
-        # Transition candidate outreach lifecycle states
-        cand.historical_contact_status = "contacted"
-        cand.previous_outreach_detected = True
-        cand.cold_outreach_allowed = False
-        svcs["cand_store"].save_candidate(cand)
         msg = f"Manual dispatch via Thunderbird ({clean_sender} → {clean_recipient}) successfully confirmed and logged."
 
-    sep = "&" if "?" in target_redirect else "?"
-    return RedirectResponse(f"{target_redirect}{sep}message={urllib.parse.quote(msg)}", status_code=status.HTTP_303_SEE_OTHER)
+    return RedirectResponse(f"{target_redirect}{sep}message={quote(msg)}", status_code=status.HTTP_303_SEE_OTHER)
 
 
 @router.post("/manual-sent/{log_id}/void")
@@ -8776,48 +9242,98 @@ async def void_manual_sent_action(
     """
     FLOW-02: Audited correction path for accidental manual confirmations.
     Marks the manual dispatch record as voided with operator rationale.
-    Never silently deletes sent history.
+    Never silently deletes sent history, and only restores eligibility when no other outreach,
+    DNC, suppression, or exclusion restriction remains.
     """
     current_user = getattr(request.state, "current_user", None)
     acting_user = current_user.username if current_user else "local_operator"
     svcs = get_console_services()
+    try:
+        shared_db_path = _resolve_shared_manual_send_db(svcs)
+    except DatabaseConfigurationDriftError as drift_err:
+        logger.error("Void manual-sent runtime database drift rejected: %s", drift_err)
+        raise HTTPException(
+            status_code=503,
+            detail="Database configuration mismatch blocked voiding manual dispatch.",
+        )
+
     rev_store = svcs["rev_store"]
     clean_reason = void_reason.strip() if void_reason else ""
     target_redirect = return_to if return_to and return_to.startswith("/sales/") else "/sales/sent"
+    sep = "&" if "?" in target_redirect else "?"
 
     if not clean_reason:
-        sep = "&" if "?" in target_redirect else "?"
-        return RedirectResponse(f"{target_redirect}{sep}error={urllib.parse.quote('Audited void rationale is required to correct manual dispatch.')}", status_code=status.HTTP_303_SEE_OTHER)
+        return RedirectResponse(f"{target_redirect}{sep}error={quote('Audited void rationale is required to correct manual dispatch.')}", status_code=status.HTTP_303_SEE_OTHER)
 
     log_entry = rev_store.get_manual_outreach_log(log_id)
     if not log_entry:
         raise HTTPException(status_code=404, detail="Manual outreach log not found")
 
-    rev_store.void_manual_outreach_log(log_id, void_reason=clean_reason, voided_by=acting_user)
     cand_id = log_entry["candidate_id"]
     cand = svcs["cand_store"].get_by_id(cand_id)
 
-    # Check if candidate has any remaining active (non-voided) manual logs
-    all_logs = rev_store.list_manual_outreach_logs(cand_id, limit=50)
-    active_logs = [m for m in all_logs if not m.get("is_voided")]
-    if not active_logs and cand:
-        # Check historical outreach events that are NOT from the voided manual log
-        hist_events = svcs["cand_store"].get_historical_outreach_for_candidate(cand_id)
-        other_events = [e for e in hist_events if not (e.get("raw_row_hash") == log_id or "thunderbird" in (e.get("source_ref") or "").lower())]
-        if not other_events:
-            with svcs["cand_store"]._get_connection() as conn:
+    can_restore_candidate = False
+    if cand:
+        cand_dom = getattr(cand, "company_domain", None) or getattr(cand, "domain", None)
+        cand_name = getattr(cand, "company_name", None) or getattr(cand, "name", "")
+        hist_stat = (getattr(cand, "historical_contact_status", None) or "").strip().lower()
+        is_restricted = (
+            bool(getattr(cand, "suppressed", False))
+            or bool(getattr(cand, "active_conversation", False))
+            or hist_stat in ("replied", "converted", "dnc")
+            or check_authoritative_suppression(svcs["suppression_svc"], domain=cand_dom)
+            or svcs["exclusion_store"].is_company_excluded(candidate_id=cand_id, company_domain=cand_dom, company_name=cand_name)
+        )
+        can_restore_candidate = not is_restricted
+
+    def _apply_void_and_reconcile(conn: Optional[sqlite3.Connection]) -> None:
+        rev_store.void_manual_outreach_log(log_id, void_reason=clean_reason, voided_by=acting_user, conn=conn)
+        if not cand:
+            return
+        if conn is not None:
+            active_hit = conn.execute(
+                "SELECT 1 FROM manual_outreach_log WHERE candidate_id = ? AND (is_voided IS NULL OR is_voided = 0) LIMIT 1",
+                (cand_id,),
+            ).fetchone()
+            conn.execute(
+                "DELETE FROM historical_outreach_events WHERE candidate_id = ? AND (raw_row_hash = ? OR (raw_row_hash IS NULL AND source_ref LIKE '%thunderbird%'))",
+                (cand_id, log_id),
+            )
+            remaining_hist = conn.execute(
+                "SELECT 1 FROM historical_outreach_events WHERE candidate_id = ? LIMIT 1",
+                (cand_id,),
+            ).fetchone()
+            if not active_hit and not remaining_hist and can_restore_candidate:
                 conn.execute(
                     "UPDATE candidate_companies SET cold_outreach_allowed = 1, historical_contact_status = 'uncontacted' WHERE candidate_id = ?",
-                    (cand_id,)
+                    (cand_id,),
                 )
-                conn.execute(
-                    "DELETE FROM historical_outreach_events WHERE candidate_id = ? AND (raw_row_hash = ? OR source_ref LIKE '%thunderbird%')",
-                    (cand_id, log_id)
+        else:
+            all_logs = rev_store.list_manual_outreach_logs(cand_id, limit=50)
+            active_logs = [m for m in all_logs if not m.get("is_voided")]
+            with svcs["cand_store"]._get_connection() as cconn:
+                cconn.execute(
+                    "DELETE FROM historical_outreach_events WHERE candidate_id = ? AND (raw_row_hash = ? OR (raw_row_hash IS NULL AND source_ref LIKE '%thunderbird%'))",
+                    (cand_id, log_id),
                 )
+                remaining_hist = cconn.execute(
+                    "SELECT 1 FROM historical_outreach_events WHERE candidate_id = ? LIMIT 1",
+                    (cand_id,),
+                ).fetchone()
+                if not active_logs and not remaining_hist and can_restore_candidate:
+                    cconn.execute(
+                        "UPDATE candidate_companies SET cold_outreach_allowed = 1, historical_contact_status = 'uncontacted' WHERE candidate_id = ?",
+                        (cand_id,),
+                    )
+
+    if shared_db_path is not None:
+        with rev_store._lock, rev_store._immediate_transaction() as tx_conn:
+            _apply_void_and_reconcile(tx_conn)
+    else:
+        _apply_void_and_reconcile(None)
 
     msg = f"Manual dispatch record {log_id} voided with audited reason: '{clean_reason}'."
-    sep = "&" if "?" in target_redirect else "?"
-    return RedirectResponse(f"{target_redirect}{sep}message={urllib.parse.quote(msg)}", status_code=status.HTTP_303_SEE_OTHER)
+    return RedirectResponse(f"{target_redirect}{sep}message={quote(msg)}", status_code=status.HTTP_303_SEE_OTHER)
 
 
 # ---------------------------------------------------------------------------
@@ -8827,10 +9343,12 @@ async def void_manual_sent_action(
 async def approved_queue_view(request: Request):
     svcs = get_console_services()
     raw_drafts, _ = svcs["rev_store"].list_drafts(filters={"approval_status": "approved"}, limit=100)
+    active_manual_draft_ids = svcs["rev_store"].get_active_manual_outreach_draft_ids()
+    active_manual_cand_ids = svcs["rev_store"].get_active_manual_outreach_candidate_ids()
 
     cards = []
     for d in raw_drafts:
-        if d.send_status == "sent":
+        if d.send_status == "sent" or d.draft_id in active_manual_draft_ids:
             continue
         is_supp = check_authoritative_suppression(svcs["suppression_svc"], email=d.recipient_email)
         cand_id = d.lead_id.replace("domain:", "")
@@ -8886,13 +9404,22 @@ async def approved_queue_view(request: Request):
                 approved_at=d.approved_at,
                 sent_at=d.sent_at,
                 is_suppressed=is_supp,
-                is_previously_contacted=bool(getattr(c, "previous_outreach_detected", False) or (c and getattr(c, "historical_contact_status", None) in ("contacted", "replied", "converted", "dnc"))),
+                is_previously_contacted=bool(
+                    getattr(c, "previous_outreach_detected", False)
+                    or (c and getattr(c, "historical_contact_status", None) in ("contacted", "replied", "converted", "dnc"))
+                    or resolved_cid in active_manual_cand_ids
+                ),
                 can_approve=False,
                 can_edit=True,
                 can_reject=True,
                 can_request_changes=True,
                 can_dry_run=True,
-                can_send=(not is_supp),
+                can_send=(
+                    not is_supp
+                    and resolved_cid not in active_manual_cand_ids
+                    and not bool(getattr(c, "previous_outreach_detected", False))
+                    and not (c and getattr(c, "historical_contact_status", None) in ("contacted", "replied", "converted", "dnc"))
+                ),
             )
         )
 

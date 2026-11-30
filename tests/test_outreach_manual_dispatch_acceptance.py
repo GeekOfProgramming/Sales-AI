@@ -672,3 +672,562 @@ def test_04_candidate_manual_draft_external_schedule_watchlist_and_send_lifecycl
     )
     assert post_send_draft.status_code == 303
     assert "prior%20outreach%20history" in post_send_draft.headers["location"].lower()
+
+
+def _seed_ready_candidate_and_draft(db_path: str, slug: str, recipient_email: str):
+    """Helper to seed an approved candidate, verified contact, finalized register record, and approved unsent draft."""
+    from sales_engine.leads.register_models import LeadRegisterRecord
+    from sales_engine.leads.register_store import LeadRegisterStore
+
+    svcs = get_console_services()
+    cand_store = svcs["cand_store"]
+    rev_store = svcs["rev_store"]
+    reg_store = LeadRegisterStore(db_path=db_path)
+
+    cid = f"cand:domain:{slug}.example"
+    dom = f"{slug}.example"
+    cand = CandidateCompany(
+        candidate_id=cid,
+        canonical_domain=dom,
+        company_name=f"Fault Studio {slug}",
+        discovery_source="fault_injection_test",
+        discovery_status="qualified",
+        qualification_outcome="qualified_for_enrichment",
+        research_status="finalized",
+        manual_review_decision="APPROVED",
+        cold_outreach_allowed=True,
+        historical_contact_status="uncontacted",
+        previous_outreach_detected=False,
+    )
+    cand_store.save_candidate(cand)
+
+    contact = ContactCandidate(
+        contact_id=f"cnt:{slug}:01",
+        candidate_id=cid,
+        full_name="Marco Rossi",
+        work_email=recipient_email,
+        job_title="BIM Director",
+        email_status="verified",
+        email_confidence=95,
+    )
+    cand_store.save_contact(contact, candidate_id=cid)
+
+    reg_store.save_record(
+        LeadRegisterRecord(
+            candidate_id=cid,
+            company_name=cand.company_name,
+            official_website=f"https://{dom}",
+            contact_email_addresses=recipient_email,
+            verification_status="OPERATOR_REVIEWED",
+        )
+    )
+
+    draft_id = f"draft:manual:{slug}_001"
+    draft_dict = {
+        "draft_id": draft_id,
+        "revision": 1,
+        "lead_id": cid,
+        "contact_id": contact.contact_id,
+        "recipient_name": "Marco Rossi",
+        "recipient_title": "BIM Director",
+        "recipient_email": recipient_email,
+        "sender_name": "pyBIM Team",
+        "sender_email": "info@pybim.it",
+        "subject": f"BIM Collaboration - {slug}",
+        "body": "Gentile Marco, ecco una proposta manuale di collaborazione.",
+        "service_used": "manual_staged",
+        "approval_status": "approved",
+        "send_status": "not_sent",
+    }
+    rev_store.save_draft(StoredDraft(**draft_dict, content_hash=compute_content_fingerprint(draft_dict)))
+    return cid, contact, draft_id
+
+
+def test_09_fault_a_manual_send_failure_before_historical_outreach_prevents_split_state_and_duplicate_cold_outreach(
+    isolated_manual_dispatch_db_env, client, csrf_setup, monkeypatch
+):
+    """
+    Fault A (Draft Manual Send):
+    Inject SQLite I/O failure immediately BEFORE record_historical_outreach after durable
+    manual_outreach_log confirmation commits.
+    Verify before AND after restart/retry recovery:
+      - Fault reached; truthful repair-required error returned (no false success or leaked internals).
+      - Active manual_outreach_log blocks new cold outreach (readiness, create-manual-draft, approve) BEFORE repair.
+      - Retrying exact confirmation converges ALL stores atomically with zero duplicate records.
+    """
+    import sqlite3
+    from unittest.mock import patch
+    from sales_engine.candidates.candidate_store import CandidateStore
+    from sales_engine.leads.register_store import LeadRegisterStore
+    from sales_engine.sending.outbound_queue_store import OutboundQueueStore
+    from backend.sales_ui.router import evaluate_candidate_readiness
+
+    db_path = isolated_manual_dispatch_db_env
+    recip_email = "marco@fault-a-draft.example"
+    cid, contact, draft_id = _seed_ready_candidate_and_draft(db_path, "fault-a-draft", recip_email)
+    csrf_token = csrf_setup["token"]
+    headers = csrf_setup["headers"]
+    fault_hits = {"count": 0}
+
+    def _fail_record_historical_outreach(*args, **kwargs):
+        fault_hits["count"] += 1
+        raise sqlite3.OperationalError("simulated I/O failure before record_historical_outreach")
+
+    monkeypatch.setenv("SMTP_ALLOWED_SENDERS", "info@pybim.it")
+    with monkeypatch.context() as mp, patch("smtplib.SMTP") as mock_smtp:
+        mp.setattr(CandidateStore, "record_historical_outreach", _fail_record_historical_outreach)
+        first_resp = client.post(
+            f"/sales/drafts/{draft_id}/log-manual-send",
+            data={
+                "channel": "email",
+                "confirm_external_transmission": "1",
+                "external_ref": "REG-IT-FAULT-A-001",
+                "operator_notes": "Sent manually via Register.it before crash",
+                "csrf_token": csrf_token,
+            },
+            headers=headers,
+            follow_redirects=False,
+        )
+        assert fault_hits["count"] == 1
+        assert first_resp.status_code == 303
+        first_loc = urllib.parse.unquote(first_resp.headers.get("location", ""))
+        assert "error=" in first_loc.lower()
+        assert "requires repair" in first_loc.lower()
+        assert "confirmed and logged" not in first_loc.lower()
+        assert "sqlite" not in first_loc.lower()
+        mock_smtp.assert_not_called()
+
+    # Verify durable state & fail-closed duplicate cold-outreach protection BEFORE retry recovery
+    pre_rev = ReviewStore(db_path=db_path)
+    pre_cand_store = CandidateStore(db_path=db_path)
+    pre_reg_store = LeadRegisterStore(db_path=db_path)
+    svcs = get_console_services()
+    pre_logs = [m for m in pre_rev.list_manual_outreach_logs(cid) if not m.get("is_voided")]
+    assert len(pre_logs) == 1
+    orig_log_id = pre_logs[0]["log_id"]
+    orig_logged_at = pre_logs[0]["logged_at"]
+    assert pre_cand_store.get_historical_outreach_for_candidate(cid) == []
+    assert pre_rev.get_draft(draft_id).send_status == "not_sent"
+
+    pre_cand = pre_cand_store.get_candidate(cid)
+    assert is_candidate_outreach_eligible(pre_cand, rev_store=pre_rev, cand_store=pre_cand_store) is False
+    pre_readiness = evaluate_candidate_readiness(
+        pre_cand,
+        cand_store=pre_cand_store,
+        suppression_svc=svcs["suppression_svc"],
+        reg_store=pre_reg_store,
+        rev_store=pre_rev,
+    )
+    assert pre_readiness["is_previously_contacted"] is True
+    assert pre_readiness["can_generate_draft"] is False
+
+    # Secondary cold draft creation & re-approval MUST fail closed BEFORE retry repair
+    blocked_create = client.post(
+        f"/sales/candidates/{cid}/create-manual-draft",
+        data={
+            "contact_id": contact.contact_id,
+            "recipient_email": recip_email,
+            "sender_email": "info@pybim.it",
+            "subject": "Second Cold Attempt Before Repair",
+            "body": "Must be blocked due to active manual_outreach_log",
+            "csrf_token": csrf_token,
+        },
+        headers=headers,
+        follow_redirects=False,
+    )
+    assert blocked_create.status_code == 303
+    assert "error=" in blocked_create.headers.get("location", "").lower()
+
+    # Exact retry with fresh stores repairs downstream state idempotently
+    retry_resp = client.post(
+        f"/sales/drafts/{draft_id}/log-manual-send",
+        data={
+            "channel": "email",
+            "confirm_external_transmission": "1",
+            "external_ref": "REG-IT-FAULT-A-001",
+            "operator_notes": "Sent manually via Register.it before crash",
+            "csrf_token": csrf_token,
+        },
+        headers=headers,
+        follow_redirects=False,
+    )
+    assert retry_resp.status_code == 303
+    assert "message=" in retry_resp.headers.get("location", "").lower()
+
+    fresh_rev = ReviewStore(db_path=db_path)
+    fresh_cand_store = CandidateStore(db_path=db_path)
+    fresh_reg_store = LeadRegisterStore(db_path=db_path)
+
+    logs = [m for m in fresh_rev.list_manual_outreach_logs(cid) if not m.get("is_voided")]
+    assert len(logs) == 1
+    assert logs[0]["log_id"] == orig_log_id
+    assert logs[0]["logged_at"] == orig_logged_at
+    hist_events = fresh_cand_store.get_historical_outreach_for_candidate(cid)
+    assert len(hist_events) == 1
+    assert hist_events[0]["raw_row_hash"] == orig_log_id
+
+    reloaded_cand = fresh_cand_store.get_candidate(cid)
+    reloaded_draft = fresh_rev.get_draft(draft_id)
+    readiness = evaluate_candidate_readiness(
+        reloaded_cand,
+        cand_store=fresh_cand_store,
+        suppression_svc=svcs["suppression_svc"],
+        reg_store=fresh_reg_store,
+        rev_store=fresh_rev,
+    )
+    assert reloaded_cand.historical_contact_status == "contacted"
+    assert reloaded_cand.previous_outreach_detected is True
+    assert reloaded_cand.cold_outreach_allowed is False
+    assert is_candidate_outreach_eligible(reloaded_cand, rev_store=fresh_rev, cand_store=fresh_cand_store) is False
+    assert readiness["is_previously_contacted"] is True
+    assert readiness["can_generate_draft"] is False
+    assert reloaded_draft.send_status == "sent"
+    assert OutboundQueueStore(db_path=db_path, auto_apply_schema=False).count_jobs() == 0
+
+
+def test_10_fault_b_manual_send_failure_before_save_candidate_repairs_on_retry(
+    isolated_manual_dispatch_db_env, client, csrf_setup, monkeypatch
+):
+    """
+    Fault B (Draft Manual Send):
+    Inject SQLite I/O failure immediately BEFORE mark_candidate_contacted (after record_historical_outreach
+    ran inside the atomic downstream BEGIN IMMEDIATE transaction).
+    Verify atomic downstream rollback, truthful repair message, cold-outreach block, and retry recovery.
+    """
+    import sqlite3
+    from sales_engine.candidates.candidate_store import CandidateStore
+
+    db_path = isolated_manual_dispatch_db_env
+    recip_email = "marco@fault-b-draft.example"
+    cid, contact, draft_id = _seed_ready_candidate_and_draft(db_path, "fault-b-draft", recip_email)
+    csrf_token = csrf_setup["token"]
+    headers = csrf_setup["headers"]
+    fault_hits = {"count": 0}
+
+    def _fail_mark_candidate_contacted(*args, **kwargs):
+        fault_hits["count"] += 1
+        raise sqlite3.OperationalError("simulated I/O failure before mark_candidate_contacted")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(CandidateStore, "mark_candidate_contacted", _fail_mark_candidate_contacted)
+        first_resp = client.post(
+            f"/sales/drafts/{draft_id}/log-manual-send",
+            data={
+                "channel": "email",
+                "confirm_external_transmission": "1",
+                "external_ref": "REG-IT-FAULT-B-001",
+                "csrf_token": csrf_token,
+            },
+            headers=headers,
+            follow_redirects=False,
+        )
+        assert fault_hits["count"] == 1
+        assert first_resp.status_code == 303
+        assert "error=" in first_resp.headers.get("location", "").lower()
+
+    # Before retry: downstream BEGIN IMMEDIATE rolled back cleanly; manual_outreach_log preserved
+    pre_rev = ReviewStore(db_path=db_path)
+    pre_cand_store = CandidateStore(db_path=db_path)
+    assert len(pre_rev.list_manual_outreach_logs(cid)) == 1
+    assert pre_cand_store.get_historical_outreach_for_candidate(cid) == []
+    assert pre_cand_store.get_candidate(cid).historical_contact_status == "uncontacted"
+
+    retry_resp = client.post(
+        f"/sales/drafts/{draft_id}/log-manual-send",
+        data={
+            "channel": "email",
+            "confirm_external_transmission": "1",
+            "external_ref": "REG-IT-FAULT-B-001",
+            "csrf_token": csrf_token,
+        },
+        headers=headers,
+        follow_redirects=False,
+    )
+    assert retry_resp.status_code == 303
+    assert "message=" in retry_resp.headers.get("location", "").lower()
+
+    fresh_rev = ReviewStore(db_path=db_path)
+    fresh_cand_store = CandidateStore(db_path=db_path)
+    reloaded_cand = fresh_cand_store.get_candidate(cid)
+    reloaded_draft = fresh_rev.get_draft(draft_id)
+
+    assert len(fresh_rev.list_manual_outreach_logs(cid)) == 1
+    assert len(fresh_cand_store.get_historical_outreach_for_candidate(cid)) == 1
+    assert reloaded_cand.historical_contact_status == "contacted"
+    assert reloaded_cand.cold_outreach_allowed is False
+    assert reloaded_draft.send_status == "sent"
+
+
+def test_11_fault_c_manual_send_failure_before_save_draft_updates_sent_status_safely(
+    isolated_manual_dispatch_db_env, client, csrf_setup, monkeypatch
+):
+    """
+    Fault C (Draft Manual Send):
+    Inject SQLite I/O failure immediately BEFORE update_draft_status marks send_status='sent'
+    inside the atomic downstream transaction.
+    Verify error is NOT swallowed as success, draft is hidden from /sales/approved before & after retry,
+    and retry converges all 4 stores cleanly.
+    """
+    import sqlite3
+    from sales_engine.candidates.candidate_store import CandidateStore
+
+    db_path = isolated_manual_dispatch_db_env
+    recip_email = "marco@fault-c-draft.example"
+    cid, contact, draft_id = _seed_ready_candidate_and_draft(db_path, "fault-c-draft", recip_email)
+    csrf_token = csrf_setup["token"]
+    headers = csrf_setup["headers"]
+    fault_hits = {"count": 0}
+
+    def _fail_update_draft_status(*args, **kwargs):
+        fault_hits["count"] += 1
+        raise sqlite3.OperationalError("simulated I/O failure before update_draft_status")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ReviewStore, "update_draft_status", _fail_update_draft_status)
+        first_resp = client.post(
+            f"/sales/drafts/{draft_id}/log-manual-send",
+            data={
+                "channel": "email",
+                "confirm_external_transmission": "1",
+                "external_ref": "REG-IT-FAULT-C-001",
+                "csrf_token": csrf_token,
+            },
+            headers=headers,
+            follow_redirects=False,
+        )
+        assert fault_hits["count"] == 1
+        assert first_resp.status_code == 303
+        loc = first_resp.headers.get("location", "").lower()
+        assert "error=" in loc
+        assert "confirmed%20and%20logged" not in loc
+
+    # Even BEFORE retry repair, confirmed manually-sent draft must not be offered in /sales/approved
+    pre_approved = client.get("/sales/approved")
+    assert pre_approved.status_code == 200
+    assert draft_id not in pre_approved.text
+
+    retry_resp = client.post(
+        f"/sales/drafts/{draft_id}/log-manual-send",
+        data={
+            "channel": "email",
+            "confirm_external_transmission": "1",
+            "external_ref": "REG-IT-FAULT-C-001",
+            "csrf_token": csrf_token,
+        },
+        headers=headers,
+        follow_redirects=False,
+    )
+    assert retry_resp.status_code == 303
+    assert "message=" in retry_resp.headers.get("location", "").lower()
+
+    fresh_rev = ReviewStore(db_path=db_path)
+    fresh_cand_store = CandidateStore(db_path=db_path)
+    reloaded_draft = fresh_rev.get_draft(draft_id)
+    approved_resp = client.get("/sales/approved")
+    assert approved_resp.status_code == 200
+
+    assert len(fresh_rev.list_manual_outreach_logs(cid)) == 1
+    assert len(fresh_cand_store.get_historical_outreach_for_candidate(cid)) == 1
+    assert fresh_cand_store.get_candidate(cid).cold_outreach_allowed is False
+    assert reloaded_draft.send_status == "sent"
+    assert draft_id not in approved_resp.text
+
+
+def test_12_concurrent_log_manual_send_and_identity_conflict_protection(
+    isolated_manual_dispatch_db_env, client, csrf_setup, monkeypatch
+):
+    """
+    Covers 16A/B/C/D/E:
+    - 16E: Initial tx1 failure before manual_outreach_log writes reports error without fabricating sent state; retry succeeds.
+    - 16B: Concurrent matching confirmations with Barrier(2) serialize safely without duplicates or IntegrityError.
+    - 16A: Exact synced retry preserves identical single log & historical record.
+    - 16C: Conflicting draft_id / external_ref identity rejected cleanly without overwriting.
+    - 16D: Pre-seeded incomplete active manual_outreach_log blocks new cold draft & approve before repair, then repairs cleanly.
+    """
+    import sqlite3
+    import threading
+    from sales_engine.candidates.candidate_store import CandidateStore
+
+    db_path = isolated_manual_dispatch_db_env
+    csrf_token = csrf_setup["token"]
+    headers = csrf_setup["headers"]
+    monkeypatch.setenv("SMTP_ALLOWED_SENDERS", "info@pybim.it")
+
+    # 16E: Initial tx1 persistence failure leaves zero false records; subsequent retry succeeds
+    cid_e, _, draft_e = _seed_ready_candidate_and_draft(db_path, "initial-fail-e", "elena@fail-e.example")
+
+    def _fail_tx1(*args, **kwargs):
+        raise sqlite3.OperationalError("simulated tx1 storage failure")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ReviewStore, "log_manual_outreach", _fail_tx1)
+        resp_fail_e = client.post(
+            f"/sales/drafts/{draft_e}/log-manual-send",
+            data={
+                "channel": "email",
+                "confirm_external_transmission": "1",
+                "external_ref": "EXT-INIT-FAIL-01",
+                "csrf_token": csrf_token,
+            },
+            headers=headers,
+            follow_redirects=False,
+        )
+        assert resp_fail_e.status_code == 303
+        assert "error=" in resp_fail_e.headers.get("location", "").lower()
+
+    rev_store = ReviewStore(db_path=db_path)
+    assert rev_store.list_manual_outreach_logs(cid_e) == []
+    assert rev_store.get_draft(draft_e).send_status == "not_sent"
+
+    resp_ok_e = client.post(
+        f"/sales/drafts/{draft_e}/log-manual-send",
+        data={
+            "channel": "email",
+            "confirm_external_transmission": "1",
+            "external_ref": "EXT-INIT-FAIL-01",
+            "csrf_token": csrf_token,
+        },
+        headers=headers,
+        follow_redirects=False,
+    )
+    assert resp_ok_e.status_code == 303
+    assert "confirmed" in resp_ok_e.headers.get("location", "").lower()
+    assert rev_store.get_draft(draft_e).send_status == "sent"
+
+    # 16A: Synchronized exact retry stays idempotent
+    resp_dup_e = client.post(
+        f"/sales/drafts/{draft_e}/log-manual-send",
+        data={
+            "channel": "email",
+            "confirm_external_transmission": "1",
+            "external_ref": "EXT-INIT-FAIL-01",
+            "csrf_token": csrf_token,
+        },
+        headers=headers,
+        follow_redirects=False,
+    )
+    assert resp_dup_e.status_code == 303
+    assert "duplicate" in resp_dup_e.headers.get("location", "").lower()
+    assert len(rev_store.list_manual_outreach_logs(cid_e)) == 1
+    assert len(CandidateStore(db_path=db_path).get_historical_outreach_for_candidate(cid_e)) == 1
+
+    # 16C: Conflicting identity / external_ref rejected cleanly without merging
+    cid_other, _, draft_other = _seed_ready_candidate_and_draft(db_path, "other-cand-c", "other@other-c.example")
+    conflict_ext = client.post(
+        f"/sales/drafts/{draft_other}/log-manual-send",
+        data={
+            "channel": "email",
+            "confirm_external_transmission": "1",
+            "external_ref": "EXT-INIT-FAIL-01",  # Belongs to cid_e / draft_e!
+            "csrf_token": csrf_token,
+        },
+        headers=headers,
+        follow_redirects=False,
+    )
+    assert conflict_ext.status_code == 303
+    assert "error=" in conflict_ext.headers.get("location", "").lower()
+    assert rev_store.list_manual_outreach_logs(cid_other) == []
+
+    # 16B: Concurrent duplicate confirmation calls via Barrier(2) and separate ReviewStore connections
+    cid_b, _, draft_b = _seed_ready_candidate_and_draft(db_path, "concurrent-b", "team@conc-b.example")
+    barrier = threading.Barrier(2)
+    results = []
+
+    def _worker():
+        store = ReviewStore(db_path=db_path)
+        barrier.wait()
+        res = store.log_manual_outreach(
+            candidate_id=cid_b,
+            recipient_email="team@conc-b.example",
+            subject=f"BIM Collaboration - concurrent-b",
+            draft_id=draft_b,
+            revision=1,
+            external_ref="CONC-EXT-B-01",
+        )
+        results.append(res)
+
+    t1 = threading.Thread(target=_worker)
+    t2 = threading.Thread(target=_worker)
+    t1.start()
+    t2.start()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+    assert len(results) == 2
+    assert sum(1 for r in results if not r["duplicate"] and not r["conflict"]) == 1
+    assert sum(1 for r in results if r["duplicate"] and not r["conflict"]) == 1
+    assert len(rev_store.list_manual_outreach_logs(cid_b)) == 1
+
+    # 16D: Pre-seeded incomplete active confirmation blocks new cold draft & approve BEFORE repair, then recovers
+    cid_d, contact_d, draft_d = _seed_ready_candidate_and_draft(db_path, "preseed-partial-d", "lead@partial-d.example")
+    pre_res = rev_store.log_manual_outreach(
+        candidate_id=cid_d,
+        recipient_email="lead@partial-d.example",
+        subject=f"BIM Collaboration - preseed-partial-d",
+        draft_id=draft_d,
+        revision=1,
+        external_ref="PARTIAL-D-01",
+    )
+    assert pre_res["duplicate"] is False
+    # Candidate is still uncontacted & draft is still not_sent
+    assert CandidateStore(db_path=db_path).get_candidate(cid_d).cold_outreach_allowed is True
+    assert rev_store.get_draft(draft_d).send_status == "not_sent"
+
+    blocked_d = client.post(
+        f"/sales/candidates/{cid_d}/create-manual-draft",
+        data={
+            "contact_id": contact_d.contact_id,
+            "recipient_email": "lead@partial-d.example",
+            "sender_email": "info@pybim.it",
+            "subject": "Must Be Blocked Before Repair",
+            "body": "Blocked",
+            "csrf_token": csrf_token,
+        },
+        headers=headers,
+        follow_redirects=False,
+    )
+    assert blocked_d.status_code == 303
+    assert "error=" in blocked_d.headers.get("location", "").lower()
+
+    approve_blocked_d = client.post(
+        f"/sales/drafts/{draft_d}/approve",
+        data={"revision": 1, "reviewer": "qa_op", "csrf_token": csrf_token},
+        headers=headers,
+        follow_redirects=False,
+    )
+    assert approve_blocked_d.status_code == 303
+    assert "error=" in approve_blocked_d.headers.get("location", "").lower()
+
+    repair_d = client.post(
+        f"/sales/drafts/{draft_d}/log-manual-send",
+        data={
+            "channel": "email",
+            "confirm_external_transmission": "1",
+            "external_ref": "PARTIAL-D-01",
+            "csrf_token": csrf_token,
+        },
+        headers=headers,
+        follow_redirects=False,
+    )
+    assert repair_d.status_code == 303
+    assert "repaired" in repair_d.headers.get("location", "").lower()
+    assert rev_store.get_draft(draft_d).send_status == "sent"
+    assert len(CandidateStore(db_path=db_path).get_historical_outreach_for_candidate(cid_d)) == 1
+    assert CandidateStore(db_path=db_path).get_candidate(cid_d).cold_outreach_allowed is False
+
+    # 16G: Unrelated valid candidate remains cleanly draftable
+    cid_u, contact_u, _ = _seed_ready_candidate_and_draft(db_path, "unrelated-ok-g", "clean@unrelated-g.example")
+    ok_u = client.post(
+        f"/sales/candidates/{cid_u}/create-manual-draft",
+        data={
+            "contact_id": contact_u.contact_id,
+            "recipient_email": "clean@unrelated-g.example",
+            "sender_email": "info@pybim.it",
+            "subject": "Valid Unrelated Manual Draft",
+            "body": "Hello team, valid draft.",
+            "csrf_token": csrf_token,
+        },
+        headers=headers,
+        follow_redirects=False,
+    )
+    assert ok_u.status_code == 303
+    assert "/sales/drafts/draft:manual:" in ok_u.headers.get("location", "")

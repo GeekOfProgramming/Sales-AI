@@ -3,9 +3,10 @@ import json
 import sqlite3
 import threading
 from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Any, List, Optional, Tuple, Union
+from typing import Dict, Any, List, Optional, Set, Tuple, Union
 
 from sales_engine.db_resolver import (
     DatabaseResolutionError,
@@ -90,7 +91,7 @@ class ReviewStore:
                 )
 
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._init_db()
 
     def _get_connection(self) -> sqlite3.Connection:
@@ -99,6 +100,28 @@ class ReviewStore:
         conn.execute("PRAGMA journal_mode = WAL;")
         conn.execute("PRAGMA foreign_keys = ON;")
         return conn
+
+    @contextmanager
+    def _immediate_transaction(self, conn: Optional[sqlite3.Connection] = None):
+        """Executes within an existing transaction `conn` or acquires a fresh BEGIN IMMEDIATE transaction."""
+        if conn is not None:
+            yield conn
+            return
+        tx_conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
+        tx_conn.row_factory = sqlite3.Row
+        try:
+            tx_conn.execute("PRAGMA journal_mode = WAL;")
+            tx_conn.execute("PRAGMA foreign_keys = ON;")
+            tx_conn.execute("BEGIN IMMEDIATE;")
+            try:
+                yield tx_conn
+            except Exception:
+                tx_conn.execute("ROLLBACK;")
+                raise
+            else:
+                tx_conn.execute("COMMIT;")
+        finally:
+            tx_conn.close()
 
     def _init_db(self):
         with self._lock, self._get_connection() as conn:
@@ -434,6 +457,7 @@ class ReviewStore:
         sent_at: Optional[str] = None,
         reviewer: Optional[str] = None,
         review_note: Optional[str] = None,
+        conn: Optional[sqlite3.Connection] = None,
     ) -> Optional[StoredDraft]:
         now_iso = datetime.now(timezone.utc).isoformat()
         fields = ["updated_at = ?"]
@@ -465,8 +489,9 @@ class ReviewStore:
             params.append(review_note)
 
         params.extend([draft_id, revision])
-        with self._lock, self._get_connection() as conn:
-            cur = conn.execute(
+
+        def _exec(active_conn: sqlite3.Connection) -> Optional[StoredDraft]:
+            cur = active_conn.execute(
                 "SELECT send_status, approval_status, outreach_status FROM drafts WHERE draft_id = ? AND revision = ?",
                 (draft_id, revision),
             )
@@ -489,11 +514,20 @@ class ReviewStore:
                         f"{draft_id} r{revision}"
                     )
 
-            conn.execute(
+            active_conn.execute(
                 f"UPDATE drafts SET {', '.join(fields)} WHERE draft_id = ? AND revision = ?",
                 params,
             )
-        return self.get_draft(draft_id, revision)
+            updated_row = active_conn.execute(
+                "SELECT * FROM drafts WHERE draft_id = ? AND revision = ?",
+                (draft_id, revision),
+            ).fetchone()
+            return self._row_to_draft(updated_row) if updated_row else None
+
+        if conn is not None:
+            return _exec(conn)
+        with self._lock, self._get_connection() as own_conn:
+            return _exec(own_conn)
 
     def record_event(self, event: ReviewEvent):
         with self._lock, self._get_connection() as conn:
@@ -701,32 +735,151 @@ class ReviewStore:
         )
 
 
+    @staticmethod
+    def _format_manual_log_entry(row: sqlite3.Row | Dict[str, Any], *, duplicate: bool = False) -> Dict[str, Any]:
+        entry = dict(row)
+        entry["duplicate"] = duplicate
+        entry["conflict"] = False
+        return entry
+
+    def has_active_manual_outreach(
+        self,
+        *,
+        candidate_id: Optional[str] = None,
+        draft_id: Optional[str] = None,
+        conn: Optional[sqlite3.Connection] = None,
+    ) -> bool:
+        """Returns True if an active (non-voided) manual outreach log exists for candidate_id or draft_id."""
+        if not candidate_id and not draft_id:
+            return False
+
+        def _query(active_conn: sqlite3.Connection) -> bool:
+            if candidate_id and draft_id:
+                row = active_conn.execute(
+                    """
+                    SELECT 1 FROM manual_outreach_log
+                    WHERE (is_voided IS NULL OR is_voided = 0)
+                      AND (candidate_id = ? OR draft_id = ?)
+                    LIMIT 1
+                    """,
+                    (candidate_id, draft_id),
+                ).fetchone()
+            elif candidate_id:
+                row = active_conn.execute(
+                    """
+                    SELECT 1 FROM manual_outreach_log
+                    WHERE (is_voided IS NULL OR is_voided = 0)
+                      AND candidate_id = ?
+                    LIMIT 1
+                    """,
+                    (candidate_id,),
+                ).fetchone()
+            else:
+                row = active_conn.execute(
+                    """
+                    SELECT 1 FROM manual_outreach_log
+                    WHERE (is_voided IS NULL OR is_voided = 0)
+                      AND draft_id = ?
+                    LIMIT 1
+                    """,
+                    (draft_id,),
+                ).fetchone()
+            return bool(row)
+
+        if conn is not None:
+            return _query(conn)
+        with self._lock, self._get_connection() as own_conn:
+            return _query(own_conn)
+
+    def get_active_manual_outreach_candidate_ids(self, conn: Optional[sqlite3.Connection] = None) -> Set[str]:
+        def _query(active_conn: sqlite3.Connection) -> Set[str]:
+            rows = active_conn.execute(
+                "SELECT DISTINCT candidate_id FROM manual_outreach_log WHERE (is_voided IS NULL OR is_voided = 0)"
+            ).fetchall()
+            return {str(r[0]) for r in rows if r[0]}
+
+        if conn is not None:
+            return _query(conn)
+        with self._lock, self._get_connection() as own_conn:
+            return _query(own_conn)
+
+    def get_active_manual_outreach_draft_ids(self, conn: Optional[sqlite3.Connection] = None) -> Set[str]:
+        def _query(active_conn: sqlite3.Connection) -> Set[str]:
+            rows = active_conn.execute(
+                "SELECT DISTINCT draft_id FROM manual_outreach_log WHERE (is_voided IS NULL OR is_voided = 0) AND draft_id IS NOT NULL AND draft_id != ''"
+            ).fetchall()
+            return {str(r[0]) for r in rows if r[0]}
+
+        if conn is not None:
+            return _query(conn)
+        with self._lock, self._get_connection() as own_conn:
+            return _query(own_conn)
+
+    def get_manual_outreach_by_external_ref(
+        self,
+        external_ref: str,
+        *,
+        conn: Optional[sqlite3.Connection] = None,
+    ) -> Optional[Dict[str, Any]]:
+        clean_ref = external_ref.strip() if external_ref and external_ref.strip() else None
+        if not clean_ref:
+            return None
+
+        def _query(active_conn: sqlite3.Connection) -> Optional[Dict[str, Any]]:
+            row = active_conn.execute(
+                "SELECT * FROM manual_outreach_log WHERE external_ref = ? LIMIT 1",
+                (clean_ref,),
+            ).fetchone()
+            return dict(row) if row else None
+
+        if conn is not None:
+            return _query(conn)
+        with self._lock, self._get_connection() as own_conn:
+            return _query(own_conn)
+
     def check_duplicate_manual_outreach(
         self,
         candidate_id: str,
         recipient_email: str,
         draft_id: Optional[str] = None,
         external_ref: Optional[str] = None,
+        *,
+        include_voided: bool = False,
+        conn: Optional[sqlite3.Connection] = None,
     ) -> Optional[Dict[str, Any]]:
         """Checks if a matching manual outreach event already exists to prevent duplicate submissions."""
-        with self._lock, self._get_connection() as conn:
-            clean_email = recipient_email.strip().lower()
-            if external_ref and external_ref.strip():
-                row = conn.execute(
-                    "SELECT * FROM manual_outreach_log WHERE recipient_email = ? AND external_ref = ?",
-                    (clean_email, external_ref.strip()),
-                ).fetchone()
-                if row:
-                    return dict(row)
-            elif draft_id and draft_id.strip():
-                row = conn.execute(
-                    "SELECT * FROM manual_outreach_log WHERE draft_id = ? AND recipient_email = ?",
-                    (draft_id.strip(), clean_email),
-                ).fetchone()
-                if row:
-                    return dict(row)
+        clean_email = recipient_email.strip().lower()
+        clean_ext_ref = external_ref.strip() if external_ref and external_ref.strip() else None
+        clean_draft_id = draft_id.strip() if draft_id and draft_id.strip() else None
+        void_clause = "" if include_voided else " AND (is_voided IS NULL OR is_voided = 0)"
 
+        def _query(active_conn: sqlite3.Connection) -> Optional[Dict[str, Any]]:
+            if clean_ext_ref:
+                row = active_conn.execute(
+                    f"SELECT * FROM manual_outreach_log WHERE LOWER(recipient_email) = ? AND external_ref = ?{void_clause} LIMIT 1",
+                    (clean_email, clean_ext_ref),
+                ).fetchone()
+                if row:
+                    return dict(row)
+            if clean_draft_id:
+                row = active_conn.execute(
+                    f"SELECT * FROM manual_outreach_log WHERE draft_id = ? AND LOWER(recipient_email) = ?{void_clause} LIMIT 1",
+                    (clean_draft_id, clean_email),
+                ).fetchone()
+                if row:
+                    return dict(row)
+                row = active_conn.execute(
+                    f"SELECT * FROM manual_outreach_log WHERE draft_id = ?{void_clause} LIMIT 1",
+                    (clean_draft_id,),
+                ).fetchone()
+                if row:
+                    return dict(row)
             return None
+
+        if conn is not None:
+            return _query(conn)
+        with self._lock, self._get_connection() as own_conn:
+            return _query(own_conn)
 
     def log_manual_outreach(
         self,
@@ -742,41 +895,74 @@ class ReviewStore:
         external_ref: Optional[str] = None,
         operator_notes: Optional[str] = None,
         confirmed_sent_externally: bool = True,
+        conn: Optional[sqlite3.Connection] = None,
     ) -> Dict[str, Any]:
-        """Record operator-confirmed manual external outbound communication with duplicate detection."""
+        """Record operator-confirmed manual external outbound communication atomically with duplicate & conflict detection."""
         import uuid
-        from datetime import datetime, timezone
 
         valid_channels = {"email", "linkedin", "portal"}
         clean_channel = channel.strip().lower() if channel and channel.strip().lower() in valid_channels else "email"
         clean_email = recipient_email.strip().lower()
         clean_ext_ref = external_ref.strip() if external_ref and external_ref.strip() else None
+        clean_draft_id = draft_id.strip() if draft_id and draft_id.strip() else None
 
-        existing = self.check_duplicate_manual_outreach(
-            candidate_id=candidate_id,
-            recipient_email=clean_email,
-            draft_id=draft_id,
-            external_ref=clean_ext_ref,
-        )
-        if existing:
-            return {
-                "duplicate": True,
-                "log_id": existing["log_id"],
-                "candidate_id": existing["candidate_id"],
-                "recipient_email": existing["recipient_email"],
-                "subject": existing["subject"],
-                "channel": existing["channel"],
-                "logged_by": existing["logged_by"],
-                "external_ref": existing["external_ref"],
-                "operator_notes": existing["operator_notes"],
-                "logged_at": existing["logged_at"],
-            }
+        def _validate_match(existing_row: Dict[str, Any]) -> Dict[str, Any]:
+            if existing_row.get("is_voided"):
+                return {
+                    "duplicate": False,
+                    "conflict": True,
+                    "conflict_reason": "voided_record",
+                    "log_id": existing_row["log_id"],
+                    "candidate_id": existing_row["candidate_id"],
+                    "recipient_email": existing_row["recipient_email"],
+                    "external_ref": existing_row.get("external_ref"),
+                    "draft_id": existing_row.get("draft_id"),
+                }
+            row_email = (existing_row.get("recipient_email") or "").strip().lower()
+            row_ext = (existing_row.get("external_ref") or "").strip() or None
+            row_draft = (existing_row.get("draft_id") or "").strip() or None
+            if (
+                existing_row.get("candidate_id") != candidate_id
+                or row_email != clean_email
+                or (clean_draft_id and row_draft and row_draft != clean_draft_id)
+                or (clean_ext_ref and row_ext and row_ext != clean_ext_ref)
+            ):
+                return {
+                    "duplicate": False,
+                    "conflict": True,
+                    "conflict_reason": "identity_mismatch",
+                    "log_id": existing_row["log_id"],
+                    "candidate_id": existing_row["candidate_id"],
+                    "recipient_email": existing_row["recipient_email"],
+                    "external_ref": existing_row.get("external_ref"),
+                    "draft_id": existing_row.get("draft_id"),
+                }
+            return self._format_manual_log_entry(existing_row, duplicate=True)
 
-        log_id = f"log_{uuid.uuid4().hex[:16]}"
-        now = datetime.now(timezone.utc).isoformat()
-        with self._lock, self._get_connection() as conn:
+        with self._lock, self._immediate_transaction(conn) as tx_conn:
+            if clean_ext_ref:
+                ext_any = tx_conn.execute(
+                    "SELECT * FROM manual_outreach_log WHERE external_ref = ? LIMIT 1",
+                    (clean_ext_ref,),
+                ).fetchone()
+                if ext_any:
+                    return _validate_match(dict(ext_any))
+
+            existing = self.check_duplicate_manual_outreach(
+                candidate_id=candidate_id,
+                recipient_email=clean_email,
+                draft_id=clean_draft_id,
+                external_ref=clean_ext_ref,
+                include_voided=True,
+                conn=tx_conn,
+            )
+            if existing:
+                return _validate_match(existing)
+
+            log_id = f"log_{uuid.uuid4().hex[:16]}"
+            now = datetime.now(timezone.utc).isoformat()
             try:
-                conn.execute(
+                tx_conn.execute(
                     """
                     INSERT INTO manual_outreach_log (
                         log_id, candidate_id, draft_id, revision, contact_id, recipient_email, recipient_name,
@@ -784,49 +970,41 @@ class ReviewStore:
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        log_id, candidate_id, draft_id, revision, contact_id, clean_email,
+                        log_id, candidate_id, clean_draft_id, revision, contact_id, clean_email,
                         recipient_name, subject.strip(), clean_channel, logged_by,
                         clean_ext_ref, operator_notes, 1 if confirmed_sent_externally else 0, now,
                     ),
                 )
             except sqlite3.IntegrityError:
-                # Concurrent duplicate caught by database unique constraint
                 existing = self.check_duplicate_manual_outreach(
                     candidate_id=candidate_id,
                     recipient_email=clean_email,
-                    draft_id=draft_id,
+                    draft_id=clean_draft_id,
                     external_ref=clean_ext_ref,
+                    include_voided=True,
+                    conn=tx_conn,
                 )
                 if existing:
-                    return {
-                        "duplicate": True,
-                        "log_id": existing["log_id"],
-                        "candidate_id": existing["candidate_id"],
-                        "recipient_email": existing["recipient_email"],
-                        "subject": existing["subject"],
-                        "channel": existing["channel"],
-                        "logged_by": existing["logged_by"],
-                        "external_ref": existing["external_ref"],
-                        "operator_notes": existing["operator_notes"],
-                        "logged_at": existing["logged_at"],
-                    }
+                    return _validate_match(existing)
                 raise
 
-        return {
-            "duplicate": False,
-            "log_id": log_id,
-            "candidate_id": candidate_id,
-            "draft_id": draft_id,
-            "revision": revision,
-            "recipient_email": clean_email,
-            "subject": subject.strip(),
-            "channel": clean_channel,
-            "logged_by": logged_by,
-            "external_ref": clean_ext_ref,
-            "operator_notes": operator_notes,
-            "confirmed_sent_externally": confirmed_sent_externally,
-            "logged_at": now,
-        }
+            return {
+                "duplicate": False,
+                "conflict": False,
+                "log_id": log_id,
+                "candidate_id": candidate_id,
+                "draft_id": clean_draft_id,
+                "revision": revision,
+                "recipient_email": clean_email,
+                "recipient_name": recipient_name,
+                "subject": subject.strip(),
+                "channel": clean_channel,
+                "logged_by": logged_by,
+                "external_ref": clean_ext_ref,
+                "operator_notes": operator_notes,
+                "confirmed_sent_externally": confirmed_sent_externally,
+                "logged_at": now,
+            }
 
     def list_manual_outreach_logs(self, candidate_id: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
         """Retrieve logged manual outreach events."""
@@ -857,44 +1035,101 @@ class ReviewStore:
         client_app: str = "thunderbird",
         idempotency_token: Optional[str] = None,
         logged_by: Optional[str] = None,
+        conn: Optional[sqlite3.Connection] = None,
     ) -> Dict[str, Any]:
         """
         FLOW-02: Record an auditable operator-confirmed manual external email transmission
-        sent via Thunderbird without requiring a draft or SMTP configuration.
+        sent via Thunderbird under BEGIN IMMEDIATE serialization without requiring a draft or SMTP configuration.
         """
         import uuid
-        from datetime import datetime, timezone
 
         clean_sender = sender_account.strip().lower()
         clean_email = recipient_email.strip().lower()
         clean_subj = subject.strip() if subject and subject.strip() else f"Manual Outreach via {client_app}"
         clean_notes = operator_notes.strip() if operator_notes and operator_notes.strip() else None
+        clean_token = idempotency_token.strip() if idempotency_token and idempotency_token.strip() else None
 
-        with self._lock, self._get_connection() as conn:
-            # Check duplicate / double-click protection:
-            # If an active (non-voided) manual log exists for this candidate, recipient, and sender
-            # with matching sent_at or matching idempotency_token, prevent duplicate insertion.
-            existing = conn.execute(
+        def _validate_tb_match(row: sqlite3.Row) -> Dict[str, Any]:
+            row_dict = dict(row)
+            if row_dict.get("is_voided"):
+                return {
+                    "duplicate": False,
+                    "conflict": True,
+                    "conflict_reason": "voided_record",
+                    "log_id": row_dict["log_id"],
+                    "candidate_id": row_dict["candidate_id"],
+                    "recipient_email": row_dict["recipient_email"],
+                    "sender_account": row_dict.get("sender_account"),
+                    "external_ref": row_dict.get("external_ref"),
+                }
+            row_email = (row_dict.get("recipient_email") or "").strip().lower()
+            row_sender = (row_dict.get("sender_account") or "").strip().lower()
+            row_ext = (row_dict.get("external_ref") or "").strip() or None
+            if (
+                row_dict.get("candidate_id") != candidate_id
+                or row_email != clean_email
+                or (row_sender and row_sender != clean_sender)
+                or (
+                    clean_token
+                    and row_ext
+                    and row_ext != clean_token
+                    and not row_ext.startswith(f"{client_app}:")
+                )
+            ):
+                return {
+                    "duplicate": False,
+                    "conflict": True,
+                    "conflict_reason": "identity_mismatch",
+                    "log_id": row_dict["log_id"],
+                    "candidate_id": row_dict["candidate_id"],
+                    "recipient_email": row_dict["recipient_email"],
+                    "sender_account": row_dict.get("sender_account"),
+                    "external_ref": row_dict.get("external_ref"),
+                }
+            return self._format_manual_log_entry(row_dict, duplicate=True)
+
+        with self._lock, self._immediate_transaction(conn) as tx_conn:
+            # 1. Explicit idempotency_token must match strictly on identity and never resurrect voided records
+            if clean_token:
+                tok_row = tx_conn.execute(
+                    "SELECT * FROM manual_outreach_log WHERE external_ref = ? LIMIT 1",
+                    (clean_token,),
+                ).fetchone()
+                if tok_row:
+                    return _validate_tb_match(tok_row)
+
+            # 2. Match active record by candidate, recipient, sender, sent_at (double-click / retry without token)
+            existing = tx_conn.execute(
                 """
                 SELECT * FROM manual_outreach_log
-                WHERE candidate_id = ? AND recipient_email = ? AND sender_account = ?
+                WHERE candidate_id = ? AND LOWER(recipient_email) = ? AND LOWER(sender_account) = ?
                   AND (is_voided IS NULL OR is_voided = 0)
-                  AND (sent_at = ? OR (external_ref IS NOT NULL AND external_ref = ?))
+                  AND sent_at = ?
                 LIMIT 1
                 """,
-                (candidate_id, clean_email, clean_sender, sent_at, idempotency_token or ""),
+                (candidate_id, clean_email, clean_sender, sent_at),
             ).fetchone()
             if existing:
-                res = dict(existing)
-                res["duplicate"] = True
-                return res
+                return _validate_tb_match(existing)
 
             log_id = f"log_man_{uuid.uuid4().hex[:16]}"
             now = datetime.now(timezone.utc).isoformat()
-            ext_ref = idempotency_token.strip() if idempotency_token and idempotency_token.strip() else f"{client_app}:{clean_sender}:{clean_email}:{sent_at}"
+            ext_ref = clean_token if clean_token else f"{client_app}:{clean_sender}:{clean_email}:{sent_at}"
             actor = logged_by.strip() if logged_by and logged_by.strip() else "local_operator"
 
-            conn.execute(
+            # Guard against synthetic ext_ref collision on an already-voided or mismatched row
+            syn_row = tx_conn.execute(
+                "SELECT * FROM manual_outreach_log WHERE LOWER(recipient_email) = ? AND external_ref = ? LIMIT 1",
+                (clean_email, ext_ref),
+            ).fetchone()
+            if syn_row:
+                if syn_row["is_voided"] and not clean_token:
+                    # Distinct post-void transmission at identical timestamp: suffix with unique log_id
+                    ext_ref = f"{ext_ref}:{log_id}"
+                else:
+                    return _validate_tb_match(syn_row)
+
+            tx_conn.execute(
                 """
                 INSERT INTO manual_outreach_log (
                     log_id, candidate_id, draft_id, revision, contact_id, recipient_email, recipient_name,
@@ -916,6 +1151,7 @@ class ReviewStore:
             )
             return {
                 "duplicate": False,
+                "conflict": False,
                 "log_id": log_id,
                 "candidate_id": candidate_id,
                 "recipient_email": clean_email,
@@ -939,18 +1175,18 @@ class ReviewStore:
         log_id: str,
         void_reason: str,
         voided_by: str = "local_operator",
+        conn: Optional[sqlite3.Connection] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         FLOW-02: Audited correction path for accidental manual confirmations.
         Marks the record as voided without deleting sent history.
         """
-        from datetime import datetime, timezone
         now = datetime.now(timezone.utc).isoformat()
-        with self._lock, self._get_connection() as conn:
-            row = conn.execute("SELECT * FROM manual_outreach_log WHERE log_id = ?", (log_id,)).fetchone()
+        with self._lock, self._immediate_transaction(conn) as tx_conn:
+            row = tx_conn.execute("SELECT * FROM manual_outreach_log WHERE log_id = ?", (log_id,)).fetchone()
             if not row:
                 return None
-            conn.execute(
+            tx_conn.execute(
                 """
                 UPDATE manual_outreach_log
                 SET is_voided = 1,
@@ -962,7 +1198,7 @@ class ReviewStore:
                 """,
                 (void_reason.strip(), now, voided_by, log_id),
             )
-            updated = conn.execute("SELECT * FROM manual_outreach_log WHERE log_id = ?", (log_id,)).fetchone()
+            updated = tx_conn.execute("SELECT * FROM manual_outreach_log WHERE log_id = ?", (log_id,)).fetchone()
             return dict(updated) if updated else None
 
     def get_manual_outreach_log(self, log_id: str) -> Optional[Dict[str, Any]]:

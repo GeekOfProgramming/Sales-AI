@@ -1052,15 +1052,30 @@ class CandidateStore:
         intent_evidence: Optional[str] = None,
         relationship_type: Optional[str] = None,
         opportunity_types: Optional[List[str]] = None,
+        conn: Optional[sqlite3.Connection] = None,
     ) -> bool:
         """
         Records historical outreach event idempotently.
-        Returns True if inserted, False if duplicate row hash.
+        Returns True if inserted, False if duplicate row hash or event_id.
+        When `conn` is provided, participates directly in caller's transaction.
         """
         event_id = f"outreach:{candidate_id}:{raw_row_hash or contacted_at or contact_email or respondent_email}"
-        with self._get_connection() as conn:
+
+        def _exec(active_conn: sqlite3.Connection) -> bool:
+            if raw_row_hash:
+                dup = active_conn.execute(
+                    "SELECT 1 FROM historical_outreach_events WHERE event_id = ? OR raw_row_hash = ? LIMIT 1",
+                    (event_id, raw_row_hash),
+                ).fetchone()
+            else:
+                dup = active_conn.execute(
+                    "SELECT 1 FROM historical_outreach_events WHERE event_id = ? LIMIT 1",
+                    (event_id,),
+                ).fetchone()
+            if dup:
+                return False
             try:
-                conn.execute("""
+                active_conn.execute("""
                     INSERT INTO historical_outreach_events (
                         event_id, candidate_id, source_ref, contact_name, contact_email,
                         contacted_at, channel, reply_status, reply_at,
@@ -1078,8 +1093,93 @@ class CandidateStore:
                 ))
                 return True
             except sqlite3.IntegrityError:
-                # Duplicate row hash / idempotent ignore
                 return False
+
+        if conn is not None:
+            return _exec(conn)
+        with self._get_connection() as own_conn:
+            return _exec(own_conn)
+
+    def has_historical_outreach(
+        self,
+        candidate_id: str,
+        raw_row_hash: Optional[str] = None,
+        conn: Optional[sqlite3.Connection] = None,
+    ) -> bool:
+        """Returns True if candidate has matching (or any, when raw_row_hash is None) historical outreach."""
+        def _query(active_conn: sqlite3.Connection) -> bool:
+            if raw_row_hash:
+                row = active_conn.execute(
+                    "SELECT 1 FROM historical_outreach_events WHERE candidate_id = ? AND raw_row_hash = ? LIMIT 1",
+                    (candidate_id, raw_row_hash),
+                ).fetchone()
+            else:
+                row = active_conn.execute(
+                    "SELECT 1 FROM historical_outreach_events WHERE candidate_id = ? LIMIT 1",
+                    (candidate_id,),
+                ).fetchone()
+            return bool(row)
+
+        if conn is not None:
+            return _query(conn)
+        with self._get_connection() as own_conn:
+            return _query(own_conn)
+
+    def is_candidate_contacted_state_synced(
+        self,
+        candidate_id: str,
+        conn: Optional[sqlite3.Connection] = None,
+    ) -> bool:
+        """Returns True if candidate record is absent or reflects contacted + cold_outreach_allowed=0."""
+        def _query(active_conn: sqlite3.Connection) -> bool:
+            row = active_conn.execute(
+                "SELECT historical_contact_status, cold_outreach_allowed FROM candidate_companies WHERE candidate_id = ?",
+                (candidate_id,),
+            ).fetchone()
+            if not row:
+                return True
+            return (
+                row["historical_contact_status"] in ("contacted", "replied", "converted", "dnc")
+                and row["cold_outreach_allowed"] == 0
+            )
+
+        if conn is not None:
+            return _query(conn)
+        with self._get_connection() as own_conn:
+            return _query(own_conn)
+
+    def mark_candidate_contacted(
+        self,
+        candidate_id: str,
+        *,
+        contacted_at: Optional[str] = None,
+        conn: Optional[sqlite3.Connection] = None,
+    ) -> bool:
+        """
+        Atomically updates only outreach lifecycle fields on candidate_companies without overwriting
+        unrelated operator-reviewed fields. Preserves terminal/replied/converted/dnc statuses.
+        """
+        def _exec(active_conn: sqlite3.Connection) -> bool:
+            cur = active_conn.execute(
+                """
+                UPDATE candidate_companies
+                SET historical_contact_status = CASE
+                        WHEN historical_contact_status IN ('contacted', 'replied', 'converted', 'dnc')
+                        THEN historical_contact_status
+                        ELSE 'contacted'
+                    END,
+                    cold_outreach_allowed = 0,
+                    last_contacted_at = COALESCE(last_contacted_at, ?)
+                WHERE candidate_id = ?
+                """,
+                (contacted_at, candidate_id),
+            )
+            return cur.rowcount > 0
+
+        if conn is not None:
+            return _exec(conn)
+        with self._get_connection() as own_conn:
+            return _exec(own_conn)
 
     def get_historical_outreach_for_candidate(self, candidate_id: str) -> List[Dict[str, Any]]:
         with self._get_connection() as conn:
