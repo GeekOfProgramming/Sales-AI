@@ -21,6 +21,7 @@ from sales_engine.db_resolver import (
     enforce_protected_roots,
     resolve_database_path,
 )
+from sales_engine.db_runtime import DatabaseRuntimeConfig
 
 DEFAULT_DISCOVERY_DB_STR = "data/sales_outreach.db"
 LEGACY_P3_ENV_VARS: tuple[str, ...] = ("SALESAI_DB_PATH", "SALESAI_CANDIDATES_DB")
@@ -199,3 +200,51 @@ def resolve_discovery_db_path(
         label="default_fallback",
     )
     return DEFAULT_DISCOVERY_DB_STR
+
+
+def discovery_db_mode_for_policy(policy: ResolutionPolicy) -> DiscoveryDbMode:
+    """Convert a `ResolutionPolicy` into its corresponding `DiscoveryDbMode`."""
+    if not isinstance(policy, ResolutionPolicy):
+        raise TypeError(f"policy must be a ResolutionPolicy, not {type(policy).__name__}")
+    mapping = {
+        ResolutionPolicy.CENTRALIZED_OPERATIONAL: DiscoveryDbMode.CENTRALIZED_OPERATIONAL,
+        ResolutionPolicy.STRICT_EXPLICIT: DiscoveryDbMode.CENTRALIZED_STRICT,
+        ResolutionPolicy.LEGACY_COMPATIBLE: DiscoveryDbMode.CENTRALIZED_LEGACY,
+    }
+    if policy not in mapping:
+        raise ValueError(f"Unsupported ResolutionPolicy for DiscoveryDbMode: {policy!r}")
+    return mapping[policy]
+
+
+def resolve_discovery_db_path_for_runtime(
+    runtime_config: Optional[DatabaseRuntimeConfig],
+    *,
+    db_path: Optional[Union[str, os.PathLike[str]]] = None,
+    env: Optional[Mapping[str, str]] = None,
+    include_candidates_env: bool = True,
+    fallback_mode: DiscoveryDbMode = DiscoveryDbMode.LEGACY_P3,
+    protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+) -> str:
+    """
+    Resolve a Discovery database path using an immutable `DatabaseRuntimeConfig`
+    when active, or preserve the caller's legacy `fallback_mode` when inactive (`None`).
+    """
+    if runtime_config is None:
+        return resolve_discovery_db_path(
+            db_path,
+            mode=fallback_mode,
+            env=env,
+            include_candidates_env=include_candidates_env,
+            protected_roots=protected_roots,
+        )
+    if not isinstance(runtime_config, DatabaseRuntimeConfig):
+        raise TypeError(
+            "runtime_config must be a DatabaseRuntimeConfig or None, "
+            f"not {type(runtime_config).__name__}"
+        )
+    runtime_config.validate_consistency(
+        db_path=db_path,
+        env=env,
+        protected_roots=protected_roots,
+    )
+    return runtime_config.db_path_str

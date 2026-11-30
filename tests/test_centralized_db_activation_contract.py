@@ -984,3 +984,25 @@ def test_db_final_b4b_remaining_consumers_defaults_remain_legacy_and_no_http_exp
         param_names = set(inspect.signature(endpoint).parameters.keys())
         exposed = param_names & forbidden_http_params
         assert not exposed, f"Route {getattr(route, 'path', endpoint)} exposes internal DB params: {exposed}"
+
+
+def test_db_final_b5a_runtime_foundation_not_auto_activated_in_consumers() -> None:
+    """db_runtime introduces no persistent activation flags and no app/CLI consumer imports it automatically yet."""
+    runtime_text = (_DEFAULT_REPO_ROOT / "sales_engine" / "db_runtime.py").read_text(encoding="utf-8")
+    assert "SALESAI_DB_RESOLUTION_MODE" not in runtime_text
+    assert "CENTRALIZED_DB_ENABLED" not in runtime_text
+
+    # No application startup, route, or CLI entry point has been switched to db_runtime yet (belongs to B5B/B5C)
+    unwired_entry_points = [
+        _DEFAULT_REPO_ROOT / "backend" / "main.py",
+        _DEFAULT_REPO_ROOT / "backend" / "operator_auth.py",
+        _DEFAULT_REPO_ROOT / "backend" / "sales_ui" / "router.py",
+        _DEFAULT_REPO_ROOT / "scripts" / "run_mailbox_pilot.py",
+        _DEFAULT_REPO_ROOT / "scripts" / "run_outbound_pilot.py",
+        _DEFAULT_REPO_ROOT / "scripts" / "migrate_outbound_queue.py",
+        _DEFAULT_REPO_ROOT / "scripts" / "setup_operators.py",
+        _DEFAULT_REPO_ROOT / "scripts" / "backup_manager.py",
+    ]
+    for path in unwired_entry_points:
+        text = path.read_text(encoding="utf-8")
+        assert "db_runtime" not in text, f"Unexpected early db_runtime wiring in {path}"
