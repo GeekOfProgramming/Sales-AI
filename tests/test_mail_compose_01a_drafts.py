@@ -51,6 +51,9 @@ from backend.sales_ui.router import (
 from backend.operator_auth import get_auth_service
 
 
+from tests.support.authenticated_client import open_authenticated_test_client
+
+
 @pytest.fixture
 def disposable_compose_env(tmp_path, monkeypatch):
     """
@@ -60,7 +63,9 @@ def disposable_compose_env(tmp_path, monkeypatch):
     monkeypatch.setenv("SALES_OUTREACH_DB", test_db)
     monkeypatch.setenv("SALESAI_DB_PATH", test_db)
     monkeypatch.setenv("SALESAI_CANDIDATES_DB", test_db)
+    monkeypatch.setenv("OUTBOUND_SEND_ENABLED", "false")
     monkeypatch.setenv("EMAIL_SEND_ENABLED", "false")
+    monkeypatch.setenv("PILOT_ALLOW_LIVE_SEND", "false")
 
     # Initialize mailbox repository and apply migrations
     repo = MailboxRepository(db_path=test_db)
@@ -160,27 +165,32 @@ def disposable_compose_env(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def test_client(disposable_compose_env):
-    """
-    Returns an authenticated FastAPI TestClient.
-    """
-    from backend.main import app
-    client = TestClient(app)
+def auth_session(disposable_compose_env):
+    """Real synthetic operator authenticated session via /sales/login."""
+    with open_authenticated_test_client(
+        disposable_compose_env["db_path"],
+        role="operator",
+        login=True,
+    ) as session:
+        yield session
 
-    auth = get_auth_service()
-    user = auth.create_user("operator_lead", "SuperSecretPass123!", "operator", "Lead Sales Operator")
-    token = auth.create_session(user.user_id)
-    client.cookies.set("sales_session", token)
-    return client
+
+@pytest.fixture
+def test_client(auth_session):
+    """
+    Returns an authenticated FastAPI TestClient backed by a real /sales/login session.
+    """
+    return auth_session.client
 
 
 def _get_csrf_tokens(client: TestClient) -> dict:
-    resp = client.get("/sales/mail-operations/compose")
-    csrf_cookie = resp.cookies.get(CSRF_COOKIE_NAME)
+    csrf_cookie = client.cookies.get(CSRF_COOKIE_NAME)
     if not csrf_cookie:
-        csrf_cookie = "test_csrf_token_compose_01a"
-        client.cookies.set(CSRF_COOKIE_NAME, csrf_cookie)
-    return {"token": csrf_cookie, "header": {"X-CSRF-Token": csrf_cookie}}
+        resp = client.get("/sales/mail-operations/compose")
+        assert resp.status_code == 200
+        csrf_cookie = resp.cookies.get(CSRF_COOKIE_NAME) or client.cookies.get(CSRF_COOKIE_NAME)
+    assert csrf_cookie, "Expected real sales_csrf_token cookie from authenticated session"
+    return {"token": csrf_cookie, "header": {"X-CSRF-Token": csrf_cookie, "Origin": "http://testserver"}}
 
 
 # ============================================================================
@@ -364,8 +374,13 @@ def test_compose_view_crm_prefill(test_client, disposable_compose_env):
 
 
 def test_save_draft_action_success(test_client, disposable_compose_env):
-    """POST /sales/mail-operations/compose/save creates a persistent draft record."""
+    """POST /sales/mail-operations/compose/save persists full MailboxDraftRecord fields with zero send/CRM side effects."""
+    from sales_engine.sending.outbound_queue_store import OutboundQueueStore
+
     csrf_data = _get_csrf_tokens(test_client)
+    distinct_subject = "pyBIM BIM Coordination Proposal — Studio Milano 2026"
+    distinct_body = "Dear Marco,\nWe propose a pilot Revit/IFC automation review for BIM Studio Italia.\nBest regards."
+    distinct_html = "<p>Dear Marco,</p><p>We propose a pilot Revit/IFC automation review for BIM Studio Italia.</p>"
 
     post_data = {
         "csrf_token": csrf_data["token"],
@@ -373,34 +388,75 @@ def test_save_draft_action_success(test_client, disposable_compose_env):
         "to_addresses": "architect1@partner.com, architect2@partner.com",
         "cc_addresses": "team@pybim.com",
         "bcc_addresses": "",
-        "subject": "Collaboration Proposal 2026",
-        "body_plain": "Hello,\nWe would like to share our latest BIM models.\nRegards.",
+        "subject": distinct_subject,
+        "body_plain_text": distinct_body,
+        "body_html": distinct_html,
         "candidate_id": "cand:domain:bimstudio.it",
         "contact_id": "cont_marco_01",
-        "target_status": "draft",
+        "action_type": "ready_to_schedule",
         "version": "1",
     }
 
-    resp = test_client.post(
-        "/sales/mail-operations/compose/save",
-        data=post_data,
-        follow_redirects=False,
-    )
-    assert resp.status_code == 303
-    redirect_url = resp.headers["location"]
-    assert "/sales/mail-operations/compose?draft_id=drf_" in redirect_url
-    assert "saved=true" in redirect_url
+    with patch("smtplib.SMTP") as mock_smtp, patch("imaplib.IMAP4_SSL") as mock_imap:
+        resp = test_client.post(
+            "/sales/mail-operations/compose/save",
+            data=post_data,
+            headers=csrf_data["header"],
+            follow_redirects=False,
+        )
+        assert resp.status_code == 303
+        mock_smtp.assert_not_called()
+        mock_imap.assert_not_called()
 
-    # Check persistence in database
+    redirect_url = resp.headers["location"]
+    assert redirect_url.startswith("/sales/mail-operations/compose?draft_id=drf_")
+    assert redirect_url.endswith("&saved=true")
+
+    # Verify persistence via MailboxRepository AND direct SQLite row query
     draft_id = redirect_url.split("draft_id=")[1].split("&")[0]
     repo = disposable_compose_env["repo"]
     draft = repo.get_draft(draft_id)
     assert draft is not None
+    assert draft.draft_id == draft_id
+    assert draft.account_id == "acc_info_com"
     assert draft.sender_email == "info@pybim.com"
-    assert "architect1@partner.com" in draft.to_addresses
-    assert "architect2@partner.com" in draft.to_addresses
-    assert draft.subject == "Collaboration Proposal 2026"
-    assert draft.draft_status == "draft"
+    assert draft.to_addresses == ["architect1@partner.com", "architect2@partner.com"]
+    assert draft.cc_addresses == ["team@pybim.com"]
+    assert draft.bcc_addresses == []
+    assert draft.subject == distinct_subject
+    assert draft.body_plain_text == distinct_body
+    assert draft.body_html_sanitized is not None
+    assert "pilot Revit/IFC automation review" in draft.body_html_sanitized
+    assert draft.candidate_id == "cand:domain:bimstudio.it"
+    assert draft.contact_id == "cont_marco_01"
+    assert draft.draft_status == "ready_to_schedule"
+    assert draft.version == 1
+    assert draft.created_by == "qa_operator"
+    assert draft.updated_by == "qa_operator"
+
+    # Verify direct SQLite row & zero unintended outbound queue or outreach-history side effects
+    db_path = disposable_compose_env["db_path"]
+    q_store = OutboundQueueStore(db_path=db_path, auto_apply_schema=False)
+    assert q_store.get_job_by_draft_id(draft_id) is None
+    assert q_store.count_jobs() == 0
+
+    with sqlite3.connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT subject, body_plain_text, sender_email, draft_status, version, created_by "
+            "FROM mailbox_drafts WHERE draft_id = ?",
+            (draft_id,),
+        ).fetchone()
+        assert row == (distinct_subject, distinct_body, "info@pybim.com", "ready_to_schedule", 1, "qa_operator")
+
+        if conn.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='manual_outreach_log'").fetchone()[0]:
+            assert conn.execute("SELECT count(*) FROM manual_outreach_log").fetchone()[0] == 0
+        if conn.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='historical_outreach_events'").fetchone()[0]:
+            assert conn.execute("SELECT count(*) FROM historical_outreach_events").fetchone()[0] == 0
+
+    cand_after = disposable_compose_env["cand_store"].get_candidate("cand:domain:bimstudio.it")
+    assert cand_after.historical_contact_status in (None, "", "uncontacted")
+    assert cand_after.previous_outreach_detected is False
+    assert cand_after.cold_outreach_allowed is True
 
 
 def test_save_draft_action_reject_unauthorized_sender(test_client):
@@ -629,22 +685,25 @@ def test_zero_crm_mutations_during_draft_operations(test_client, disposable_comp
 
     snap_before = snapshot_crm_tables()
 
-    # Perform multiple draft actions
+    # Perform multiple draft actions using real supported form field names
     csrf_data = _get_csrf_tokens(test_client)
-    test_client.post(
+    save_resp = test_client.post(
         "/sales/mail-operations/compose/save",
         data={
             "csrf_token": csrf_data["token"],
             "account_id": "acc_info_com",
             "to_addresses": "architect@partner.com",
             "subject": "Zero Mutation Test",
-            "body_plain": "This draft should not affect CRM tables.",
+            "body_plain_text": "This draft should not affect CRM tables.",
             "candidate_id": "cand:domain:bimstudio.it",
             "contact_id": "cont_marco_01",
-            "target_status": "ready_to_schedule",
+            "action_type": "ready_to_schedule",
             "version": "1",
         },
+        headers=csrf_data["header"],
+        follow_redirects=False,
     )
+    assert save_resp.status_code == 303
 
     snap_after = snapshot_crm_tables()
     assert snap_before == snap_after, "CRM tables must remain completely untouched during draft management."

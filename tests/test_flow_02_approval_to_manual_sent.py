@@ -39,18 +39,43 @@ from sales_engine.leads.register_store import LeadRegisterStore
 from sales_engine.sending.review_store import ReviewStore
 
 
-@pytest.fixture
-def client():
-    return TestClient(app)
+from tests.support.authenticated_client import open_authenticated_test_client
+
+
+@pytest.fixture(autouse=True)
+def isolated_flow02_db_env(tmp_path, monkeypatch):
+    """Preliminary offline isolation: bind every test to a disposable tmp_path SQLite DB and disable live sending."""
+    test_db = str(tmp_path / "flow02_isolated.db")
+    monkeypatch.setenv("SALES_OUTREACH_DB", test_db)
+    monkeypatch.setenv("SALESAI_DB_PATH", test_db)
+    monkeypatch.setenv("SALESAI_CANDIDATES_DB", test_db)
+    monkeypatch.setenv("OUTBOUND_SEND_ENABLED", "false")
+    monkeypatch.setenv("EMAIL_SEND_ENABLED", "false")
+    monkeypatch.setenv("PILOT_ALLOW_LIVE_SEND", "false")
+    return test_db
 
 
 @pytest.fixture
-def csrf_setup(client):
-    dash_resp = client.get("/sales/dashboard")
-    token = dash_resp.cookies.get("sales_csrf_token") or "test_csrf_token_flow_02"
-    client.cookies.set("sales_csrf_token", token)
-    headers = {"Origin": "http://testserver", "X-CSRF-Token": token}
-    return {"token": token, "headers": headers}
+def auth_session(isolated_flow02_db_env):
+    with open_authenticated_test_client(
+        isolated_flow02_db_env,
+        role="operator",
+        login=True,
+    ) as session:
+        yield session
+
+
+@pytest.fixture
+def client(auth_session):
+    return auth_session.client
+
+
+@pytest.fixture
+def csrf_setup(auth_session):
+    return {
+        "token": auth_session.csrf_token,
+        "headers": auth_session.csrf_headers({"Origin": "http://testserver"}),
+    }
 
 
 def test_01_unresearched_candidate_approved_suitability_cannot_become_ready_to_email(client, csrf_setup):

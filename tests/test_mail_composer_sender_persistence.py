@@ -26,13 +26,18 @@ from backend.operator_auth import get_auth_service, OperatorAuthService
 import backend.operator_auth
 
 
+from tests.support.authenticated_client import open_authenticated_test_client
+
+
 @pytest.fixture
 def disposable_env(tmp_path, monkeypatch):
     test_db = str(tmp_path / "sender_persistence_test.db")
     monkeypatch.setenv("SALES_OUTREACH_DB", test_db)
     monkeypatch.setenv("SALESAI_DB_PATH", test_db)
     monkeypatch.setenv("SALESAI_CANDIDATES_DB", test_db)
+    monkeypatch.setenv("OUTBOUND_SEND_ENABLED", "false")
     monkeypatch.setenv("EMAIL_SEND_ENABLED", "false")
+    monkeypatch.setenv("PILOT_ALLOW_LIVE_SEND", "false")
 
     # Point global auth service to isolated test database
     orig_auth = backend.operator_auth._auth_service
@@ -79,23 +84,27 @@ def disposable_env(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def test_client(disposable_env):
-    from backend.main import app
-    client = TestClient(app)
+def auth_session(disposable_env):
+    with open_authenticated_test_client(
+        disposable_env["db_path"],
+        role="operator",
+        login=True,
+    ) as session:
+        yield session
 
-    auth = disposable_env["auth"]
-    user = auth.create_user("operator_tester", "SafePassword123!", "operator", "Test Operator")
-    token = auth.create_session(user.user_id)
-    client.cookies.set("sales_session", token)
-    return client
+
+@pytest.fixture
+def test_client(auth_session):
+    return auth_session.client
 
 
 def _get_csrf(client: TestClient) -> str:
-    resp = client.get("/sales/mail-operations/compose")
-    token = resp.cookies.get(CSRF_COOKIE_NAME)
+    token = client.cookies.get(CSRF_COOKIE_NAME)
     if not token:
-        token = "test_csrf_token_sender_persistence"
-        client.cookies.set(CSRF_COOKIE_NAME, token)
+        resp = client.get("/sales/mail-operations/compose")
+        assert resp.status_code == 200
+        token = resp.cookies.get(CSRF_COOKIE_NAME) or client.cookies.get(CSRF_COOKIE_NAME)
+    assert token, "Expected real sales_csrf_token cookie from authenticated session"
     return token
 
 
@@ -209,18 +218,37 @@ def test_unified_pybim_branding_and_signature_options(test_client, disposable_en
     assert '<option value="none">No Signature (Omit)</option>' in html
 
 
+def test_composer_html_dom_sender_defaults_and_js_hook(test_client, disposable_env):
+    """
+    Server-side & HTML DOM contract check (always executes cleanly offline):
+    Verifies rendered #account_id selector options, default selection, and client-side JS hooks.
+    """
+    resp = test_client.get("/sales/mail-operations/compose")
+    assert resp.status_code == 200
+    assert '<select id="account_id"' in resp.text
+    assert '<option value="acc_info_com" selected>' in resp.text
+    assert '<option value="acc_info_it"' in resp.text
+    assert "handleSenderAccountChange" in resp.text
+    assert "formData.set('account_id', accountSelect.value)" in resp.text
+
+
 def test_playwright_browser_sender_persistence(test_client, disposable_env):
     """
-    Task D: Full browser-level verification using Playwright Chromium headless.
-    Interacts directly with DOM select, changes option, and verifies DOM state.
+    Task D: Browser-level JavaScript DOM verification using Playwright Chromium headless.
+    Conditionally skips ONLY if the Playwright Chromium binary is absent in the isolated QA environment.
     """
-    from playwright.sync_api import sync_playwright
+    from playwright.sync_api import sync_playwright, Error as PlaywrightError
 
     resp = test_client.get("/sales/mail-operations/compose")
     assert resp.status_code == 200
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        try:
+            browser = p.chromium.launch(headless=True)
+        except PlaywrightError as exc:
+            if "Executable doesn't exist" in str(exc):
+                pytest.skip(f"Playwright Chromium executable unavailable in isolated QA environment: {exc}")
+            raise
         page = browser.new_page()
 
         # Load content into browser DOM
