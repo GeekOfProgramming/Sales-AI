@@ -20,11 +20,10 @@ import os
 import pytest
 from unittest.mock import patch, MagicMock, AsyncMock
 from urllib.parse import unquote
-from fastapi.testclient import TestClient
 
-from backend.main import app
 from backend.schemas import NormalizedSearchResult
 from sales_engine.candidates.candidate_store import CandidateStore
+from tests.support.authenticated_client import open_authenticated_test_client
 from sales_engine.discovery.presets import (
     triage_search_result,
     ResultTriageStatus,
@@ -67,12 +66,13 @@ def test_preview_to_live_exact_query_preservation(tmp_path):
         ]
 
     with patch.object(BraveSearchProvider, "search", mock_search):
-        with patch.dict(os.environ, {"SALES_OUTREACH_DB": test_db, "BRAVE_SEARCH_API_KEY": "valid_test_key"}):
-            with TestClient(app) as client:
-                # 1. Fetch CSRF token
+        with patch.dict(os.environ, {"BRAVE_SEARCH_API_KEY": "valid_test_key"}):
+            with open_authenticated_test_client(test_db) as session:
+                client = session.client
+                # 1. Verify authenticated discovery view + CSRF token
                 get_resp = client.get("/sales/discovery")
                 assert get_resp.status_code == 200
-                csrf_token = get_resp.cookies.get("sales_csrf_token")
+                csrf_token = client.cookies.get("sales_csrf_token") or session.csrf_token
 
                 # 2. Operator submits PREVIEW for MEP Design in Padova with custom query
                 preview_resp = client.post(
@@ -83,8 +83,8 @@ def test_preview_to_live_exact_query_preservation(tmp_path):
                         "country": "Italy",
                         "category": "MEP Design",
                         "is_preview": "true",
+                        "csrf_token": csrf_token,
                     },
-                    cookies={"sales_csrf_token": csrf_token},
                     headers={"X-CSRF-Token": csrf_token},
                     follow_redirects=False,
                 )
@@ -128,8 +128,8 @@ def test_preview_to_live_exact_query_preservation(tmp_path):
                         "confirm_live": "true",
                         "billing_confirmed": "true",
                         "idempotency_token": saved_preview_token,
+                        "csrf_token": csrf_token,
                     },
-                    cookies={"sales_csrf_token": csrf_token},
                     headers={"X-CSRF-Token": csrf_token},
                     follow_redirects=False,
                 )
@@ -152,10 +152,12 @@ def test_tampered_form_parameters_block_live_search(tmp_path):
     the live run must be blocked to prevent unintended search execution.
     """
     test_db = str(tmp_path / "tampered.db")
-    with patch.dict(os.environ, {"SALES_OUTREACH_DB": test_db, "BRAVE_SEARCH_API_KEY": "valid_test_key"}):
-        with TestClient(app) as client:
+    with patch.dict(os.environ, {"BRAVE_SEARCH_API_KEY": "valid_test_key"}):
+        with open_authenticated_test_client(test_db) as session:
+            client = session.client
             get_resp = client.get("/sales/discovery")
-            csrf_token = get_resp.cookies.get("sales_csrf_token")
+            assert get_resp.status_code == 200
+            csrf_token = client.cookies.get("sales_csrf_token") or session.csrf_token
 
             # Submit live with mismatched idempotency token
             live_resp = client.post(
@@ -168,8 +170,8 @@ def test_tampered_form_parameters_block_live_search(tmp_path):
                     "confirm_live": "true",
                     "billing_confirmed": "true",
                     "idempotency_token": "old_preview_token_1234",
+                    "csrf_token": csrf_token,
                 },
-                cookies={"sales_csrf_token": csrf_token},
                 headers={"X-CSRF-Token": csrf_token},
                 follow_redirects=False,
             )

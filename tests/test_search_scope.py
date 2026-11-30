@@ -636,46 +636,46 @@ def test_prd_scope_012_discovery_run_stores_scope_run_metadata_correctly(
 # PRD-SCOPE-API: FastAPI endpoints for Discovery Scopes
 # =========================================================================
 def test_prd_scope_api_endpoints(tmp_path: Path):
-    from fastapi.testclient import TestClient
-    import backend.main as bm
+    from tests.support.authenticated_client import open_authenticated_test_client
 
-    db_path = str(tmp_path / "api_scope_test.db")
-    os.environ["SALESAI_DB_PATH"] = db_path
-    bm._discovery_store_inst = None
-    bm._discovery_classifier_inst = None
-    bm._discovery_engine_inst = None
+    db_path = tmp_path / "api_scope_test.db"
+    with open_authenticated_test_client(db_path) as session:
+        client = session.client
+        headers = session.csrf_headers()
 
-    client = TestClient(bm.app)
+        # 1. Create scope via POST /api/sales/discovery/scopes
+        payload = {
+            "scope_name": "API Created Italy Contractors",
+            "discovery_modes": ["company_first"],
+            "markets": ["Italy"],
+            "max_results": 20,
+            "company_name_keywords": ["Costruzioni"],
+            "notes": "Created via FastAPI",
+        }
+        res_post = client.post("/api/sales/discovery/scopes", json=payload, headers=headers)
+        assert res_post.status_code == 200, res_post.text
+        data_post = res_post.json()
+        assert data_post["scope_name"] == "API Created Italy Contractors"
+        scope_id = data_post["scope_id"]
+        assert scope_id != ""
 
-    # 1. Create scope via POST /api/sales/discovery/scopes
-    payload = {
-        "scope_name": "API Created Italy Contractors",
-        "discovery_modes": ["company_first"],
-        "markets": ["Italy"],
-        "max_results": 20,
-        "company_name_keywords": ["Costruzioni"],
-        "notes": "Created via FastAPI",
-    }
-    res_post = client.post("/api/sales/discovery/scopes", json=payload)
-    assert res_post.status_code == 200, res_post.text
-    data_post = res_post.json()
-    assert data_post["scope_name"] == "API Created Italy Contractors"
-    scope_id = data_post["scope_id"]
-    assert scope_id != ""
+        # 2. Get scope via GET /api/sales/discovery/scopes/{scope_id}
+        res_get = client.get(f"/api/sales/discovery/scopes/{scope_id}")
+        assert res_get.status_code == 200
+        assert res_get.json()["scope_id"] == scope_id
 
-    # 2. Get scope via GET /api/sales/discovery/scopes/{scope_id}
-    res_get = client.get(f"/api/sales/discovery/scopes/{scope_id}")
-    assert res_get.status_code == 200
-    assert res_get.json()["scope_id"] == scope_id
+        # 3. List scopes via GET /api/sales/discovery/scopes
+        res_list = client.get("/api/sales/discovery/scopes")
+        assert res_list.status_code == 200
+        assert res_list.json()["total"] >= 1
 
-    # 3. List scopes via GET /api/sales/discovery/scopes
-    res_list = client.get("/api/sales/discovery/scopes")
-    assert res_list.status_code == 200
-    assert res_list.json()["total"] >= 1
-
-    # 4. Run discovery via POST /api/sales/discovery/run with scope_id
-    res_run = client.post("/api/sales/discovery/run", json={"scope_id": scope_id})
-    assert res_run.status_code == 200
-    run_data = res_run.json()
-    assert run_data["scope_id"] == scope_id
-    assert run_data["status"] in ("completed", "failed")
+        # 4. Run discovery via POST /api/sales/discovery/run with scope_id
+        res_run = client.post(
+            "/api/sales/discovery/run",
+            json={"scope_id": scope_id},
+            headers=headers,
+        )
+        assert res_run.status_code == 200
+        run_data = res_run.json()
+        assert run_data["scope_id"] == scope_id
+        assert run_data["status"] in ("completed", "failed")

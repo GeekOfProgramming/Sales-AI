@@ -20,9 +20,7 @@ Test Cases:
 import os
 import sqlite3
 import pytest
-from fastapi.testclient import TestClient
 
-from backend.main import app
 from sales_engine.candidates.models import (
     CandidateCompany,
     CompanyTier,
@@ -405,9 +403,9 @@ def test_10_restore_reconsider_behavior_and_safety(isolated_hv01_env):
 
 def test_11_csrf_protection_and_http_routes(isolated_hv01_env):
     """Tests HTTP endpoints for exclusion and restoration with CSRF validation."""
-    cand_store = isolated_hv01_env["cand_store"]
-    client = TestClient(app)
+    from tests.support.authenticated_client import open_authenticated_test_client
 
+    cand_store = isolated_hv01_env["cand_store"]
     c = CandidateCompany(
         candidate_id="cand:domain:http-test.com",
         company_name="HTTP Test Srl",
@@ -415,34 +413,34 @@ def test_11_csrf_protection_and_http_routes(isolated_hv01_env):
     )
     cand_store.save_candidate(c)
 
-    # 1. Reject without CSRF
-    resp_no_csrf = client.post(
-        f"/sales/candidates/{c.candidate_id}/exclude",
-        data={"reason": "NOT_TARGET", "notes": "No token test"},
-    )
-    assert resp_no_csrf.status_code == 403
+    with open_authenticated_test_client(isolated_hv01_env["db_path"]) as session:
+        client = session.client
 
-    # 2. Exclude with CSRF
-    token = "test_csrf_token_hv01"
-    client.cookies.set("sales_csrf_token", token)
-    headers = {"X-CSRF-Token": token, "Referer": "http://testserver/sales/candidates"}
+        # 1. Reject without submitted CSRF token
+        resp_no_csrf = client.post(
+            f"/sales/candidates/{c.candidate_id}/exclude",
+            data={"reason": "NOT_TARGET", "notes": "No token test"},
+        )
+        assert resp_no_csrf.status_code == 403
 
-    resp_excl = client.post(
-        f"/sales/candidates/{c.candidate_id}/exclude",
-        data={"reason": "NOT_TARGET", "notes": "Valid exclusion", "csrf_token": token},
-        headers=headers,
-        follow_redirects=False,
-    )
-    assert resp_excl.status_code in (302, 303)
+        # 2. Exclude with valid CSRF
+        headers = session.csrf_headers({"Referer": "http://testserver/sales/candidates"})
+        resp_excl = client.post(
+            f"/sales/candidates/{c.candidate_id}/exclude",
+            data=session.csrf_form({"reason": "NOT_TARGET", "notes": "Valid exclusion"}),
+            headers=headers,
+            follow_redirects=False,
+        )
+        assert resp_excl.status_code in (302, 303)
 
-    # 3. Restore with CSRF
-    resp_rest = client.post(
-        f"/sales/candidates/{c.candidate_id}/restore",
-        data={"notes": "Valid restore", "csrf_token": token},
-        headers=headers,
-        follow_redirects=False,
-    )
-    assert resp_rest.status_code in (302, 303)
+        # 3. Restore with valid CSRF
+        resp_rest = client.post(
+            f"/sales/candidates/{c.candidate_id}/restore",
+            data=session.csrf_form({"notes": "Valid restore"}),
+            headers=headers,
+            follow_redirects=False,
+        )
+        assert resp_rest.status_code in (302, 303)
 
 
 def test_12_queue_counts_and_pagination(isolated_hv01_env):
