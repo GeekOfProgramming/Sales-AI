@@ -21,7 +21,7 @@ Verifies:
 import os
 import tempfile
 import pytest
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from unittest.mock import patch
 from fastapi.testclient import TestClient
 
@@ -34,17 +34,21 @@ from backend.sales_ui.router import (
     CSRF_COOKIE_NAME,
     validate_and_convert_schedule_time,
 )
-from backend.operator_auth import get_auth_service, init_auth_schema
-from backend.main import app
+from tests.support.authenticated_client import open_authenticated_test_client
 
 
 @pytest.fixture
-def test_db():
-    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as f:
-        db_path = f.name
+def test_db(tmp_path, monkeypatch):
+    db_path = str(tmp_path / "mail_compose_01b_test.db")
+    monkeypatch.setenv("SALES_OUTREACH_DB", db_path)
+    monkeypatch.setenv("SALESAI_DB_PATH", db_path)
+    monkeypatch.setenv("SALESAI_CANDIDATES_DB", db_path)
+    monkeypatch.setenv("OUTBOUND_SEND_ENABLED", "false")
+    monkeypatch.setenv("EMAIL_SEND_ENABLED", "false")
+    monkeypatch.setenv("PILOT_ALLOW_LIVE_SEND", "false")
+
     repo = MailboxRepository(db_path=db_path)
     repo.apply_migrations()
-    init_auth_schema(db_path)
 
     # Seed primary accounts
     acc_com = MailboxAccountRecord(
@@ -74,33 +78,28 @@ def test_db():
     repo.save_account(acc_com)
     repo.save_account(acc_it)
 
-    yield db_path
-
-    if os.path.exists(db_path):
-        try:
-            os.remove(db_path)
-        except OSError:
-            pass
+    return db_path
 
 
 @pytest.fixture
 def auth_client(test_db):
-    auth = get_auth_service(test_db)
-    user = auth.create_user("operator_sched", "SchedPass123!", "operator", "Schedule Operator")
-    session_token = auth.create_session(user.user_id)
-
-    client = TestClient(app)
-    client.cookies.set("sales_session", session_token)
-    return client, test_db
+    with open_authenticated_test_client(
+        test_db,
+        role="operator",
+        username="operator_sched",
+        login=True,
+    ) as session:
+        yield session.client, test_db
 
 
 def _get_csrf_tokens(client: TestClient) -> dict:
-    resp = client.get("/sales/mail-operations/compose")
-    csrf_cookie = resp.cookies.get(CSRF_COOKIE_NAME)
+    csrf_cookie = client.cookies.get(CSRF_COOKIE_NAME)
     if not csrf_cookie:
-        csrf_cookie = "test_csrf_token_compose_01b"
-        client.cookies.set(CSRF_COOKIE_NAME, csrf_cookie)
-    return {"token": csrf_cookie, "header": {"X-CSRF-Token": csrf_cookie}}
+        resp = client.get("/sales/mail-operations/compose")
+        assert resp.status_code == 200
+        csrf_cookie = resp.cookies.get(CSRF_COOKIE_NAME) or client.cookies.get(CSRF_COOKIE_NAME)
+    assert csrf_cookie, "Expected real sales_csrf_token cookie from authenticated session"
+    return {"token": csrf_cookie, "header": {"X-CSRF-Token": csrf_cookie, "Origin": "http://testserver"}}
 
 
 def test_validate_and_convert_schedule_time_dst_and_past():
@@ -175,6 +174,10 @@ def test_schedule_draft_workflow_and_snapshots(auth_client):
     )
     repo.save_draft(drf)
 
+    # Compute relative future local dates strictly after current UTC date (safe across time)
+    future_d1 = (datetime.now(timezone.utc) + timedelta(days=5)).strftime("%Y-%m-%d")
+    future_d2 = (datetime.now(timezone.utc) + timedelta(days=6)).strftime("%Y-%m-%d")
+
     with patch.dict(os.environ, {"SALES_OUTREACH_DB": db_path, "EMAIL_SEND_ENABLED": "false"}):
         csrf_data = _get_csrf_tokens(client)
         csrf_token = csrf_data["token"]
@@ -184,7 +187,7 @@ def test_schedule_draft_workflow_and_snapshots(auth_client):
             "/sales/mail-operations/compose/schedule",
             data={
                 "draft_id": "drf_sched_001",
-                "send_date": "2026-11-25",
+                "send_date": future_d1,
                 "send_time": "09:00",
                 "timezone_name": "Europe/Rome",
                 "csrf_token": csrf_token,
@@ -199,7 +202,7 @@ def test_schedule_draft_workflow_and_snapshots(auth_client):
             "/sales/mail-operations/compose/schedule",
             data={
                 "draft_id": "drf_sched_001",
-                "send_date": "2026-11-25",
+                "send_date": future_d1,
                 "send_time": "09:00",
                 "timezone_name": "Europe/Rome",
                 "confirmation": "confirmed",
@@ -211,13 +214,13 @@ def test_schedule_draft_workflow_and_snapshots(auth_client):
         data = res_ok.json()
         assert data["success"] is True
         assert data["draft_status"] == "scheduled"
-        assert data["scheduled_local_date"] == "2026-11-25"
+        assert data["scheduled_local_date"] == future_d1
         assert data["scheduled_local_time"] == "09:00"
 
         # Check repository record & snapshots
         reloaded = repo.get_draft("drf_sched_001")
         assert reloaded.draft_status == "scheduled"
-        assert reloaded.scheduled_local_date == "2026-11-25"
+        assert reloaded.scheduled_local_date == future_d1
         assert reloaded.scheduled_local_time == "09:00"
         assert reloaded.scheduled_timezone == "Europe/Rome"
         assert reloaded.scheduled_approved_by == "operator_sched"
@@ -230,7 +233,7 @@ def test_schedule_draft_workflow_and_snapshots(auth_client):
             "/sales/mail-operations/compose/schedule",
             data={
                 "draft_id": "drf_sched_001",
-                "send_date": "2026-11-26",
+                "send_date": future_d2,
                 "send_time": "10:30",
                 "timezone_name": "Europe/Rome",
                 "confirmation": "confirmed",
@@ -240,7 +243,7 @@ def test_schedule_draft_workflow_and_snapshots(auth_client):
         )
         assert res_resched.status_code == 200
         resched_drf = repo.get_draft("drf_sched_001")
-        assert resched_drf.scheduled_local_date == "2026-11-26"
+        assert resched_drf.scheduled_local_date == future_d2
         assert resched_drf.scheduled_local_time == "10:30"
 
         # 4. Cancel Schedule
@@ -280,6 +283,8 @@ def test_concurrency_conflict_and_snapshot_protection(auth_client):
     )
     repo.save_draft(drf)
 
+    future_d1 = (datetime.now(timezone.utc) + timedelta(days=5)).strftime("%Y-%m-%d")
+
     with patch.dict(os.environ, {"SALES_OUTREACH_DB": db_path, "EMAIL_SEND_ENABLED": "false"}):
         csrf_data = _get_csrf_tokens(client)
         csrf_token = csrf_data["token"]
@@ -289,7 +294,7 @@ def test_concurrency_conflict_and_snapshot_protection(auth_client):
             "/sales/mail-operations/compose/schedule",
             data={
                 "draft_id": "drf_conflict_01",
-                "send_date": "2026-11-25",
+                "send_date": future_d1,
                 "send_time": "09:00",
                 "timezone_name": "Europe/Rome",
                 "confirmation": "confirmed",
@@ -305,7 +310,7 @@ def test_concurrency_conflict_and_snapshot_protection(auth_client):
             "/sales/mail-operations/compose/schedule",
             data={
                 "draft_id": "drf_conflict_01",
-                "send_date": "2026-11-25",
+                "send_date": future_d1,
                 "send_time": "09:30",
                 "timezone_name": "Europe/Rome",
                 "confirmation": "confirmed",

@@ -23,6 +23,9 @@ from sales_engine.inbox.mailbox_repository import MailboxRepository
 from sales_engine.inbox.html_sanitizer import sanitize_email_html
 
 
+from tests.support.authenticated_client import open_authenticated_test_client
+
+
 @pytest.fixture
 def disposable_mail_ops_env(tmp_path, monkeypatch):
     """
@@ -33,7 +36,9 @@ def disposable_mail_ops_env(tmp_path, monkeypatch):
     monkeypatch.setenv("SALES_OUTREACH_DB", test_db)
     monkeypatch.setenv("SALESAI_DB_PATH", test_db)
     monkeypatch.setenv("SALESAI_CANDIDATES_DB", test_db)
+    monkeypatch.setenv("OUTBOUND_SEND_ENABLED", "false")
     monkeypatch.setenv("EMAIL_SEND_ENABLED", "false")
+    monkeypatch.setenv("PILOT_ALLOW_LIVE_SEND", "false")
 
     repo = MailboxRepository(db_path=test_db)
     repo.apply_migrations()
@@ -187,16 +192,9 @@ def disposable_mail_ops_env(tmp_path, monkeypatch):
     )
     repo.save_crm_link(link1)
 
-    # 5. Create an authenticated operator user
-    from backend.operator_auth import get_auth_service
-    auth_svc = get_auth_service()
-    user = auth_svc.create_user("test_operator", "StrongPassword123!", "admin", "Operator Test")
-    session_token = auth_svc.create_session(user.user_id)
-
     return {
         "repo": repo,
         "db_path": test_db,
-        "session_token": session_token,
         "msg1": msg1,
         "msg2": msg2,
         "msg_careers": msg_careers,
@@ -207,11 +205,14 @@ def test_01_unauthenticated_request_redirects(disposable_mail_ops_env):
     """
     1. Unauthenticated GET request to /sales/mail-operations redirects to /sales/login.
     """
-    from backend.main import app
-    client = TestClient(app)
-    res = client.get("/sales/mail-operations", follow_redirects=False)
-    assert res.status_code == 303
-    assert "/sales/login" in res.headers.get("location", "")
+    with open_authenticated_test_client(
+        disposable_mail_ops_env["db_path"],
+        provision_user=True,
+        login=False,
+    ) as unauth:
+        res = unauth.client.get("/sales/mail-operations", follow_redirects=False)
+        assert res.status_code == 303
+        assert "/sales/login" in res.headers.get("location", "")
 
 
 def test_02_account_scoping_primary_sales_only(disposable_mail_ops_env):
@@ -219,81 +220,69 @@ def test_02_account_scoping_primary_sales_only(disposable_mail_ops_env):
     2. Primary sales dashboard shows ONLY acc_info_com and acc_info_it.
        Secondary account messages (e.g. acc_careers_com) are strictly excluded.
     """
-    from backend.main import app
-    client = TestClient(app)
-    client.cookies.set("sales_session", disposable_mail_ops_env["session_token"])
+    with open_authenticated_test_client(disposable_mail_ops_env["db_path"], role="operator", login=True) as session:
+        res = session.client.get("/sales/mail-operations")
+        assert res.status_code == 200
+        html = res.text
 
-    res = client.get("/sales/mail-operations")
-    assert res.status_code == 200
-    html = res.text
+        # Primary messages present
+        assert "Project Alpha: Initial Inquiry" in html
+        assert "Project Beta: Reply and Schedule Call" in html
 
-    # Primary messages present
-    assert "Project Alpha: Initial Inquiry" in html
-    assert "Project Beta: Reply and Schedule Call" in html
-
-    # Secondary account strictly excluded
-    assert "Application for BIM Specialist" not in html
-    assert "careers@pybim.com" not in html
+        # Secondary account strictly excluded
+        assert "Application for BIM Specialist" not in html
+        assert "careers@pybim.com" not in html
 
 
 def test_03_folder_selection_filtering(disposable_mail_ops_env):
     """
     3. Folder selector filters messages by folder_role ('inbox' vs 'sent').
     """
-    from backend.main import app
-    client = TestClient(app)
-    client.cookies.set("sales_session", disposable_mail_ops_env["session_token"])
+    with open_authenticated_test_client(disposable_mail_ops_env["db_path"], role="operator", login=True) as session:
+        # Test Inbox only
+        res_inbox = session.client.get("/sales/mail-operations?folder=inbox")
+        assert res_inbox.status_code == 200
+        assert "Project Alpha: Initial Inquiry" in res_inbox.text
+        assert "Project Beta: Reply and Schedule Call" not in res_inbox.text
 
-    # Test Inbox only
-    res_inbox = client.get("/sales/mail-operations?folder=inbox")
-    assert res_inbox.status_code == 200
-    assert "Project Alpha: Initial Inquiry" in res_inbox.text
-    assert "Project Beta: Reply and Schedule Call" not in res_inbox.text
-
-    # Test Sent only
-    res_sent = client.get("/sales/mail-operations?folder=sent")
-    assert res_sent.status_code == 200
-    assert "Project Beta: Reply and Schedule Call" in res_sent.text
-    assert "Project Alpha: Initial Inquiry" not in res_sent.text
+        # Test Sent only
+        res_sent = session.client.get("/sales/mail-operations?folder=sent")
+        assert res_sent.status_code == 200
+        assert "Project Beta: Reply and Schedule Call" in res_sent.text
+        assert "Project Alpha: Initial Inquiry" not in res_sent.text
 
 
 def test_04_pagination_and_search(disposable_mail_ops_env):
     """
     4. Server-side pagination and text query search work accurately.
     """
-    from backend.main import app
-    client = TestClient(app)
-    client.cookies.set("sales_session", disposable_mail_ops_env["session_token"])
+    with open_authenticated_test_client(disposable_mail_ops_env["db_path"], role="operator", login=True) as session:
+        # Search for specific term
+        res_search = session.client.get("/sales/mail-operations?q=schedule")
+        assert res_search.status_code == 200
+        assert "Project Beta: Reply and Schedule Call" in res_search.text
+        assert "Project Alpha: Initial Inquiry" not in res_search.text
 
-    # Search for specific term
-    res_search = client.get("/sales/mail-operations?q=schedule")
-    assert res_search.status_code == 200
-    assert "Project Beta: Reply and Schedule Call" in res_search.text
-    assert "Project Alpha: Initial Inquiry" not in res_search.text
-
-    # Search for nonexistent term
-    res_none = client.get("/sales/mail-operations?q=nonexistentkeyword123")
-    assert res_none.status_code == 200
-    assert "No messages found." in res_none.text
+        # Search for nonexistent term
+        res_none = session.client.get("/sales/mail-operations?q=nonexistentkeyword123")
+        assert res_none.status_code == 200
+        assert "No messages found." in res_none.text
 
 
 def test_05_verifiable_thread_grouping(disposable_mail_ops_env):
     """
     5. Thread view accurately groups parent and reply based strictly on Message-ID & In-Reply-To evidence.
     """
-    from backend.main import app
-    client = TestClient(app)
-    client.cookies.set("sales_session", disposable_mail_ops_env["session_token"])
+    with open_authenticated_test_client(disposable_mail_ops_env["db_path"], role="operator", login=True) as session:
+        # Select child message
+        res = session.client.get("/sales/mail-operations?message_id=msg_com_sent_2")
+        assert res.status_code == 200
+        html = res.text
 
-    # Select child message
-    res = client.get("/sales/mail-operations?message_id=msg_com_sent_2")
-    assert res.status_code == 200
-    html = res.text
-
-    assert "Related Thread Evidence" in html
-    assert "msg_com_inbox_1" in html
-    assert "msg_com_sent_2" in html
-    assert "Grouped strictly via verifiable RFC Message-ID" in html
+        assert "Related Thread Evidence" in html
+        assert "msg_com_inbox_1" in html
+        assert "msg_com_sent_2" in html
+        assert "Grouped strictly via verifiable RFC Message-ID" in html
 
 
 def test_06_html_sanitizer_security():
@@ -329,24 +318,18 @@ def test_07_crm_matching_proposal_inspection_without_mutation(disposable_mail_op
     """
     7. Displays CRM matching proposal with evidence summary and candidate link without mutating any records.
     """
-    from backend.main import app
-    client = TestClient(app)
-    client.cookies.set("sales_session", disposable_mail_ops_env["session_token"])
+    with open_authenticated_test_client(disposable_mail_ops_env["db_path"], role="operator", login=True) as session:
+        res = session.client.get("/sales/mail-operations?message_id=msg_com_inbox_1")
+        assert res.status_code == 200
+        html = res.text
 
-    res = client.get("/sales/mail-operations?message_id=msg_com_inbox_1")
-    assert res.status_code == 200
-    html = res.text
+        assert "CRM Match Proposal (Read-Only)" in html
+        assert "cand:domain:client.com" in html
+        assert "cont_partner_01" in html
+        assert "Verified contact match for partner@client.com" in html
+        assert "VERIFIED" in html
 
-    assert "CRM Match Proposal (Read-Only)" in html
-    assert "cand:domain:client.com" in html
-    assert "cont_partner_01" in html
-    assert "Verified contact match for partner@client.com" in html
-    assert "VERIFIED" in html
-
-    # Confirm that candidate_companies or leads table has 0 mutations
-    with sqlite3.connect(disposable_mail_ops_env["db_path"]) as conn:
-        tables = conn.execute("SELECT name FROM sqlite_master WHERE type='table';").fetchall()
-        table_names = [t[0] for t in tables]
-        # Foreign key integrity check
-        fkv = conn.execute("PRAGMA foreign_key_check;").fetchall()
-        assert len(fkv) == 0
+        # Confirm that candidate_companies or leads table has 0 mutations
+        with sqlite3.connect(disposable_mail_ops_env["db_path"]) as conn:
+            fkv = conn.execute("PRAGMA foreign_key_check;").fetchall()
+            assert len(fkv) == 0
