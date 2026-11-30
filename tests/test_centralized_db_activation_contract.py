@@ -9,6 +9,7 @@ Never accesses operational databases, credential stores, or live providers.
 
 from __future__ import annotations
 
+import ast
 import inspect
 import os
 import sqlite3
@@ -446,16 +447,35 @@ def test_resolution_performs_no_sqlite_or_filesystem_writes_and_preserves_legacy
     assert inspect.signature(resolve_backend_db_path).parameters["mode"].default is BackendDbMode.LEGACY_P1
     assert inspect.signature(resolve_discovery_db_path).parameters["mode"].default is DiscoveryDbMode.LEGACY_P3
 
-    # Verify remaining unmigrated consumers have not switched to CENTRALIZED_OPERATIONAL
-    unmigrated_consumers = [
+    # Verify via AST that no migrated consumer sets CENTRALIZED_OPERATIONAL as a default parameter
+    # and no unauthorized persistent activation env flag exists in production consumers.
+    consumer_modules = [
         _DEFAULT_REPO_ROOT / "sales_engine" / "discovery_v2" / "source_registry.py",
         _DEFAULT_REPO_ROOT / "sales_engine" / "discovery_v2" / "bridges.py",
         _DEFAULT_REPO_ROOT / "sales_engine" / "candidates" / "backup_engine.py",
         _DEFAULT_REPO_ROOT / "sales_engine" / "candidates" / "classifier.py",
+        _DEFAULT_REPO_ROOT / "scripts" / "backup_manager.py",
+        _DEFAULT_REPO_ROOT / "scripts" / "run_mailbox_pilot.py",
+        _DEFAULT_REPO_ROOT / "scripts" / "run_outbound_pilot.py",
+        _DEFAULT_REPO_ROOT / "scripts" / "migrate_outbound_queue.py",
+        _DEFAULT_REPO_ROOT / "scripts" / "setup_operators.py",
+        _DEFAULT_REPO_ROOT / "backend" / "sales_ui" / "router.py",
     ]
-    for path in unmigrated_consumers:
+    for path in consumer_modules:
         text = path.read_text(encoding="utf-8")
-        assert "CENTRALIZED_OPERATIONAL" not in text, f"Unexpected consumer switch in {path}"
+        assert "SALESAI_DB_RESOLUTION_MODE" not in text, f"Unauthorized activation flag in {path}"
+        assert "CENTRALIZED_DB_ENABLED" not in text, f"Unauthorized activation flag in {path}"
+        tree = ast.parse(text, filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                all_defaults = list(node.args.defaults) + [
+                    d for d in node.args.kw_defaults if d is not None
+                ]
+                for default_node in all_defaults:
+                    default_src = ast.unparse(default_node)
+                    assert "CENTRALIZED_OPERATIONAL" not in default_src, (
+                        f"Function {node.name} in {path} defaults to CENTRALIZED_OPERATIONAL"
+                    )
 
 
 def test_db_final_b2a_discovery_defaults_remain_legacy_and_opt_in_only() -> None:
@@ -931,3 +951,36 @@ def test_db_final_b4a_operational_cli_defaults_remain_legacy_and_opt_in_only() -
         txt = (_DEFAULT_REPO_ROOT / rel_path).read_text(encoding="utf-8")
         assert "SALESAI_DB_RESOLUTION_MODE" not in txt
         assert "CENTRALIZED_DB_ENABLED" not in txt
+
+
+def test_db_final_b4b_remaining_consumers_defaults_remain_legacy_and_no_http_exposure() -> None:
+    """Backup, Classifier, and Mail-Ops retain legacy defaults and expose no HTTP DB parameters."""
+    import backend.sales_ui.router as router_mod
+    from sales_engine.candidates import backup_engine, classifier
+    from scripts import backup_manager
+
+    assert inspect.signature(backup_engine.resolve_configured_db_path).parameters["db_mode"].default is None
+    assert inspect.signature(backup_engine.create_sqlite_online_backup).parameters["db_mode"].default is None
+    assert inspect.signature(backup_manager.cmd_backup).parameters["db_mode"].default is None
+    assert inspect.signature(backup_manager.main).parameters["db_mode"].default is None
+    assert inspect.signature(classifier.get_default_suppression_bridge).parameters["db_mode"].default is None
+    assert inspect.signature(classifier.qualify_candidate).parameters["db_mode"].default is None
+    assert inspect.signature(classifier.CompanyClassifier.__init__).parameters["db_mode"].default is None
+    assert (
+        inspect.signature(router_mod._resolve_mail_ops_db_path).parameters["db_mode"].default
+        is BackendDbMode.LEGACY_P1
+    )
+    assert (
+        inspect.signature(router_mod._get_mail_ops_services).parameters["db_mode"].default
+        is BackendDbMode.LEGACY_P1
+    )
+
+    # Confirm no HTTP route on router_mod.router exposes db_path, db_mode, or protected_roots
+    forbidden_http_params = {"db_path", "db_mode", "protected_roots"}
+    for route in router_mod.router.routes:
+        endpoint = getattr(route, "endpoint", None)
+        if endpoint is None:
+            continue
+        param_names = set(inspect.signature(endpoint).parameters.keys())
+        exposed = param_names & forbidden_http_params
+        assert not exposed, f"Route {getattr(route, 'path', endpoint)} exposes internal DB params: {exposed}"

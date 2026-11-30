@@ -9726,6 +9726,87 @@ async def console_reject_recommendation(
 # ---------------------------------------------------------------------------
 # 13. MAILBOX OPERATIONS (MAIL-OPS-01A READ-ONLY DASHBOARD)
 # ---------------------------------------------------------------------------
+
+
+def _resolve_mail_ops_db_path(
+    *,
+    db_path: Optional[Union[str, os.PathLike[str]]] = None,
+    db_mode: BackendDbMode = BackendDbMode.LEGACY_P1,
+    protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+) -> str:
+    """
+    Internal database-resolution boundary for direct Mail-Ops routes.
+    Preserves LEGACY_P1 by default while allowing trusted internal callers
+    (and future coordinated runtime composition in DB-FINAL-B5) to supply
+    explicit centralized BackendDbMode and protected_roots configuration.
+    Never exposed through HTTP parameters.
+    """
+    if not isinstance(db_mode, BackendDbMode):
+        raise TypeError(f"db_mode must be a BackendDbMode, not {type(db_mode).__name__}")
+
+    centralized_modes = (
+        BackendDbMode.CENTRALIZED_OPERATIONAL,
+        BackendDbMode.CENTRALIZED_STRICT,
+        BackendDbMode.CENTRALIZED_LEGACY,
+    )
+    if db_mode not in centralized_modes and db_mode is not BackendDbMode.LEGACY_P1:
+        raise ValueError(
+            f"Unsupported db_mode {db_mode!r} for Mail-Ops database resolution; "
+            "use LEGACY_P1 or a centralized BackendDbMode."
+        )
+    if db_path is not None and db_mode not in centralized_modes:
+        raise ValueError(
+            "Explicit db_path in Mail-Ops database resolution requires a centralized db_mode "
+            "(CENTRALIZED_OPERATIONAL, CENTRALIZED_STRICT, or CENTRALIZED_LEGACY)."
+        )
+    if db_mode in centralized_modes:
+        return resolve_backend_db_path(
+            db_path,
+            mode=db_mode,
+            allow_memory=False,
+            protected_roots=protected_roots,
+        )
+    return resolve_backend_db_path(
+        mode=BackendDbMode.LEGACY_P1,
+        protected_roots=protected_roots,
+    )
+
+
+def _get_mail_ops_services(
+    *,
+    db_path: Optional[Union[str, os.PathLike[str]]] = None,
+    db_mode: BackendDbMode = BackendDbMode.LEGACY_P1,
+    protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+    include_queue_store: bool = False,
+    include_reconciliation: bool = False,
+) -> Dict[str, Any]:
+    """
+    Internal service-injection boundary for direct Mail-Ops routes.
+    Validates one database path before instantiating downstream repositories,
+    preserving auto_migrate=False on MailboxRepository and auto_apply_schema=False
+    on OutboundQueueStore.
+    """
+    resolved_db = _resolve_mail_ops_db_path(
+        db_path=db_path,
+        db_mode=db_mode,
+        protected_roots=protected_roots,
+    )
+    services: Dict[str, Any] = {"db_path": resolved_db}
+    if include_reconciliation:
+        from sales_engine.sending.sent_reconciliation import SentReconciliationService
+
+        services["reconciliation_svc"] = SentReconciliationService(db_path=resolved_db)
+    else:
+        from sales_engine.inbox.mailbox_repository import MailboxRepository
+
+        services["repo"] = MailboxRepository(db_path=resolved_db)
+        if include_queue_store:
+            from sales_engine.sending.outbound_queue_store import OutboundQueueStore
+
+            services["queue_store"] = OutboundQueueStore(db_path=resolved_db, auto_apply_schema=False)
+    return services
+
+
 @router.get("/mail-operations", response_class=HTMLResponse)
 async def mail_operations_view(
     request: Request,
@@ -9742,14 +9823,14 @@ async def mail_operations_view(
     Browses primary sales mailboxes (info@pybim.com, info@pybim.it), server folder checkpoints,
     staged message headers, review status filtering, and evidence-based CRM matching proposals.
     """
-    from sales_engine.inbox.mailbox_repository import MailboxRepository
     from sales_engine.inbox.models import MailboxDraftRecord
     from sales_engine.inbox.html_sanitizer import sanitize_email_html
     from sales_engine.inbox.scheduled_sync import ScheduledSyncRunner
     import math
 
-    db_path = resolve_backend_db_path(mode=BackendDbMode.LEGACY_P1)
-    repo = MailboxRepository(db_path=db_path)
+    mail_ops = _get_mail_ops_services()
+    db_path = mail_ops["db_path"]
+    repo = mail_ops["repo"]
 
     # Authorized primary sales accounts
     primary_account_ids = ["acc_info_com", "acc_info_it"]
@@ -9951,7 +10032,7 @@ async def api_candidates_search(
     Search candidate companies for operator mailbox reconciliation.
     Matches candidate_id, company_name, or company_domain.
     """
-    db_path = resolve_backend_db_path(mode=BackendDbMode.LEGACY_P1)
+    db_path = _resolve_mail_ops_db_path()
     clean_q = (q or "").strip().lower()
     results = []
 
@@ -10009,7 +10090,7 @@ async def api_candidate_contacts(
     Retrieve registered contacts for a candidate company.
     Enforces real CRM contacts to prevent cross-company contamination.
     """
-    db_path = resolve_backend_db_path(mode=BackendDbMode.LEGACY_P1)
+    db_path = _resolve_mail_ops_db_path()
     results = []
 
     with sqlite3.connect(str(db_path), timeout=15.0) as conn:
@@ -10064,10 +10145,9 @@ async def mail_operations_reconcile_action(
     Records immutable audit trail in mailbox_reconciliation_audit.
     Zero mutations to core CRM tables.
     """
-    from sales_engine.inbox.mailbox_repository import MailboxRepository
-
-    db_path = resolve_backend_db_path(mode=BackendDbMode.LEGACY_P1)
-    repo = MailboxRepository(db_path=db_path)
+    mail_ops = _get_mail_ops_services()
+    db_path = mail_ops["db_path"]
+    repo = mail_ops["repo"]
 
     # 1. Verify message exists and belongs to primary sales mailboxes
     msg = repo.get_message(message_id)
@@ -10152,11 +10232,11 @@ async def mail_operations_sync_now_action(
     Operator-triggered manual synchronization for primary sales mailboxes.
     Uses concurrency lock and safe live connector.
     """
-    from sales_engine.inbox.mailbox_repository import MailboxRepository
     from sales_engine.inbox.scheduled_sync import ScheduledSyncRunner
 
-    db_path = resolve_backend_db_path(mode=BackendDbMode.LEGACY_P1)
-    repo = MailboxRepository(db_path=db_path)
+    mail_ops = _get_mail_ops_services()
+    db_path = mail_ops["db_path"]
+    repo = mail_ops["repo"]
     runner = ScheduledSyncRunner(mailbox_repo=repo)
 
     result = runner.execute_scheduled_sync(is_manual_sync_now=True)
@@ -10213,12 +10293,12 @@ async def compose_email_view(
     Renders the Integrated Email Composer UI (MAIL-COMPOSE-01A).
     Supports new draft creation, editing existing drafts, and prefilling from validated CRM entities.
     """
-    from sales_engine.inbox.mailbox_repository import MailboxRepository
     from sales_engine.inbox.signatures import get_default_signature
     from sales_engine.inbox.html_sanitizer import sanitize_email_html
 
-    db_path = resolve_backend_db_path(mode=BackendDbMode.LEGACY_P1)
-    repo = MailboxRepository(db_path=db_path)
+    mail_ops = _get_mail_ops_services()
+    db_path = mail_ops["db_path"]
+    repo = mail_ops["repo"]
 
     # Authorized sender accounts - Unified pyBIM Sender Branding
     authorized_senders = [
@@ -10371,12 +10451,12 @@ async def compose_email_save_action(
     Saves or updates a persistent email draft.
     Enforces sender account restrictions, recipient email validation, and optimistic concurrency.
     """
-    from sales_engine.inbox.mailbox_repository import MailboxRepository
     from sales_engine.inbox.models import MailboxDraftRecord
     from sales_engine.inbox.html_sanitizer import sanitize_email_html
 
-    db_path = resolve_backend_db_path(mode=BackendDbMode.LEGACY_P1)
-    repo = MailboxRepository(db_path=db_path)
+    mail_ops = _get_mail_ops_services()
+    db_path = mail_ops["db_path"]
+    repo = mail_ops["repo"]
 
     # 1. Validate authorized sender
     account_mapping = {
@@ -10496,10 +10576,9 @@ async def compose_email_duplicate_action(
     user: OperatorUser = Depends(require_authenticated_operator),
 ):
     """Duplicates an existing draft."""
-    from sales_engine.inbox.mailbox_repository import MailboxRepository
-
-    db_path = resolve_backend_db_path(mode=BackendDbMode.LEGACY_P1)
-    repo = MailboxRepository(db_path=db_path)
+    mail_ops = _get_mail_ops_services()
+    db_path = mail_ops["db_path"]
+    repo = mail_ops["repo"]
 
     new_draft = repo.duplicate_draft(draft_id, operator_username=user.username)
     if not new_draft:
@@ -10519,10 +10598,9 @@ async def compose_email_discard_action(
     user: OperatorUser = Depends(require_authenticated_operator),
 ):
     """Discards a draft with explicit confirmation."""
-    from sales_engine.inbox.mailbox_repository import MailboxRepository
-
-    db_path = resolve_backend_db_path(mode=BackendDbMode.LEGACY_P1)
-    repo = MailboxRepository(db_path=db_path)
+    mail_ops = _get_mail_ops_services()
+    db_path = mail_ops["db_path"]
+    repo = mail_ops["repo"]
 
     success = repo.discard_draft(draft_id, operator_username=user.username)
     if not success:
@@ -10547,11 +10625,11 @@ async def drafts_list_view(
     """
     Renders Drafts Management view with filtering by account, status, and search.
     """
-    from sales_engine.inbox.mailbox_repository import MailboxRepository
     import math
 
-    db_path = resolve_backend_db_path(mode=BackendDbMode.LEGACY_P1)
-    repo = MailboxRepository(db_path=db_path)
+    mail_ops = _get_mail_ops_services(include_queue_store=True)
+    db_path = mail_ops["db_path"]
+    repo = mail_ops["repo"]
 
     primary_account_ids = ["acc_info_com", "acc_info_it"]
     if account in primary_account_ids:
@@ -10592,8 +10670,7 @@ async def drafts_list_view(
     )
 
     # Attach queued outbound job details if available (read-only; does not mutate schema)
-    from sales_engine.sending.outbound_queue_store import OutboundQueueStore
-    queue_store = OutboundQueueStore(db_path=db_path, auto_apply_schema=False)
+    queue_store = mail_ops["queue_store"]
     job_map = {}
     for d in raw_drafts:
         j = queue_store.get_job_by_draft_id(d.draft_id)
@@ -10712,10 +10789,9 @@ async def compose_email_schedule_action(
     Freezes immutable snapshot of draft subject, recipients, and message content.
     Zero SMTP transmission occurs.
     """
-    from sales_engine.inbox.mailbox_repository import MailboxRepository
-
-    db_path = resolve_backend_db_path(mode=BackendDbMode.LEGACY_P1)
-    repo = MailboxRepository(db_path=db_path)
+    mail_ops = _get_mail_ops_services()
+    db_path = mail_ops["db_path"]
+    repo = mail_ops["repo"]
 
     clean_draft_id = draft_id.strip()
     draft = repo.get_draft(clean_draft_id)
@@ -10805,10 +10881,9 @@ async def compose_email_cancel_schedule_action(
     Cancels the schedule of a scheduled draft, reverting its status back to 'ready_to_schedule'.
     Clears immutable content snapshot and scheduled timestamp.
     """
-    from sales_engine.inbox.mailbox_repository import MailboxRepository
-
-    db_path = resolve_backend_db_path(mode=BackendDbMode.LEGACY_P1)
-    repo = MailboxRepository(db_path=db_path)
+    mail_ops = _get_mail_ops_services()
+    db_path = mail_ops["db_path"]
+    repo = mail_ops["repo"]
 
     clean_draft_id = draft_id.strip()
     try:
@@ -10853,14 +10928,15 @@ async def mail_operations_reconcile_sent_endpoint(
     - Idempotently reconciles into Register.it INBOX.Sent folder.
     - Updates reconciliation status and displays structured outcome.
     """
-    from sales_engine.sending.sent_reconciliation import SentReconciliationService, SentReconciliationError
+    from sales_engine.sending.sent_reconciliation import SentReconciliationError
 
-    db_path = resolve_backend_db_path(mode=BackendDbMode.LEGACY_P1)
     clean_job_id = (job_id or "").strip()
     if not clean_job_id:
         raise HTTPException(status_code=400, detail="Missing required job_id.")
 
-    svc = SentReconciliationService(db_path=db_path)
+    mail_ops = _get_mail_ops_services(include_reconciliation=True)
+    db_path = mail_ops["db_path"]
+    svc = mail_ops["reconciliation_svc"]
     job = svc.queue_store.get_job(clean_job_id)
     if not job:
         raise HTTPException(status_code=404, detail=f"Outbound job '{clean_job_id}' not found.")

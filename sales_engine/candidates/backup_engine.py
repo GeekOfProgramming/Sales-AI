@@ -15,12 +15,18 @@ import logging
 import sqlite3
 import tempfile
 import uuid
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple, Union
 
-from sales_engine.db_resolver import ResolutionPolicy, resolve_database_path
+from sales_engine.db_resolver import (
+    DatabaseResolutionError,
+    ResolutionPolicy,
+    enforce_protected_roots,
+    resolve_database_path,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -47,20 +53,73 @@ class BackupResult:
         return asdict(self)
 
 
-def resolve_configured_db_path() -> Path:
+def resolve_configured_db_path(
+    source_db_path: Optional[Union[str, os.PathLike[str]]] = None,
+    *,
+    db_mode: Optional[ResolutionPolicy] = None,
+    env: Optional[Mapping[str, str]] = None,
+    protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+) -> Path:
     """
-    Resolves the authoritative database path from environment variables or defaults,
-    matching application precedence:
-    1. SALES_OUTREACH_DB
-    2. SALESAI_DB_PATH
-    3. SALESAI_CANDIDATES_DB
-    4. data/sales_outreach.db (anchored to REPO_ROOT)
+    Resolves the authoritative primary source database path without opening SQLite.
+
+    - Default legacy contract (``db_mode=None``):
+      - When ``source_db_path`` is omitted: ``ResolutionPolicy.LEGACY_COMPATIBLE``
+        P-1 precedence (``SALES_OUTREACH_DB > SALESAI_DB_PATH > SALESAI_CANDIDATES_DB >
+        data/sales_outreach.db`` anchored to ``REPO_ROOT``), ``allow_memory=False``.
+      - When ``source_db_path`` is supplied: rejects empty, whitespace-only, or
+        ``:memory:`` targets, resolves to an absolute ``Path``, and enforces
+        ``protected_roots`` if provided.
+    - Explicit centralized opt-in (``db_mode`` is a ``ResolutionPolicy``):
+      delegates directly to ``resolve_database_path(..., policy=db_mode, allow_memory=False)``.
+      Applies ONLY to primary source database selection — never to backup destinations,
+      historical backup inputs, or disposable restore targets.
     """
+    if db_mode is not None and not isinstance(db_mode, ResolutionPolicy):
+        raise TypeError(f"db_mode must be a ResolutionPolicy or None, not {type(db_mode).__name__}")
+
+    if db_mode is not None:
+        resolved = resolve_database_path(
+            source_db_path,
+            policy=db_mode,
+            env=env,
+            allow_memory=False,
+            repo_root=REPO_ROOT,
+            relative_to_repo_root=(db_mode is not ResolutionPolicy.STRICT_EXPLICIT),
+            protected_roots=protected_roots,
+        )
+        return Path(resolved)
+
+    if source_db_path is not None:
+        if isinstance(source_db_path, (bytes, bytearray)):
+            raise TypeError(
+                f"source_db_path must be str or PathLike[str], not {type(source_db_path).__name__}"
+            )
+        raw_source = os.fspath(source_db_path)
+        if not isinstance(raw_source, str) or not raw_source or not raw_source.strip():
+            raise DatabaseResolutionError(
+                "Backup source_db_path cannot be empty or whitespace-only."
+            )
+        if raw_source.strip().lower() == ":memory:":
+            raise DatabaseResolutionError(
+                "Backup source_db_path cannot be ':memory:'."
+            )
+        resolved_source = Path(raw_source).resolve()
+        if protected_roots is not None:
+            enforce_protected_roots(
+                resolved_source,
+                protected_roots=protected_roots,
+                label="source_db_path",
+            )
+        return resolved_source
+
     resolved = resolve_database_path(
         policy=ResolutionPolicy.LEGACY_COMPATIBLE,
+        env=env,
         allow_memory=False,
         repo_root=REPO_ROOT,
         relative_to_repo_root=True,
+        protected_roots=protected_roots,
     )
     return Path(resolved)
 
@@ -80,6 +139,11 @@ def compute_streaming_sha256(file_path: Union[str, Path], chunk_size: int = 1024
     return hasher.hexdigest()
 
 
+def _to_readonly_sqlite_uri(path: Union[str, Path]) -> str:
+    """Build a percent-encoded SQLite read-only file URI safe for spaces, '#', and '%'."""
+    return f"{Path(path).resolve().as_uri()}?mode=ro"
+
+
 def generate_collision_resistant_backup_filename(source_db_path: Path, prefix: str = "") -> str:
     """
     Generates collision-resistant filename formatted as:
@@ -95,12 +159,20 @@ def create_sqlite_online_backup(
     source_db_path: Optional[Union[str, Path]] = None,
     dest_dir: Optional[Union[str, Path]] = None,
     mode: str = "manual",  # "manual" or "automatic"
+    *,
+    db_mode: Optional[ResolutionPolicy] = None,
+    protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
 ) -> BackupResult:
     """
     Executes a safe online SQLite backup using sqlite3.backup() API from a read-only source.
     Validates integrity and foreign keys. Fails safely on errors. Never overwrites.
+    Source database validation completes before directory creation or SQLite access.
     """
-    src_path = Path(source_db_path).resolve() if source_db_path else resolve_configured_db_path()
+    src_path = resolve_configured_db_path(
+        source_db_path=source_db_path,
+        db_mode=db_mode,
+        protected_roots=protected_roots,
+    )
     
     if not src_path.exists():
         err = f"Source database file does not exist: {src_path}"
@@ -126,6 +198,13 @@ def create_sqlite_online_backup(
             destination_dir = DEFAULT_AUTOMATIC_BACKUP_DIR.resolve()
         else:
             destination_dir = DEFAULT_MANUAL_BACKUP_DIR.resolve()
+
+    if protected_roots is not None:
+        enforce_protected_roots(
+            destination_dir,
+            protected_roots=protected_roots,
+            label="dest_dir",
+        )
 
     try:
         destination_dir.mkdir(parents=True, exist_ok=True)
@@ -172,7 +251,7 @@ def create_sqlite_online_backup(
 
     try:
         # Use URI mode=ro to ensure source is never modified during backup
-        src_uri = f"file:{src_path.as_posix()}?mode=ro"
+        src_uri = _to_readonly_sqlite_uri(src_path)
         src_conn = sqlite3.connect(src_uri, uri=True, timeout=30.0)
         dest_conn = sqlite3.connect(str(temp_dest_path), timeout=60.0)
 
@@ -270,7 +349,7 @@ def verify_sqlite_backup_integrity(backup_path: Union[str, Path]) -> Tuple[str, 
         return "FILE_NOT_FOUND", []
 
     try:
-        conn = sqlite3.connect(f"file:{p.as_posix()}?mode=ro", uri=True, timeout=30.0)
+        conn = sqlite3.connect(_to_readonly_sqlite_uri(p), uri=True, timeout=30.0)
         try:
             cur = conn.cursor()
             # 1. Full integrity check
@@ -300,7 +379,7 @@ def get_table_counts(db_path: Union[str, Path], tables: Optional[List[str]] = No
     Queries row counts for specified or all sqlite_master tables in read-only mode.
     """
     p = Path(db_path)
-    conn = sqlite3.connect(f"file:{p.as_posix()}?mode=ro", uri=True, timeout=30.0)
+    conn = sqlite3.connect(_to_readonly_sqlite_uri(p), uri=True, timeout=30.0)
     counts: Dict[str, int] = {}
     try:
         cur = conn.cursor()
@@ -356,7 +435,7 @@ def verify_restore_in_disposable_clone(
         disposable_db = Path(tmp_dir) / f"restored_{b_path.name}"
 
         # Copy/restore into disposable location
-        src_conn = sqlite3.connect(f"file:{b_path.as_posix()}?mode=ro", uri=True)
+        src_conn = sqlite3.connect(_to_readonly_sqlite_uri(b_path), uri=True)
         dest_conn = sqlite3.connect(str(disposable_db))
         try:
             src_conn.backup(dest_conn)

@@ -16,13 +16,16 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Optional, Union
 
 # Ensure repository root is in sys.path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from sales_engine.db_resolver import ResolutionPolicy
 from sales_engine.candidates.backup_engine import (
     resolve_configured_db_path,
     create_sqlite_online_backup,
@@ -43,9 +46,23 @@ def format_bytes(num_bytes: int) -> str:
     return f"{num_bytes:.2f} TB"
 
 
-def cmd_backup(mode: str, dest_dir: Path | None = None, json_output: bool = False) -> int:
+def cmd_backup(
+    mode: str,
+    dest_dir: Path | None = None,
+    json_output: bool = False,
+    *,
+    source_db_path: Optional[Union[str, os.PathLike[str]]] = None,
+    db_mode: Optional[ResolutionPolicy] = None,
+    protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+) -> int:
     """Executes SQLite online backup and prints clear operator summary."""
-    result = create_sqlite_online_backup(mode=mode, dest_dir=dest_dir)
+    result = create_sqlite_online_backup(
+        source_db_path=source_db_path,
+        mode=mode,
+        dest_dir=dest_dir,
+        db_mode=db_mode,
+        protected_roots=protected_roots,
+    )
     
     if json_output:
         print(json.dumps(result.to_dict(), indent=2))
@@ -173,7 +190,13 @@ def cmd_schedule_task(action: str) -> int:
     return 0
 
 
-def main():
+def main(
+    argv: Optional[Sequence[str]] = None,
+    *,
+    source_db_path: Optional[Union[str, os.PathLike[str]]] = None,
+    db_mode: Optional[ResolutionPolicy] = None,
+    protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+):
     parser = argparse.ArgumentParser(description="Sales-AI Automated SQLite Backup and Restore Utility")
     subparsers = parser.add_subparsers(dest="subcommand", help="Subcommand to execute")
 
@@ -206,21 +229,26 @@ def main():
     parser.add_argument("--dest", type=Path, default=None, help="Destination directory")
     parser.add_argument("--json", action="store_true", help="Output JSON result")
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    backup_kwargs = {
+        "source_db_path": source_db_path,
+        "db_mode": db_mode,
+        "protected_roots": protected_roots,
+    }
 
     if args.subcommand == "manual":
-        sys.exit(cmd_backup(mode="manual", dest_dir=args.dest, json_output=args.json))
+        sys.exit(cmd_backup(mode="manual", dest_dir=args.dest, json_output=args.json, **backup_kwargs))
     elif args.subcommand == "automatic":
-        sys.exit(cmd_backup(mode="automatic", dest_dir=args.dest, json_output=args.json))
+        sys.exit(cmd_backup(mode="automatic", dest_dir=args.dest, json_output=args.json, **backup_kwargs))
     elif args.subcommand == "backup":
-        sys.exit(cmd_backup(mode=args.mode, dest_dir=args.dest, json_output=args.json))
+        sys.exit(cmd_backup(mode=args.mode, dest_dir=args.dest, json_output=args.json, **backup_kwargs))
     elif args.subcommand == "verify-restore":
         sys.exit(cmd_verify_restore(backup_path=args.backup, json_output=args.json))
     elif args.subcommand == "schedule-task":
         sys.exit(cmd_schedule_task(action=args.action))
     else:
         # Default behavior: run backup with provided flags
-        sys.exit(cmd_backup(mode=args.mode, dest_dir=args.dest, json_output=args.json))
+        sys.exit(cmd_backup(mode=args.mode, dest_dir=args.dest, json_output=args.json, **backup_kwargs))
 
 
 if __name__ == "__main__":

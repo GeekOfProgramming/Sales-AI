@@ -288,6 +288,10 @@ class Phase8GroundingBridge:
 # ---------------------------------------------------------------------------
 # Phase 9 Suppression Authority Bridge
 # ---------------------------------------------------------------------------
+class SuppressionLookupError(RuntimeError):
+    """Raised when an authoritative suppression lookup cannot be safely verified."""
+
+
 class Phase9AuthorityBridge:
     """
     Authoritatively checks Phase 9 suppression store and enforces zero-send invariant.
@@ -314,6 +318,8 @@ class Phase9AuthorityBridge:
             raise TypeError(f"db_mode must be a DiscoveryDbMode or None, not {type(db_mode).__name__}")
 
         self.suppression_store = suppression_store
+        self._db_mode = db_mode
+        self._is_centralized = bool(db_mode is not None and db_mode is not DiscoveryDbMode.LEGACY_P3)
 
         if db_mode is not None and db_mode is not DiscoveryDbMode.LEGACY_P3:
             if suppression_store is not None:
@@ -460,21 +466,39 @@ class Phase9AuthorityBridge:
                         "for protected_roots validation."
                     )
 
-    def _get_db_conn(self) -> Optional[sqlite3.Connection]:
+    def _open_db_conn(self) -> Tuple[Optional[sqlite3.Connection], bool]:
         if hasattr(self.suppression_store, "store") and hasattr(self.suppression_store.store, "_get_connection"):
-            return self.suppression_store.store._get_connection()
+            return self.suppression_store.store._get_connection(), False
         elif hasattr(self.suppression_store, "_get_connection"):
-            return self.suppression_store._get_connection()
+            return self.suppression_store._get_connection(), False
         elif self.db_path and Path(self.db_path).exists():
             conn = sqlite3.connect(self.db_path)
             conn.row_factory = sqlite3.Row
-            return conn
-        return None
+            return conn, True
+        return None, False
+
+    def _get_db_conn(self) -> Optional[sqlite3.Connection]:
+        conn, _ = self._open_db_conn()
+        return conn
+
+    def _inspect_suppression_columns(self, cur: sqlite3.Cursor) -> Optional[Set[str]]:
+        has_table = cur.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='suppression_list' LIMIT 1"
+        ).fetchone()
+        if not has_table:
+            if self._is_centralized:
+                raise SuppressionLookupError(
+                    f"Authoritative table 'suppression_list' is missing in database '{self.db_path}'."
+                )
+            return None
+        return {row[1] for row in cur.execute("PRAGMA table_info(suppression_list)").fetchall()}
 
     def is_domain_suppressed(self, domain: Optional[str]) -> bool:
         """
         Checks explicit domain-level suppression ONLY.
         Does NOT suppress a domain based on single email addresses on that domain.
+        Supports both the current ReviewStore schema (company_domain) and
+        historical schema variants (scope/value) without mutating or creating tables.
         """
         if not domain:
             return False
@@ -483,18 +507,68 @@ class Phase9AuthorityBridge:
             return False
 
         # 1. Direct DB check against real Phase 9 suppression_list table
-        conn = self._get_db_conn()
-        if conn:
+        conn: Optional[sqlite3.Connection] = None
+        owns_conn = False
+        try:
+            conn, owns_conn = self._open_db_conn()
+        except Exception as exc:
+            if self._is_centralized:
+                raise SuppressionLookupError(
+                    f"Failed to open suppression database '{self.db_path}': {exc}"
+                ) from exc
+            logger.warning("Phase9AuthorityBridge failed to open DB '%s': %s", self.db_path, exc)
+
+        if conn is not None:
             try:
                 cur = conn.cursor()
-                r = cur.execute(
-                    "SELECT 1 FROM suppression_list WHERE (company_domain IS NOT NULL AND LOWER(company_domain) = ?) OR (scope = 'domain' AND LOWER(value) = ?) LIMIT 1",
-                    (clean_domain, clean_domain)
-                ).fetchone()
-                if r:
-                    return True
-            except Exception:
-                pass
+                cols = self._inspect_suppression_columns(cur)
+                if cols is not None:
+                    has_domain = "company_domain" in cols
+                    has_scope = "scope" in cols and "value" in cols
+                    if has_domain and has_scope:
+                        r = cur.execute(
+                            "SELECT 1 FROM suppression_list WHERE "
+                            "(company_domain IS NOT NULL AND LOWER(company_domain) = ?) "
+                            "OR (scope = 'domain' AND LOWER(value) = ?) LIMIT 1",
+                            (clean_domain, clean_domain),
+                        ).fetchone()
+                    elif has_domain:
+                        r = cur.execute(
+                            "SELECT 1 FROM suppression_list WHERE "
+                            "company_domain IS NOT NULL AND LOWER(company_domain) = ? LIMIT 1",
+                            (clean_domain,),
+                        ).fetchone()
+                    elif has_scope:
+                        r = cur.execute(
+                            "SELECT 1 FROM suppression_list WHERE "
+                            "scope = 'domain' AND LOWER(value) = ? LIMIT 1",
+                            (clean_domain,),
+                        ).fetchone()
+                    else:
+                        if self._is_centralized:
+                            raise SuppressionLookupError(
+                                "Incompatible 'suppression_list' schema: expected 'company_domain' "
+                                f"or ('scope', 'value') columns, found {sorted(cols)}."
+                            )
+                        logger.warning(
+                            "Incompatible suppression_list schema in '%s' (columns=%s)",
+                            self.db_path,
+                            sorted(cols),
+                        )
+                        r = None
+                    if r:
+                        return True
+            except SuppressionLookupError:
+                raise
+            except Exception as exc:
+                if self._is_centralized:
+                    raise SuppressionLookupError(
+                        f"Domain suppression lookup failed for '{clean_domain}' in '{self.db_path}': {exc}"
+                    ) from exc
+                logger.warning("Phase9AuthorityBridge domain SQL lookup error: %s", exc)
+            finally:
+                if owns_conn:
+                    conn.close()
 
         # 2. Store method if available
         if self.suppression_store:
@@ -502,8 +576,11 @@ class Phase9AuthorityBridge:
                 try:
                     if self.suppression_store.is_domain_suppressed(clean_domain):
                         return True
-                except Exception:
-                    pass
+                except Exception as exc:
+                    if self._is_centralized:
+                        raise SuppressionLookupError(
+                            f"Injected suppression_store.is_domain_suppressed failed: {exc}"
+                        ) from exc
             # list_suppressed check
             if hasattr(self.suppression_store, "list_suppressed"):
                 try:
@@ -515,13 +592,18 @@ class Phase9AuthorityBridge:
                             return True
                         if scope == "domain" and val and val.lower() == clean_domain:
                             return True
-                except Exception:
-                    pass
+                except Exception as exc:
+                    if self._is_centralized:
+                        raise SuppressionLookupError(
+                            f"Injected suppression_store.list_suppressed failed: {exc}"
+                        ) from exc
         return False
 
     def is_email_suppressed(self, email: Optional[str]) -> bool:
         """
         Checks if an email is suppressed (either directly or via its domain).
+        Supports both the current ReviewStore schema (email) and historical
+        schema variants (scope/value) without mutating or creating tables.
         """
         if not email:
             return False
@@ -536,18 +618,68 @@ class Phase9AuthorityBridge:
                 return True
 
         # Check exact email in database
-        conn = self._get_db_conn()
-        if conn:
+        conn: Optional[sqlite3.Connection] = None
+        owns_conn = False
+        try:
+            conn, owns_conn = self._open_db_conn()
+        except Exception as exc:
+            if self._is_centralized:
+                raise SuppressionLookupError(
+                    f"Failed to open suppression database '{self.db_path}': {exc}"
+                ) from exc
+            logger.warning("Phase9AuthorityBridge failed to open DB '%s': %s", self.db_path, exc)
+
+        if conn is not None:
             try:
                 cur = conn.cursor()
-                r = cur.execute(
-                    "SELECT 1 FROM suppression_list WHERE LOWER(email) = ? OR (scope = 'email' AND LOWER(value) = ?) LIMIT 1",
-                    (clean_email, clean_email)
-                ).fetchone()
-                if r:
-                    return True
-            except Exception:
-                pass
+                cols = self._inspect_suppression_columns(cur)
+                if cols is not None:
+                    has_email = "email" in cols
+                    has_scope = "scope" in cols and "value" in cols
+                    if has_email and has_scope:
+                        r = cur.execute(
+                            "SELECT 1 FROM suppression_list WHERE "
+                            "(email IS NOT NULL AND LOWER(email) = ?) "
+                            "OR (scope = 'email' AND LOWER(value) = ?) LIMIT 1",
+                            (clean_email, clean_email),
+                        ).fetchone()
+                    elif has_email:
+                        r = cur.execute(
+                            "SELECT 1 FROM suppression_list WHERE "
+                            "email IS NOT NULL AND LOWER(email) = ? LIMIT 1",
+                            (clean_email,),
+                        ).fetchone()
+                    elif has_scope:
+                        r = cur.execute(
+                            "SELECT 1 FROM suppression_list WHERE "
+                            "scope = 'email' AND LOWER(value) = ? LIMIT 1",
+                            (clean_email,),
+                        ).fetchone()
+                    else:
+                        if self._is_centralized:
+                            raise SuppressionLookupError(
+                                "Incompatible 'suppression_list' schema: expected 'email' "
+                                f"or ('scope', 'value') columns, found {sorted(cols)}."
+                            )
+                        logger.warning(
+                            "Incompatible suppression_list schema in '%s' (columns=%s)",
+                            self.db_path,
+                            sorted(cols),
+                        )
+                        r = None
+                    if r:
+                        return True
+            except SuppressionLookupError:
+                raise
+            except Exception as exc:
+                if self._is_centralized:
+                    raise SuppressionLookupError(
+                        f"Email suppression lookup failed for '{clean_email}' in '{self.db_path}': {exc}"
+                    ) from exc
+                logger.warning("Phase9AuthorityBridge email SQL lookup error: %s", exc)
+            finally:
+                if owns_conn:
+                    conn.close()
 
         if self.suppression_store:
             if hasattr(self.suppression_store, "is_suppressed"):
@@ -556,6 +688,11 @@ class Phase9AuthorityBridge:
                         return True
                 except TypeError:
                     pass
+                except Exception as exc:
+                    if self._is_centralized:
+                        raise SuppressionLookupError(
+                            f"Injected suppression_store.is_suppressed failed: {exc}"
+                        ) from exc
             if hasattr(self.suppression_store, "list_suppressed"):
                 try:
                     for entry in self.suppression_store.list_suppressed():
@@ -566,8 +703,11 @@ class Phase9AuthorityBridge:
                             return True
                         if scope == "email" and val and val.lower() == clean_email:
                             return True
-                except Exception:
-                    pass
+                except Exception as exc:
+                    if self._is_centralized:
+                        raise SuppressionLookupError(
+                            f"Injected suppression_store.list_suppressed failed: {exc}"
+                        ) from exc
         return False
 
     def is_suppressed(self, email: Optional[str] = None, domain: Optional[str] = None, company_domain: Optional[str] = None) -> bool:

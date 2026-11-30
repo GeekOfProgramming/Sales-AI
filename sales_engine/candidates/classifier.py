@@ -9,9 +9,12 @@ Enforces:
 - Active-conversation & suppression guards
 """
 
+import os
 import re
-from typing import List, Tuple, Dict, Any, Optional
+from collections.abc import Sequence
+from typing import List, Tuple, Dict, Any, Optional, Union
 
+from sales_engine.db_resolver import ResolutionPolicy
 from sales_engine.candidates.models import (
     CandidateCompany,
     CompanyTier,
@@ -24,9 +27,54 @@ from sales_engine.candidates.models import (
 )
 
 
-def get_default_suppression_bridge() -> Optional[Any]:
+def _resolve_classifier_discovery_mode(
+    db_mode: Optional[Union[ResolutionPolicy, Any]],
+) -> Optional[Any]:
+    if db_mode is None:
+        return None
+    from sales_engine.discovery_v2.db_path import DiscoveryDbMode
+
+    if isinstance(db_mode, DiscoveryDbMode):
+        return db_mode
+    if isinstance(db_mode, ResolutionPolicy):
+        mapping = {
+            ResolutionPolicy.CENTRALIZED_OPERATIONAL: DiscoveryDbMode.CENTRALIZED_OPERATIONAL,
+            ResolutionPolicy.STRICT_EXPLICIT: DiscoveryDbMode.CENTRALIZED_STRICT,
+            ResolutionPolicy.LEGACY_COMPATIBLE: DiscoveryDbMode.CENTRALIZED_LEGACY,
+        }
+        if db_mode not in mapping:
+            raise ValueError(f"Unsupported ResolutionPolicy for classifier: {db_mode!r}")
+        return mapping[db_mode]
+    raise TypeError(
+        f"db_mode must be a ResolutionPolicy, DiscoveryDbMode, or None, not {type(db_mode).__name__}"
+    )
+
+
+def get_default_suppression_bridge(
+    db_path: Optional[Union[str, os.PathLike[str]]] = None,
+    *,
+    db_mode: Optional[Union[ResolutionPolicy, Any]] = None,
+    protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+) -> Optional[Any]:
+    """
+    Construct the authoritative Phase 9 suppression bridge.
+
+    - Legacy default (all arguments omitted): preserves historical fallback behavior.
+    - Explicit centralized / path / protected_roots selection: fails closed on
+      validation, conflict, or protected-root errors before any SQLite access.
+    """
+    discovery_mode = _resolve_classifier_discovery_mode(db_mode)
+    if db_path is not None or discovery_mode is not None or protected_roots is not None:
+        from sales_engine.discovery_v2.bridges import Phase9AuthorityBridge
+
+        return Phase9AuthorityBridge(
+            db_path=db_path,
+            db_mode=discovery_mode,
+            protected_roots=protected_roots,
+        )
     try:
         from sales_engine.discovery_v2.bridges import Phase9AuthorityBridge
+
         return Phase9AuthorityBridge()
     except Exception:
         return None
@@ -96,14 +144,6 @@ def classify_tier(
 
     # Default fallback
     return CompanyTier.unknown, 0.0, ["Insufficient evidence to determine tier"]
-
-
-def get_default_suppression_bridge():
-    try:
-        from sales_engine.discovery_v2.bridges import Phase9AuthorityBridge
-        return Phase9AuthorityBridge()
-    except Exception:
-        return None
 
 
 def classify_bim_maturity(
@@ -297,6 +337,10 @@ def qualify_candidate(
     candidate: CandidateCompany,
     evidence: Optional[List[MarketEvidence]] = None,
     suppression_store: Optional[Any] = None,
+    *,
+    db_path: Optional[Union[str, os.PathLike[str]]] = None,
+    db_mode: Optional[Union[ResolutionPolicy, Any]] = None,
+    protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
 ) -> CandidateQualificationResult:
     """
     Core Phase 10 qualification logic respecting:
@@ -305,6 +349,27 @@ def qualify_candidate(
     - Previous outreach guard
     - Watchlist routing (High Fit + Low/Unknown Intent)
     """
+    discovery_mode = _resolve_classifier_discovery_mode(db_mode)
+    resolved_checker = suppression_store
+    if db_path is not None or discovery_mode is not None or protected_roots is not None:
+        from sales_engine.discovery_v2.bridges import Phase9AuthorityBridge
+
+        if resolved_checker is not None:
+            validated = Phase9AuthorityBridge(
+                suppression_store=resolved_checker,
+                db_path=db_path,
+                db_mode=discovery_mode,
+                protected_roots=protected_roots,
+            )
+            if not isinstance(resolved_checker, Phase9AuthorityBridge):
+                resolved_checker = validated
+        else:
+            resolved_checker = get_default_suppression_bridge(
+                db_path=db_path,
+                db_mode=discovery_mode,
+                protected_roots=protected_roots,
+            )
+
     evidence = evidence or []
 
     # 1. Classify Tier, BIM maturity, relationship, and opportunities
@@ -334,7 +399,7 @@ def qualify_candidate(
     # 2. Authority Check: Phase 9 Suppression (P10-REG-010 / P10-ADV2-001)
     cand_domain = candidate.canonical_domain or candidate.company_domain
     if cand_domain:
-        checker = suppression_store or get_default_suppression_bridge()
+        checker = resolved_checker or get_default_suppression_bridge()
         is_supp = False
         if checker:
             if hasattr(checker, "is_domain_suppressed"):
@@ -477,8 +542,44 @@ def qualify_candidate(
 class CompanyClassifier:
     """OOP interface wrapper for Phase 10 deterministic classification."""
 
-    def __init__(self, suppression_store: Optional[Any] = None):
-        self.suppression_store = suppression_store or get_default_suppression_bridge()
+    def __init__(
+        self,
+        suppression_store: Optional[Any] = None,
+        *,
+        db_path: Optional[Union[str, os.PathLike[str]]] = None,
+        db_mode: Optional[Union[ResolutionPolicy, Any]] = None,
+        protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+    ):
+        discovery_mode = _resolve_classifier_discovery_mode(db_mode)
+        if suppression_store is not None:
+            if db_path is not None or discovery_mode is not None or protected_roots is not None:
+                from sales_engine.discovery_v2.bridges import Phase9AuthorityBridge
+
+                validated = Phase9AuthorityBridge(
+                    suppression_store=suppression_store,
+                    db_path=db_path,
+                    db_mode=discovery_mode,
+                    protected_roots=protected_roots,
+                )
+                self.suppression_store = (
+                    suppression_store
+                    if isinstance(suppression_store, Phase9AuthorityBridge)
+                    else validated
+                )
+                self.db_path = validated.db_path
+            else:
+                self.suppression_store = suppression_store
+                self.db_path = getattr(suppression_store, "db_path", None)
+        elif db_path is not None or discovery_mode is not None or protected_roots is not None:
+            self.suppression_store = get_default_suppression_bridge(
+                db_path=db_path,
+                db_mode=discovery_mode,
+                protected_roots=protected_roots,
+            )
+            self.db_path = getattr(self.suppression_store, "db_path", None)
+        else:
+            self.suppression_store = get_default_suppression_bridge()
+            self.db_path = getattr(self.suppression_store, "db_path", None)
 
     def classify_tier(
         self,
