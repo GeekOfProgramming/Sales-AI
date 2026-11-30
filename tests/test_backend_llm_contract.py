@@ -109,6 +109,11 @@ def _load_backend_llm_namespace(
         "HealthResponse": HealthResponse,
         "SalesLLMTestRequest": SalesLLMTestRequest,
         "GenerateDraftsRequest": object,
+        # DB-FINAL-B5B added _initialize_app_db_runtime(app) to lifespan; unconfigured
+        # legacy test apps have db_runtime_spec=None and perform a no-op at startup.
+        # Recording MagicMock verifies startup invocation while real DB runtime setup is
+        # covered independently in tests/test_http_db_runtime_composition.py.
+        "_initialize_app_db_runtime": MagicMock(return_value=None),
     }
     mod = ast.Module(body=selected, type_ignores=[])
     ast.fix_missing_locations(mod)
@@ -173,8 +178,10 @@ def test_backend_llm_lifecycle_profiles_concurrency_and_shutdown_refresh(
 
     async def run_failing_startup() -> None:
         async with ns_boom["lifespan"](ns_boom["app"]):
+            ns_boom["_initialize_app_db_runtime"].assert_called_once_with(ns_boom["app"])
             assert ns_boom["app"].state.llm_client is None
             assert ns_boom["app"].state.sales_llm_client is None
+        assert ns_boom["app"].state.db_runtime_started is False
 
     asyncio.run(run_failing_startup())
 
@@ -208,8 +215,11 @@ def test_backend_llm_lifecycle_profiles_concurrency_and_shutdown_refresh(
         monkeypatch.setenv("SALES_LLM_MODEL", "model-v2")
         async with ns["lifespan"](fake_app):
             c2 = (fake_app.state.llm_client.host, fake_app.state.sales_llm_client.default_model)
+        assert fake_app.state.db_runtime_started is False
         assert fake_app.state.llm_client is None
         assert fake_app.state.sales_llm_client is None
+        assert ns["_initialize_app_db_runtime"].call_count == 2
+        assert all(c.args == (fake_app,) and not c.kwargs for c in ns["_initialize_app_db_runtime"].call_args_list)
         return c1, c2
 
     first_cfg, second_cfg = asyncio.run(run_two_lifecycles())
