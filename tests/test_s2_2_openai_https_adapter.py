@@ -4,6 +4,7 @@ Comprehensive deterministic offline test suite for SalesAI S2.2 OpenAI HTTPS Ada
 Uses httpx.MockTransport with zero live network calls and zero external API dependencies.
 """
 
+import asyncio
 import json
 import logging
 import sys
@@ -182,33 +183,35 @@ def test_sync_generate_success():
     assert resp.provider_request_id == "req-mock-xyz"
 
 
-@pytest.mark.asyncio
-async def test_async_generate_success():
-    expected_response = build_mock_completion(
-        content="Async generation successful.",
-        model="gpt-4o",
-        prompt_tokens=85,
-        completion_tokens=20,
-    )
+def test_async_generate_success():
+    async def _run() -> None:
+        expected_response = build_mock_completion(
+            content="Async generation successful.",
+            model="gpt-4o",
+            prompt_tokens=85,
+            completion_tokens=20,
+        )
 
-    async def async_handler(request: httpx.Request):
-        return httpx.Response(200, json=expected_response, headers={"x-request-id": "async-req-789"})
+        async def async_handler(request: httpx.Request):
+            return httpx.Response(200, json=expected_response, headers={"x-request-id": "async-req-789"})
 
-    async_transport = httpx.MockTransport(async_handler)
-    provider = OpenAIProvider(
-        api_key="sk-async-key",
-        default_model="gpt-4o",
-        async_transport=async_transport,
-    )
+        async_transport = httpx.MockTransport(async_handler)
+        provider = OpenAIProvider(
+            api_key="sk-async-key",
+            default_model="gpt-4o",
+            async_transport=async_transport,
+        )
 
-    req = LLMRequest(task_id="Q02_async", prompt="Async test prompt")
-    resp = await provider.generate_async(req)
+        req = LLMRequest(task_id="Q02_async", prompt="Async test prompt")
+        resp = await provider.generate_async(req)
 
-    assert resp.content == "Async generation successful."
-    assert resp.model == "gpt-4o"
-    assert resp.input_tokens == 85
-    assert resp.output_tokens == 20
-    assert resp.provider_request_id == "async-req-789"
+        assert resp.content == "Async generation successful."
+        assert resp.model == "gpt-4o"
+        assert resp.input_tokens == 85
+        assert resp.output_tokens == 20
+        assert resp.provider_request_id == "async-req-789"
+
+    asyncio.run(_run())
 
 
 # ---------------------------------------------------------------------------

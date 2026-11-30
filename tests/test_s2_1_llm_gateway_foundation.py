@@ -4,6 +4,7 @@ Comprehensive deterministic offline test suite for SalesAI S2.1 LLM Gateway Foun
 Zero external network calls, zero model downloads, zero GPU requirements.
 """
 
+import asyncio
 import math
 import sys
 import pytest
@@ -317,12 +318,14 @@ def test_gateway_disabled_by_default_fails_closed():
         gw.generate(req)
 
 
-@pytest.mark.asyncio
-async def test_gateway_async_disabled_by_default_fails_closed():
-    gw = LLMProviderGateway()
-    req = LLMRequest(task_id="Q01", prompt="Hello", provider="fake_one")
-    with pytest.raises(LLMNotConfiguredError, match="currently disabled"):
-        await gw.generate_async(req)
+def test_gateway_async_disabled_by_default_fails_closed():
+    async def _run() -> None:
+        gw = LLMProviderGateway()
+        req = LLMRequest(task_id="Q01", prompt="Hello", provider="fake_one")
+        with pytest.raises(LLMNotConfiguredError, match="currently disabled"):
+            await gw.generate_async(req)
+
+    asyncio.run(_run())
 
 
 def test_gateway_missing_provider_fails_closed():
@@ -363,21 +366,23 @@ def test_gateway_successful_sync_invocation():
     assert provider.call_count == 1
 
 
-@pytest.mark.asyncio
-async def test_gateway_successful_async_invocation():
-    reg = ProviderRegistry()
-    provider = OfflineFakeProvider(provider_id="async_prov")
-    reg.register(provider)
+def test_gateway_successful_async_invocation():
+    async def _run() -> None:
+        reg = ProviderRegistry()
+        provider = OfflineFakeProvider(provider_id="async_prov")
+        reg.register(provider)
 
-    config = GatewayConfig(enabled=True, default_provider="async_prov")
-    gw = LLMProviderGateway(registry=reg, config=config)
+        config = GatewayConfig(enabled=True, default_provider="async_prov")
+        gw = LLMProviderGateway(registry=reg, config=config)
 
-    req = LLMRequest(task_id="Q01_web", prompt="Analyze website")
-    resp = await gw.generate_async(req)
+        req = LLMRequest(task_id="Q01_web", prompt="Analyze website")
+        resp = await gw.generate_async(req)
 
-    assert resp.content == '{"status": "ok", "qualification": "accepted"}'
-    assert resp.provider == "async_prov"
-    assert provider.call_count == 1
+        assert resp.content == '{"status": "ok", "qualification": "accepted"}'
+        assert resp.provider == "async_prov"
+        assert provider.call_count == 1
+
+    asyncio.run(_run())
 
 
 # ---------------------------------------------------------------------------

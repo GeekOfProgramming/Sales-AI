@@ -457,26 +457,28 @@ def test_concurrency_ceiling_enforced_sync(temp_db_path, active_config, test_can
             f2.result()
 
 
-@pytest.mark.asyncio
-async def test_concurrency_ceiling_enforced_async(temp_db_path, active_config, test_candidate):
+def test_concurrency_ceiling_enforced_async(temp_db_path, active_config, test_candidate):
     """Asynchronous concurrent calls exceeding max_concurrent_requests fail fast."""
-    ledger = BudgetLedger(db_path=temp_db_path, config=active_config)
-    guard = RuntimeGuard(ledger=ledger, config=active_config)
+    async def _run() -> None:
+        ledger = BudgetLedger(db_path=temp_db_path, config=active_config)
+        guard = RuntimeGuard(ledger=ledger, config=active_config)
 
-    fake = FakeProvider(delay_seconds=0.2)
-    req1 = LLMRequest(task_id="website_extraction", prompt="Async 1", max_output_tokens=200)
-    req2 = LLMRequest(task_id="website_extraction", prompt="Async 2", max_output_tokens=200)
+        fake = FakeProvider(delay_seconds=0.2)
+        req1 = LLMRequest(task_id="website_extraction", prompt="Async 1", max_output_tokens=200)
+        req2 = LLMRequest(task_id="website_extraction", prompt="Async 2", max_output_tokens=200)
 
-    # Launch task 1 and task 2 simultaneously
-    t1 = asyncio.create_task(guard.guarded_call_async(req1, test_candidate, fake.generate_async))
-    await asyncio.sleep(0.02)
-    t2 = asyncio.create_task(guard.guarded_call_async(req2, test_candidate, fake.generate_async))
+        # Launch task 1 and task 2 simultaneously
+        t1 = asyncio.create_task(guard.guarded_call_async(req1, test_candidate, fake.generate_async))
+        await asyncio.sleep(0.02)
+        t2 = asyncio.create_task(guard.guarded_call_async(req2, test_candidate, fake.generate_async))
 
-    res1 = await t1
-    assert res1 is not None
+        res1 = await t1
+        assert res1 is not None
 
-    with pytest.raises(LLMConcurrencyLimitError):
-        await t2
+        with pytest.raises(LLMConcurrencyLimitError):
+            await t2
+
+    asyncio.run(_run())
 
 
 def test_provider_cooldown_rate_guard(temp_db_path, test_candidate):
@@ -706,48 +708,50 @@ def test_guarded_gateway_execution_sync(temp_db_path, active_config, test_candid
     assert summary.daily_spent_usd == 0.000036
 
 
-@pytest.mark.asyncio
-async def test_guarded_gateway_execution_async(temp_db_path, active_config, test_candidate):
+def test_guarded_gateway_execution_async(temp_db_path, active_config, test_candidate):
     """LLMProviderGateway async execution under RuntimeGuard parity."""
-    ledger = BudgetLedger(db_path=temp_db_path, config=active_config)
-    guard = RuntimeGuard(ledger=ledger, config=active_config)
+    async def _run() -> None:
+        ledger = BudgetLedger(db_path=temp_db_path, config=active_config)
+        guard = RuntimeGuard(ledger=ledger, config=active_config)
 
-    fake = FakeProvider(default_input_tokens=100, default_output_tokens=50)
-    reg = ProviderRegistry()
-    reg.register(fake)
+        fake = FakeProvider(default_input_tokens=100, default_output_tokens=50)
+        reg = ProviderRegistry()
+        reg.register(fake)
 
-    catalog = ModelCatalog()
-    catalog.register_candidate(test_candidate)
-    router = TaskRouter(catalog=catalog)
-    router.set_approved_route(
-        TaskRouteDecision(
-            task_id="website_extraction",
-            tier=ModelTier.TIER_1_BUDGET,
-            provider_id=test_candidate.provider_id,
-            model=test_candidate.exact_model_id,
-            candidate_id=test_candidate.candidate_id,
-            approved_by="operator_test",
+        catalog = ModelCatalog()
+        catalog.register_candidate(test_candidate)
+        router = TaskRouter(catalog=catalog)
+        router.set_approved_route(
+            TaskRouteDecision(
+                task_id="website_extraction",
+                tier=ModelTier.TIER_1_BUDGET,
+                provider_id=test_candidate.provider_id,
+                model=test_candidate.exact_model_id,
+                candidate_id=test_candidate.candidate_id,
+                approved_by="operator_test",
+            )
         )
-    )
 
-    gw_config = GatewayConfig(enabled=True, default_provider=fake.provider_id)
-    gateway = LLMProviderGateway(
-        registry=reg,
-        config=gw_config,
-        router=router,
-        runtime_guard=guard,
-    )
+        gw_config = GatewayConfig(enabled=True, default_provider=fake.provider_id)
+        gateway = LLMProviderGateway(
+            registry=reg,
+            config=gw_config,
+            router=router,
+            runtime_guard=guard,
+        )
 
-    req = LLMRequest(
-        task_id="website_extraction",
-        prompt="Async analyze company website.",
-        max_output_tokens=500,
-    )
+        req = LLMRequest(
+            task_id="website_extraction",
+            prompt="Async analyze company website.",
+            max_output_tokens=500,
+        )
 
-    response = await gateway.generate_async(req)
-    assert response.content == '{"status": "ok"}'
-    # Cost: (100 * 0.15 + 50 * 0.60) / 1M = 0.000045
-    assert response.cost_usd == 0.000045
+        response = await gateway.generate_async(req)
+        assert response.content == '{"status": "ok"}'
+        # Cost: (100 * 0.15 + 50 * 0.60) / 1M = 0.000045
+        assert response.cost_usd == 0.000045
+
+    asyncio.run(_run())
 
 
 # ---------------------------------------------------------------------------

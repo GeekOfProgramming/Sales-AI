@@ -219,9 +219,10 @@ def test_03_recovery_from_invalid_checkpoint(tmp_path):
 # ---------------------------------------------------------------------------
 def test_04_ceiling_prevents_unwarranted_success(tmp_path):
     store = ResearchSnapshotStore(db_path=str(tmp_path / "test_research.db"))
-    # Snapshot partitioned into >= 6 chunks
+    # Snapshot partitioned into > 5 chunks even under Evidence-Aware page selection (max_total_chars=160_000)
     snapshot = _create_test_snapshot(store, "snap_10_chunks", "cand:domain:renerwave.com", "renerwave.com", 20, chunk_text_multiplier=120)
-    chunks, _, _ = partition_snapshot_into_chunks(snapshot, chunk_size_chars=40_000)
+    chunk_size_chars = 20_000
+    chunks, _, _ = partition_snapshot_into_chunks(snapshot, chunk_size_chars=chunk_size_chars)
     assert len(chunks) > 5, f"Expected more than 5 chunks, got {len(chunks)}"
 
     auth_token = generate_analysis_auth_token("cand:domain:renerwave.com", snapshot.snapshot_id, "gemini", "gemini-3.5-flash-lite", 1.0)
@@ -239,6 +240,7 @@ def test_04_ceiling_prevents_unwarranted_success(tmp_path):
         gateway_override=mock_gw,
         auth_token=auth_token,
         require_auth=True,
+        chunk_size_chars=chunk_size_chars,
     )
     # MUST NOT be SUCCESS because ceiling stopped before covering all chunks
     assert rec.status != "SUCCESS"
