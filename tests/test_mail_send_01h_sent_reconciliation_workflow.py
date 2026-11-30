@@ -423,21 +423,15 @@ def test_9_automatic_reconciliation_trigger_controlled_handoff(temp_db, mock_cre
 def test_10_ui_reconcile_endpoint_authenticated(temp_db, mock_cred_store):
     """
     Verifies that the /sales/mail-operations/reconcile-sent backend endpoint:
-    - Rejects unauthenticated callers / non-existent jobs.
-    - Idempotently reconciles and returns JSON with structured reconciliation outcome.
+    - Rejects unauthenticated callers when users are provisioned (401, not 503).
+    - Rejects missing or invalid CSRF tokens (403) without invoking IMAP or mutating job state.
+    - Permits both authenticated operator (non-admin) and admin roles per require_authenticated_operator.
+    - Verifies non-JSON 303 redirect target and durable DB reconciliation state while
+      preserving 'smtp_accepted', Message-ID, zero SMTP redispatch, and no IMAP mutation on rejection.
     """
-    from fastapi.testclient import TestClient
-    from backend.main import app
-    from backend.operator_auth import get_auth_service
+    from tests.support.authenticated_client import open_authenticated_test_client
 
-    auth_svc = get_auth_service(db_path=temp_db["db_path"])
-    client = TestClient(app)
-
-    # 1. Unauthenticated request without session
-    resp_unauth = client.post("/sales/mail-operations/reconcile-sent", data={"job_id": "job_any"})
-    assert resp_unauth.status_code in (302, 303, 401, 403)
-
-    # 2. Stage accepted job in test DB
+    # Stage accepted job in test DB first so rejection assertions also verify durable immutability
     raw_mime = b"From: pyBIM <info@pybim.com>\r\nTo: partner@example.com\r\nSubject: UI Test\r\nMessage-ID: <ui.test@pybim.com>\r\n\r\nUI Test"
     digest = hashlib.sha256(raw_mime).hexdigest()
     job = OutboundQueueJob(
@@ -464,26 +458,88 @@ def test_10_ui_reconcile_endpoint_authenticated(temp_db, mock_cred_store):
     )
     temp_db["queue"].enqueue_job(job)
 
-    # Authenticate operator and create session
-    auth_svc.create_user("admin", "AdminPass123!", role="admin")
-    user = auth_svc.authenticate_user("admin", "AdminPass123!")
-    assert user is not None
-    token = auth_svc.create_session(user.user_id)
+    with patch.object(SentReconciliationService, "connect_imap") as mock_conn:
+        # 1. Provisioned user without login must be rejected with 401 (never 503 / never IMAP call)
+        with open_authenticated_test_client(
+            temp_db["db_path"],
+            provision_user=True,
+            login=False,
+        ) as unauth_session:
+            resp_unauth = unauth_session.client.post(
+                "/sales/mail-operations/reconcile-sent",
+                data={"job_id": "job_ui_01", "csrf_token": unauth_session.csrf_token},
+                headers={"Accept": "application/json", **unauth_session.csrf_headers()},
+            )
+            assert resp_unauth.status_code == 401
+            mock_conn.assert_not_called()
 
-    with patch.dict(os.environ, {"SALES_OUTREACH_DB": temp_db["db_path"]}):
+        unreconciled = temp_db["queue"].get_job("job_ui_01")
+        assert unreconciled.status == "smtp_accepted"
+        assert unreconciled.reconciliation_status == "sent_pending"
+
+        # 2. Authenticated non-administrator ('operator') is permitted; missing/invalid CSRF fails 403
+        with open_authenticated_test_client(
+            temp_db["db_path"],
+            role="operator",
+            login=True,
+        ) as op_session:
+            resp_bad_csrf = op_session.client.post(
+                "/sales/mail-operations/reconcile-sent",
+                data={"job_id": "job_ui_01", "csrf_token": "wrong_csrf_token"},
+                headers={"Accept": "application/json", "x-csrf-token": "wrong_csrf_token"},
+            )
+            assert resp_bad_csrf.status_code == 403
+            mock_conn.assert_not_called()
+
+            mock_imap_client = MagicMock()
+            mock_imap_client.select.return_value = ("OK", [b"10"])
+            mock_imap_client.uid.return_value = ("OK", [b"888"])
+            mock_conn.return_value = mock_imap_client
+
+            # HTML/form submission by operator verifies exact redirect target + durable state
+            resp_op = op_session.client.post(
+                "/sales/mail-operations/reconcile-sent",
+                data={"job_id": "job_ui_01", "csrf_token": op_session.csrf_token},
+                headers=op_session.csrf_headers(),
+            )
+            assert resp_op.status_code == 303
+            loc = resp_op.headers.get("location", "")
+            assert loc.startswith("/sales/mail-operations/drafts?reconcile_success=")
+            assert "sent_reconciled" in loc
+            mock_imap_client.append.assert_not_called()
+
+        op_job_after = temp_db["queue"].get_job("job_ui_01")
+        assert op_job_after.status == "smtp_accepted"
+        assert op_job_after.reconciliation_status == "sent_reconciled"
+        assert op_job_after.imap_uid == "888"
+        assert op_job_after.rfc_message_id == "<ui.test@pybim.com>"
+        assert op_job_after.attempt_count == 0
+
+    # 3. Authenticated administrator: JSON endpoint remains idempotent and preserves invariants
+    with open_authenticated_test_client(
+        temp_db["db_path"],
+        role="admin",
+        login=True,
+    ) as session:
         with patch.object(SentReconciliationService, "connect_imap") as mock_conn:
             mock_imap_client = MagicMock()
             mock_imap_client.select.return_value = ("OK", [b"10"])
             mock_imap_client.uid.return_value = ("OK", [b"888"])
             mock_conn.return_value = mock_imap_client
 
-            # Send authorized request with session cookie and matching CSRF cookie
-            client.cookies.set("sales_session", token)
-            client.cookies.set("sales_csrf_token", "valid_token")
-            headers = {"Accept": "application/json"}
-            resp = client.post(
+            # Missing CSRF on admin must still be rejected without IMAP call
+            resp_no_csrf = session.client.post(
                 "/sales/mail-operations/reconcile-sent",
-                data={"job_id": "job_ui_01", "csrf_token": "valid_token"},
+                data={"job_id": "job_ui_01"},
+                headers={"Accept": "application/json"},
+            )
+            assert resp_no_csrf.status_code == 403
+            mock_conn.assert_not_called()
+
+            headers = {"Accept": "application/json", **session.csrf_headers()}
+            resp = session.client.post(
+                "/sales/mail-operations/reconcile-sent",
+                data={"job_id": "job_ui_01", "csrf_token": session.csrf_token},
                 headers=headers,
             )
             assert resp.status_code == 200
@@ -491,3 +547,11 @@ def test_10_ui_reconcile_endpoint_authenticated(temp_db, mock_cred_store):
             assert data["success"] is True
             assert data["status"] == "sent_reconciled"
             assert data["matched_uids"] == ["888"]
+            mock_imap_client.append.assert_not_called()
+
+    final_job = temp_db["queue"].get_job("job_ui_01")
+    assert final_job.status == "smtp_accepted"
+    assert final_job.reconciliation_status == "sent_reconciled"
+    assert final_job.rfc_message_id == "<ui.test@pybim.com>"
+    assert final_job.attempt_count == 0
+    assert temp_db["queue"].count_jobs() == 1
