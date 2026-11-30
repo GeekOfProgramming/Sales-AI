@@ -42,7 +42,7 @@ import logging
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional, Dict, Any, List, Union
+from typing import Optional, Dict, Any, List, Tuple, Union
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -71,6 +71,11 @@ from sales_engine.db_resolver import (
     enforce_protected_roots,
     resolve_database_path,
 )
+from sales_engine.db_runtime import (
+    DatabaseConfigurationDriftError,
+    DatabaseRuntimeConfig,
+    DatabaseRuntimeConfigHolder,
+)
 from backend.db_path import BackendDbMode
 from backend.operator_auth import get_auth_service
 
@@ -92,22 +97,67 @@ def _policy_to_backend_db_mode(db_mode: ResolutionPolicy) -> BackendDbMode:
     return mapping[db_mode]
 
 
+def _validate_outbound_runtime_config(
+    runtime_config: DatabaseRuntimeConfig,
+    *,
+    db_path: Optional[Union[str, os.PathLike[str]]] = None,
+    db_mode: Optional[ResolutionPolicy] = None,
+    env: Optional[Mapping[str, str]] = None,
+    protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+) -> Tuple[str, Optional[Tuple[Union[str, os.PathLike[str]], ...]]]:
+    if not isinstance(runtime_config, DatabaseRuntimeConfig):
+        raise TypeError(
+            f"runtime_config must be a DatabaseRuntimeConfig or None, not {type(runtime_config).__name__}"
+        )
+    if db_mode is not None:
+        if not isinstance(db_mode, ResolutionPolicy):
+            raise TypeError(f"db_mode must be a ResolutionPolicy or None, not {type(db_mode).__name__}")
+        if db_mode is not ResolutionPolicy.CENTRALIZED_OPERATIONAL:
+            raise DatabaseConfigurationDriftError(
+                f"Outbound CLI db_mode {db_mode.value!r} conflicts with active centralized runtime_config."
+            )
+    runtime_config.validate_consistency(
+        db_path=db_path,
+        env=env,
+        policy=ResolutionPolicy.CENTRALIZED_OPERATIONAL,
+        protected_roots=protected_roots,
+    )
+    merged_roots = tuple(runtime_config.protected_roots) + (
+        tuple(protected_roots) if protected_roots is not None else ()
+    )
+    return runtime_config.db_path_str, (merged_roots or None)
+
+
 def resolve_outbound_db_path(
     db_path: Optional[Union[str, os.PathLike[str]]] = None,
     *,
     env: Optional[Mapping[str, str]] = None,
     db_mode: Optional[ResolutionPolicy] = None,
     protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+    runtime_config: Optional[DatabaseRuntimeConfig] = None,
 ) -> str:
     """
     Resolve the outbound pilot database path at call time.
 
+    - When ``runtime_config`` is provided: validates the immutable centralized
+      ``DatabaseRuntimeConfig`` against ``db_path``, ``env``, ``db_mode``, and
+      ``protected_roots`` and returns its canonical path.
     - When ``db_mode`` is ``None`` (legacy default): preserves historical P-4 contract
       (explicit db_path > SALES_OUTREACH_DB > "data/sales_outreach.db"), ignoring
       SALESAI_DB_PATH and SALESAI_CANDIDATES_DB, failing closed on empty/whitespace.
     - When ``db_mode`` is a ``ResolutionPolicy``: delegates directly to
       ``resolve_database_path(..., policy=db_mode, allow_memory=False)``.
     """
+    if runtime_config is not None:
+        canonical_db, _ = _validate_outbound_runtime_config(
+            runtime_config,
+            db_path=db_path,
+            db_mode=db_mode,
+            env=env,
+            protected_roots=protected_roots,
+        )
+        return canonical_db
+
     if db_mode is not None and not isinstance(db_mode, ResolutionPolicy):
         raise TypeError(f"db_mode must be a ResolutionPolicy or None, not {type(db_mode).__name__}")
 
@@ -180,13 +230,19 @@ def _resolve_outbound_target(
     *,
     db_mode: Optional[ResolutionPolicy] = None,
     protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+    runtime_config: Optional[DatabaseRuntimeConfig] = None,
 ) -> str:
     resolved = resolve_outbound_db_path(
         db_path=db_path,
         db_mode=db_mode,
         protected_roots=protected_roots,
+        runtime_config=runtime_config,
     )
-    return resolved if db_mode is not None else os.path.abspath(resolved)
+    return (
+        resolved
+        if (runtime_config is not None or db_mode is not None)
+        else os.path.abspath(resolved)
+    )
 
 
 def get_outbound_auth_service(
@@ -194,11 +250,24 @@ def get_outbound_auth_service(
     *,
     db_mode: Optional[ResolutionPolicy] = None,
     protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+    runtime_config: Optional[DatabaseRuntimeConfig] = None,
 ):
     """
     Obtain OperatorAuthService aligned with the resolved outbound database target
     without bypassing existing auth singleton or mode-guard protections.
     """
+    if runtime_config is not None:
+        canonical_db, effective_roots = _validate_outbound_runtime_config(
+            runtime_config,
+            db_path=db_path,
+            db_mode=db_mode,
+            protected_roots=protected_roots,
+        )
+        return get_auth_service(
+            db_path=canonical_db,
+            db_mode=BackendDbMode.CENTRALIZED_OPERATIONAL,
+            protected_roots=effective_roots,
+        )
     resolved_db = _resolve_outbound_target(
         db_path=db_path,
         db_mode=db_mode,
@@ -223,16 +292,31 @@ def check_draft_eligibility(
     *,
     db_mode: Optional[ResolutionPolicy] = None,
     protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+    runtime_config: Optional[DatabaseRuntimeConfig] = None,
 ) -> Dict[str, Any]:
     """
     Safely inspects a scheduled draft for outbound queue admission eligibility without mutations.
     """
-    abs_db = _resolve_outbound_target(
-        db_path=db_path,
-        db_mode=db_mode,
-        protected_roots=protected_roots,
-    )
-    repo = MailboxRepository(db_path=abs_db, auto_migrate=False)
+    if runtime_config is not None:
+        abs_db, effective_roots = _validate_outbound_runtime_config(
+            runtime_config,
+            db_path=db_path,
+            db_mode=db_mode,
+            protected_roots=protected_roots,
+        )
+        repo = MailboxRepository(
+            db_path=abs_db,
+            auto_migrate=False,
+            db_mode=ResolutionPolicy.CENTRALIZED_OPERATIONAL,
+            protected_roots=effective_roots,
+        )
+    else:
+        abs_db = _resolve_outbound_target(
+            db_path=db_path,
+            db_mode=db_mode,
+            protected_roots=protected_roots,
+        )
+        repo = MailboxRepository(db_path=abs_db, auto_migrate=False)
     safeguards = OutboundSafeguardService(db_path=abs_db)
     queue_store = OutboundQueueStore(db_path=abs_db, auto_apply_schema=False)
 
@@ -354,6 +438,7 @@ def admit_draft_to_queue(
     *,
     db_mode: Optional[ResolutionPolicy] = None,
     protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+    runtime_config: Optional[DatabaseRuntimeConfig] = None,
 ) -> Dict[str, Any]:
     """
     Admits exactly one approved scheduled draft into the outbound queue with strict gating.
@@ -363,6 +448,7 @@ def admit_draft_to_queue(
         db_path=db_path,
         db_mode=db_mode,
         protected_roots=protected_roots,
+        runtime_config=runtime_config,
     )
     clean_draft_id = draft_id.strip()
     clean_allowed_rcpt = allowed_recipient.strip().lower()
@@ -374,6 +460,7 @@ def admit_draft_to_queue(
         allowed_recipient=clean_allowed_rcpt,
         db_mode=db_mode,
         protected_roots=protected_roots,
+        runtime_config=runtime_config,
     )
 
     if not eligibility["eligible"]:
@@ -414,13 +501,25 @@ def get_diagnostics(
     *,
     db_mode: Optional[ResolutionPolicy] = None,
     protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+    runtime_config: Optional[DatabaseRuntimeConfig] = None,
 ) -> Dict[str, Any]:
     """Generates read-only operational diagnostics without creating schema or mutating data."""
-    abs_db = _resolve_outbound_target(
-        db_path=db_path,
-        db_mode=db_mode,
-        protected_roots=protected_roots,
-    )
+    effective_roots = protected_roots
+    effective_mode = db_mode
+    if runtime_config is not None:
+        abs_db, effective_roots = _validate_outbound_runtime_config(
+            runtime_config,
+            db_path=db_path,
+            db_mode=db_mode,
+            protected_roots=protected_roots,
+        )
+        effective_mode = ResolutionPolicy.CENTRALIZED_OPERATIONAL
+    else:
+        abs_db = _resolve_outbound_target(
+            db_path=db_path,
+            db_mode=db_mode,
+            protected_roots=protected_roots,
+        )
     if not os.path.exists(abs_db):
         return {"error": f"Database file not found: {abs_db}"}
 
@@ -454,7 +553,15 @@ def get_diagnostics(
         }
 
     # Drafts status from mailbox_drafts
-    repo = MailboxRepository(db_path=abs_db, auto_migrate=False)
+    if runtime_config is not None:
+        repo = MailboxRepository(
+            db_path=abs_db,
+            auto_migrate=False,
+            db_mode=ResolutionPolicy.CENTRALIZED_OPERATIONAL,
+            protected_roots=effective_roots,
+        )
+    else:
+        repo = MailboxRepository(db_path=abs_db, auto_migrate=False)
     with repo.get_connection() as conn:
         has_drafts_table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mailbox_drafts'").fetchone()
         if has_drafts_table:
@@ -497,19 +604,39 @@ def execute_single_message_pilot(
     *,
     db_mode: Optional[ResolutionPolicy] = None,
     protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+    runtime_config: Optional[DatabaseRuntimeConfig] = None,
 ) -> Dict[str, Any]:
     """
     Executes a single-message pilot transmission under strict containment rules.
     """
-    abs_db = _resolve_outbound_target(
-        db_path=db_path,
-        db_mode=db_mode,
-        protected_roots=protected_roots,
-    )
+    effective_roots = protected_roots
+    effective_mode = db_mode
+    if runtime_config is not None:
+        abs_db, effective_roots = _validate_outbound_runtime_config(
+            runtime_config,
+            db_path=db_path,
+            db_mode=db_mode,
+            protected_roots=protected_roots,
+        )
+        effective_mode = ResolutionPolicy.CENTRALIZED_OPERATIONAL
+    else:
+        abs_db = _resolve_outbound_target(
+            db_path=db_path,
+            db_mode=db_mode,
+            protected_roots=protected_roots,
+        )
     queue_store = OutboundQueueStore(db_path=abs_db, auto_apply_schema=False)
     safeguards = OutboundSafeguardService(db_path=abs_db)
     cred_store = credential_store or MailboxCredentialStore()
-    repo = MailboxRepository(db_path=abs_db, auto_migrate=False)
+    if runtime_config is not None:
+        repo = MailboxRepository(
+            db_path=abs_db,
+            auto_migrate=False,
+            db_mode=ResolutionPolicy.CENTRALIZED_OPERATIONAL,
+            protected_roots=effective_roots,
+        )
+    else:
+        repo = MailboxRepository(db_path=abs_db, auto_migrate=False)
 
     clean_allowed_rcpt = allowed_recipient.strip().lower()
 
@@ -846,6 +973,7 @@ def main(
     *,
     db_mode: Optional[ResolutionPolicy] = None,
     protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+    runtime_config: Optional[DatabaseRuntimeConfig] = None,
 ):
     parser = argparse.ArgumentParser(description="Sales-AI Outbound Pilot Harness & Diagnostic Inspector")
     parser.add_argument("--db-path", default=None, help="Path to SQLite database (default: SALES_OUTREACH_DB or data/sales_outreach.db)")
@@ -1039,17 +1167,33 @@ def main(
     )
 
     args = parser.parse_args(argv)
-    args.db_path = resolve_outbound_db_path(
-        args.db_path,
-        db_mode=db_mode,
-        protected_roots=protected_roots,
-    )
+    holder = DatabaseRuntimeConfigHolder()
+    active_runtime: Optional[DatabaseRuntimeConfig] = None
+    if runtime_config is not None:
+        if not isinstance(runtime_config, DatabaseRuntimeConfig):
+            raise TypeError(
+                f"runtime_config must be a DatabaseRuntimeConfig or None, not {type(runtime_config).__name__}"
+            )
+        active_runtime = holder.initialize(runtime_config)
+        args.db_path = resolve_outbound_db_path(
+            args.db_path,
+            db_mode=db_mode,
+            protected_roots=protected_roots,
+            runtime_config=active_runtime,
+        )
+    else:
+        args.db_path = resolve_outbound_db_path(
+            args.db_path,
+            db_mode=db_mode,
+            protected_roots=protected_roots,
+        )
 
     if args.command == "status":
         diag = get_diagnostics(
             args.db_path,
             db_mode=db_mode,
             protected_roots=protected_roots,
+            runtime_config=active_runtime,
         )
         print("\n======================================================================")
         print("pyBIM Sales-AI: Outbound Queue & Pilot Diagnostics")
@@ -1110,6 +1254,7 @@ def main(
             allowed_recipient=args.allowed_recipient,
             db_mode=db_mode,
             protected_roots=protected_roots,
+            runtime_config=active_runtime,
         )
         print("\n======================================================================")
         print(f"Draft Queue Eligibility Inspection: {args.draft_id}")
@@ -1142,6 +1287,7 @@ def main(
                 allow_expired=args.allow_expired,
                 db_mode=db_mode,
                 protected_roots=protected_roots,
+                runtime_config=active_runtime,
             )
             print("\n======================================================================")
             print("SUCCESS: Draft Admitted to Outbound Queue")
@@ -1181,6 +1327,7 @@ def main(
                 operator_username=args.operator,
                 db_mode=db_mode,
                 protected_roots=protected_roots,
+                runtime_config=active_runtime,
             )
             print("\n======================================================================")
             print(f"Pilot Execution Result: {res.get('status').upper()}")
@@ -1294,6 +1441,7 @@ def main(
             dry_run=args.dry_run,
             db_mode=db_mode,
             protected_roots=protected_roots,
+            runtime_config=active_runtime,
         )
         print("\n======================================================================")
         print(f"Migration Status:       {res.get('status')}")

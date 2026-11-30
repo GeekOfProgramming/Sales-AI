@@ -13,7 +13,7 @@ import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Optional, Union
+from typing import Optional, Tuple, Union
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -22,6 +22,11 @@ if str(REPO_ROOT) not in sys.path:
 from backend.db_path import BackendDbMode
 from backend.operator_auth import get_auth_service, OperatorUser
 from sales_engine.db_resolver import ResolutionPolicy
+from sales_engine.db_runtime import (
+    DatabaseConfigurationDriftError,
+    DatabaseRuntimeConfig,
+    DatabaseRuntimeConfigHolder,
+)
 
 
 def _resolve_auth_backend_mode(
@@ -45,16 +50,57 @@ def _resolve_auth_backend_mode(
     )
 
 
+def _validate_setup_runtime_config(
+    runtime_config: DatabaseRuntimeConfig,
+    *,
+    db_path: Optional[Union[str, os.PathLike[str]]] = None,
+    db_mode: Optional[Union[ResolutionPolicy, BackendDbMode]] = None,
+    protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+) -> Tuple[str, Optional[Tuple[Union[str, os.PathLike[str]], ...]]]:
+    if not isinstance(runtime_config, DatabaseRuntimeConfig):
+        raise TypeError(
+            f"runtime_config must be a DatabaseRuntimeConfig or None, not {type(runtime_config).__name__}"
+        )
+    if db_mode is not None:
+        backend_mode = _resolve_auth_backend_mode(db_mode)
+        if backend_mode is not BackendDbMode.CENTRALIZED_OPERATIONAL:
+            raise DatabaseConfigurationDriftError(
+                f"Operator setup db_mode {db_mode!r} conflicts with active centralized runtime_config."
+            )
+    runtime_config.validate_consistency(
+        db_path=db_path,
+        policy=ResolutionPolicy.CENTRALIZED_OPERATIONAL,
+        protected_roots=protected_roots,
+    )
+    merged_roots = tuple(runtime_config.protected_roots) + (
+        tuple(protected_roots) if protected_roots is not None else ()
+    )
+    return runtime_config.db_path_str, (merged_roots or None)
+
+
 def get_setup_auth_service(
     db_path: Optional[Union[str, os.PathLike[str]]] = None,
     *,
     db_mode: Optional[Union[ResolutionPolicy, BackendDbMode]] = None,
     protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+    runtime_config: Optional[DatabaseRuntimeConfig] = None,
 ):
     """
     Obtain OperatorAuthService through backend.operator_auth.get_auth_service
     preserving existing singleton mode and cache guards.
     """
+    if runtime_config is not None:
+        canonical_db, effective_roots = _validate_setup_runtime_config(
+            runtime_config,
+            db_path=db_path,
+            db_mode=db_mode,
+            protected_roots=protected_roots,
+        )
+        return get_auth_service(
+            db_path=canonical_db,
+            db_mode=BackendDbMode.CENTRALIZED_OPERATIONAL,
+            protected_roots=effective_roots,
+        )
     backend_mode = _resolve_auth_backend_mode(db_mode)
     return get_auth_service(
         db_path=db_path,
@@ -82,12 +128,14 @@ def cmd_init_admin(
     db_path: Optional[Union[str, os.PathLike[str]]] = None,
     db_mode: Optional[Union[ResolutionPolicy, BackendDbMode]] = None,
     protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+    runtime_config: Optional[DatabaseRuntimeConfig] = None,
 ):
     """Initializes the primary administrator account if no users exist."""
     svc = get_setup_auth_service(
         db_path=db_path,
         db_mode=db_mode,
         protected_roots=protected_roots,
+        runtime_config=runtime_config,
     )
     count = svc.get_user_count()
     if count > 0:
@@ -134,12 +182,14 @@ def cmd_create_user(
     db_path: Optional[Union[str, os.PathLike[str]]] = None,
     db_mode: Optional[Union[ResolutionPolicy, BackendDbMode]] = None,
     protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+    runtime_config: Optional[DatabaseRuntimeConfig] = None,
 ):
     """Creates a new operator or admin user account."""
     svc = get_setup_auth_service(
         db_path=db_path,
         db_mode=db_mode,
         protected_roots=protected_roots,
+        runtime_config=runtime_config,
     )
     print("=" * 70)
     print("Sales-AI User Account Creation")
@@ -185,12 +235,14 @@ def cmd_list_users(
     db_path: Optional[Union[str, os.PathLike[str]]] = None,
     db_mode: Optional[Union[ResolutionPolicy, BackendDbMode]] = None,
     protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+    runtime_config: Optional[DatabaseRuntimeConfig] = None,
 ):
     """Lists all registered operator and admin accounts."""
     svc = get_setup_auth_service(
         db_path=db_path,
         db_mode=db_mode,
         protected_roots=protected_roots,
+        runtime_config=runtime_config,
     )
     users = svc.list_users()
     print("\n" + "=" * 70)
@@ -218,14 +270,16 @@ def cmd_deactivate_user(
     db_path: Optional[Union[str, os.PathLike[str]]] = None,
     db_mode: Optional[Union[ResolutionPolicy, BackendDbMode]] = None,
     protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+    runtime_config: Optional[DatabaseRuntimeConfig] = None,
 ):
     """Deactivates a user account and revokes all active sessions."""
     svc = None
-    if db_mode is not None or protected_roots is not None:
+    if runtime_config is not None or db_mode is not None or protected_roots is not None:
         svc = get_setup_auth_service(
             db_path=db_path,
             db_mode=db_mode,
             protected_roots=protected_roots,
+            runtime_config=runtime_config,
         )
     if not username:
         username = input("Username to deactivate: ").strip()
@@ -237,6 +291,7 @@ def cmd_deactivate_user(
             db_path=db_path,
             db_mode=db_mode,
             protected_roots=protected_roots,
+            runtime_config=runtime_config,
         )
     try:
         ok = svc.set_user_active(username, is_active=False)
@@ -257,14 +312,16 @@ def cmd_activate_user(
     db_path: Optional[Union[str, os.PathLike[str]]] = None,
     db_mode: Optional[Union[ResolutionPolicy, BackendDbMode]] = None,
     protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+    runtime_config: Optional[DatabaseRuntimeConfig] = None,
 ):
     """Activates a user account."""
     svc = None
-    if db_mode is not None or protected_roots is not None:
+    if runtime_config is not None or db_mode is not None or protected_roots is not None:
         svc = get_setup_auth_service(
             db_path=db_path,
             db_mode=db_mode,
             protected_roots=protected_roots,
+            runtime_config=runtime_config,
         )
     if not username:
         username = input("Username to activate: ").strip()
@@ -276,6 +333,7 @@ def cmd_activate_user(
             db_path=db_path,
             db_mode=db_mode,
             protected_roots=protected_roots,
+            runtime_config=runtime_config,
         )
     try:
         ok = svc.set_user_active(username, is_active=True)
@@ -296,12 +354,28 @@ def main(
     db_path: Optional[Union[str, os.PathLike[str]]] = None,
     db_mode: Optional[Union[ResolutionPolicy, BackendDbMode]] = None,
     protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+    runtime_config: Optional[DatabaseRuntimeConfig] = None,
 ):
     args_list = list(sys.argv[1:]) if argv is None else list(argv)
+    holder = DatabaseRuntimeConfigHolder()
+    active_runtime: Optional[DatabaseRuntimeConfig] = None
+    if runtime_config is not None:
+        if not isinstance(runtime_config, DatabaseRuntimeConfig):
+            raise TypeError(
+                f"runtime_config must be a DatabaseRuntimeConfig or None, not {type(runtime_config).__name__}"
+            )
+        active_runtime = holder.initialize(runtime_config)
+        _validate_setup_runtime_config(
+            active_runtime,
+            db_path=db_path,
+            db_mode=db_mode,
+            protected_roots=protected_roots,
+        )
     auth_kwargs = {
         "db_path": db_path,
         "db_mode": db_mode,
         "protected_roots": protected_roots,
+        "runtime_config": active_runtime,
     }
     if not args_list:
         # Default interactive choice

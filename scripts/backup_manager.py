@@ -18,14 +18,19 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Optional, Union
+from typing import Optional, Tuple, Union
 
 # Ensure repository root is in sys.path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from sales_engine.db_resolver import ResolutionPolicy
+from sales_engine.db_resolver import ResolutionPolicy, enforce_protected_roots
+from sales_engine.db_runtime import (
+    DatabaseConfigurationDriftError,
+    DatabaseRuntimeConfig,
+    DatabaseRuntimeConfigHolder,
+)
 from sales_engine.candidates.backup_engine import (
     resolve_configured_db_path,
     create_sqlite_online_backup,
@@ -35,6 +40,35 @@ from sales_engine.candidates.backup_engine import (
 )
 
 SCHEDULED_TASK_NAME = "SalesAI-DailyBackup"
+
+
+def _validate_backup_runtime_config(
+    runtime_config: DatabaseRuntimeConfig,
+    *,
+    source_db_path: Optional[Union[str, os.PathLike[str]]] = None,
+    db_mode: Optional[ResolutionPolicy] = None,
+    protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+) -> Tuple[str, Optional[Tuple[Union[str, os.PathLike[str]], ...]]]:
+    if not isinstance(runtime_config, DatabaseRuntimeConfig):
+        raise TypeError(
+            f"runtime_config must be a DatabaseRuntimeConfig or None, not {type(runtime_config).__name__}"
+        )
+    if db_mode is not None:
+        if not isinstance(db_mode, ResolutionPolicy):
+            raise TypeError(f"db_mode must be a ResolutionPolicy or None, not {type(db_mode).__name__}")
+        if db_mode is not ResolutionPolicy.CENTRALIZED_OPERATIONAL:
+            raise DatabaseConfigurationDriftError(
+                f"Backup CLI db_mode {db_mode.value!r} conflicts with active centralized runtime_config."
+            )
+    runtime_config.validate_consistency(
+        db_path=source_db_path,
+        policy=ResolutionPolicy.CENTRALIZED_OPERATIONAL,
+        protected_roots=protected_roots,
+    )
+    merged_roots = tuple(runtime_config.protected_roots) + (
+        tuple(protected_roots) if protected_roots is not None else ()
+    )
+    return runtime_config.db_path_str, (merged_roots or None)
 
 
 def format_bytes(num_bytes: int) -> str:
@@ -54,14 +88,33 @@ def cmd_backup(
     source_db_path: Optional[Union[str, os.PathLike[str]]] = None,
     db_mode: Optional[ResolutionPolicy] = None,
     protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+    runtime_config: Optional[DatabaseRuntimeConfig] = None,
 ) -> int:
     """Executes SQLite online backup and prints clear operator summary."""
+    effective_source = source_db_path
+    effective_db_mode = db_mode
+    effective_protected_roots = protected_roots
+    if runtime_config is not None:
+        effective_source, effective_protected_roots = _validate_backup_runtime_config(
+            runtime_config,
+            source_db_path=source_db_path,
+            db_mode=db_mode,
+            protected_roots=protected_roots,
+        )
+        effective_db_mode = ResolutionPolicy.CENTRALIZED_OPERATIONAL
+        if dest_dir is not None and effective_protected_roots:
+            enforce_protected_roots(
+                dest_dir,
+                protected_roots=effective_protected_roots,
+                label="dest_dir",
+            )
+
     result = create_sqlite_online_backup(
-        source_db_path=source_db_path,
+        source_db_path=effective_source,
         mode=mode,
         dest_dir=dest_dir,
-        db_mode=db_mode,
-        protected_roots=protected_roots,
+        db_mode=effective_db_mode,
+        protected_roots=effective_protected_roots,
     )
     
     if json_output:
@@ -196,6 +249,7 @@ def main(
     source_db_path: Optional[Union[str, os.PathLike[str]]] = None,
     db_mode: Optional[ResolutionPolicy] = None,
     protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+    runtime_config: Optional[DatabaseRuntimeConfig] = None,
 ):
     parser = argparse.ArgumentParser(description="Sales-AI Automated SQLite Backup and Restore Utility")
     subparsers = parser.add_subparsers(dest="subcommand", help="Subcommand to execute")
@@ -230,10 +284,28 @@ def main(
     parser.add_argument("--json", action="store_true", help="Output JSON result")
 
     args = parser.parse_args(argv)
+
+    holder = DatabaseRuntimeConfigHolder()
+    active_runtime: Optional[DatabaseRuntimeConfig] = None
+    if runtime_config is not None:
+        if not isinstance(runtime_config, DatabaseRuntimeConfig):
+            raise TypeError(
+                f"runtime_config must be a DatabaseRuntimeConfig or None, not {type(runtime_config).__name__}"
+            )
+        active_runtime = holder.initialize(runtime_config)
+        if args.subcommand not in ("verify-restore", "schedule-task"):
+            _validate_backup_runtime_config(
+                active_runtime,
+                source_db_path=source_db_path,
+                db_mode=db_mode,
+                protected_roots=protected_roots,
+            )
+
     backup_kwargs = {
         "source_db_path": source_db_path,
         "db_mode": db_mode,
         "protected_roots": protected_roots,
+        "runtime_config": active_runtime,
     }
 
     if args.subcommand == "manual":

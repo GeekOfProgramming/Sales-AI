@@ -25,7 +25,7 @@ import uuid
 import json
 import logging
 from datetime import datetime, timezone, timedelta
-from typing import Optional, List, Dict, Any, Tuple
+from typing import Optional, List, Dict, Any, Tuple, Union
 
 from sales_engine.sending.outbound_models import (
     OutboundQueueJob,
@@ -38,6 +38,8 @@ from sales_engine.sending.outbound_safeguards import OutboundSafeguardService, S
 from sales_engine.sending.mime_builder import build_mime_message
 from sales_engine.sending.smtp_adapter import RegisterItSMTPAdapter, SMTPSubmissionResult
 from sales_engine.inbox.mailbox_repository import MailboxRepository
+from sales_engine.db_resolver import DatabaseResolutionError, ResolutionPolicy
+from sales_engine.db_runtime import DatabaseRuntimeConfig
 
 logger = logging.getLogger(__name__)
 
@@ -49,18 +51,48 @@ class OutboundWorker:
 
     def __init__(
         self,
-        db_path: str,
+        db_path: Optional[Union[str, os.PathLike[str]]] = None,
         config: Optional[OutboundWorkerConfig] = None,
         smtp_adapter: Optional[RegisterItSMTPAdapter] = None,
         worker_id: Optional[str] = None,
+        *,
+        runtime_config: Optional[DatabaseRuntimeConfig] = None,
     ):
-        self.db_path = str(db_path)
-        self.config = config or OutboundWorkerConfig()
-        self.worker_id = worker_id or f"worker_{uuid.uuid4().hex[:8]}"
-        self.queue_store = OutboundQueueStore(db_path=self.db_path)
-        self.safeguards = OutboundSafeguardService(db_path=self.db_path)
-        self.smtp_adapter = smtp_adapter or RegisterItSMTPAdapter()
-        self.repo = MailboxRepository(db_path=self.db_path)
+        self.runtime_config: Optional[DatabaseRuntimeConfig] = None
+        if runtime_config is not None:
+            if not isinstance(runtime_config, DatabaseRuntimeConfig):
+                raise TypeError(
+                    f"runtime_config must be a DatabaseRuntimeConfig or None, not {type(runtime_config).__name__}"
+                )
+            runtime_config.validate_consistency(
+                db_path=db_path,
+                policy=ResolutionPolicy.CENTRALIZED_OPERATIONAL,
+            )
+            self.runtime_config = runtime_config
+            self.db_path = runtime_config.db_path_str
+            effective_roots = runtime_config.protected_roots or None
+            self.config = config or OutboundWorkerConfig()
+            self.worker_id = worker_id or f"worker_{uuid.uuid4().hex[:8]}"
+            self.queue_store = OutboundQueueStore(db_path=self.db_path)
+            self.safeguards = OutboundSafeguardService(db_path=self.db_path)
+            self.smtp_adapter = smtp_adapter or RegisterItSMTPAdapter()
+            self.repo = MailboxRepository(
+                db_path=self.db_path,
+                db_mode=ResolutionPolicy.CENTRALIZED_OPERATIONAL,
+                protected_roots=effective_roots,
+            )
+        else:
+            if db_path is None:
+                raise DatabaseResolutionError(
+                    "OutboundWorker requires db_path when runtime_config is not provided."
+                )
+            self.db_path = os.fspath(db_path)
+            self.config = config or OutboundWorkerConfig()
+            self.worker_id = worker_id or f"worker_{uuid.uuid4().hex[:8]}"
+            self.queue_store = OutboundQueueStore(db_path=self.db_path)
+            self.safeguards = OutboundSafeguardService(db_path=self.db_path)
+            self.smtp_adapter = smtp_adapter or RegisterItSMTPAdapter()
+            self.repo = MailboxRepository(db_path=self.db_path)
 
     def process_batch(
         self,
@@ -69,11 +101,17 @@ class OutboundWorker:
     ) -> Dict[str, Any]:
         """
         Executes one worker pass:
-        1. Checks master enablement killswitch.
-        2. Leases a batch of eligible jobs.
-        3. Processes each claimed job with safeguards, MIME assembly, and SMTP delivery.
-        4. Records attempt audit history.
+        1. Validates active runtime_config consistency (when configured).
+        2. Checks master enablement killswitch.
+        3. Leases a batch of eligible jobs.
+        4. Processes each claimed job with safeguards, MIME assembly, and SMTP delivery.
+        5. Records attempt audit history.
         """
+        if self.runtime_config is not None:
+            self.runtime_config.validate_consistency(
+                db_path=self.db_path,
+                policy=ResolutionPolicy.CENTRALIZED_OPERATIONAL,
+            )
         results = {
             "worker_id": self.worker_id,
             "processed": 0,
@@ -331,6 +369,13 @@ class OutboundWorker:
             self.queue_store.record_attempt(attempt, "requires_review", review_reason=reason)
             return {"job_id": job.job_id, "final_status": "requires_review", "error": reason}
 
+        # Re-validate runtime consistency immediately before irreversible external SMTP submission
+        if self.runtime_config is not None:
+            self.runtime_config.validate_consistency(
+                db_path=self.db_path,
+                policy=ResolutionPolicy.CENTRALIZED_OPERATIONAL,
+            )
+
         # Execute SMTP submission
         smtp_res: SMTPSubmissionResult = self.smtp_adapter.send_message(
             sender_email=job.sender_email,
@@ -398,6 +443,11 @@ class OutboundWorker:
             # Executes IMAP Sent reconciliation only if explicitly authorized via env flag
             auto_reconcile_enabled = os.getenv("OUTBOUND_AUTO_SENT_RECONCILE", "false").strip().lower() in ("true", "1", "yes")
             if auto_reconcile_enabled:
+                if self.runtime_config is not None:
+                    self.runtime_config.validate_consistency(
+                        db_path=self.db_path,
+                        policy=ResolutionPolicy.CENTRALIZED_OPERATIONAL,
+                    )
                 try:
                     from sales_engine.sending.sent_reconciliation import SentReconciliationService
                     rec_svc = SentReconciliationService(db_path=self.db_path)

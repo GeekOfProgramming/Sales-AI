@@ -38,7 +38,17 @@ from typing import Dict, Any, List, Optional, Tuple
 from sales_engine.inbox.models import MailboxAccountRecord
 from sales_engine.inbox.mailbox_repository import MailboxRepository
 from sales_engine.inbox.sync_service import MailboxSyncOrchestrator
+from sales_engine.inbox.reconciliation_service import MailboxReconciliationService
 from sales_engine.inbox.credential_store import MailboxCredentialStore
+from sales_engine.candidates.candidate_store import CandidateStore
+from sales_engine.sending.review_store import ReviewStore
+from sales_engine.db_resolver import (
+    DatabaseResolutionError,
+    ResolutionPolicy,
+    enforce_protected_roots,
+    resolve_database_path,
+)
+from sales_engine.db_runtime import DatabaseRuntimeConfig
 
 logger = logging.getLogger(__name__)
 
@@ -186,19 +196,83 @@ class ScheduledSyncRunner:
     for the authorized primary sales mailboxes only.
     """
 
+    def _validate_runtime_repo_consistency(self, repo_obj: Any, label: str) -> str:
+        assert self.runtime_config is not None
+        raw_path = getattr(repo_obj, "db_path", None)
+        if not isinstance(raw_path, (str, os.PathLike)):
+            raise DatabaseResolutionError(
+                f"{label} must expose a valid filesystem db_path under centralized runtime_config."
+            )
+        resolved_cwd = resolve_database_path(
+            raw_path,
+            policy=ResolutionPolicy.LEGACY_COMPATIBLE,
+            env={},
+            allow_memory=False,
+            relative_to_repo_root=False,
+            protected_roots=self.runtime_config.protected_roots or None,
+        )
+        self.runtime_config.validate_consistency(
+            db_path=str(resolved_cwd),
+            policy=ResolutionPolicy.CENTRALIZED_OPERATIONAL,
+        )
+        return str(resolved_cwd)
+
     def __init__(
         self,
         mailbox_repo: MailboxRepository,
         credential_store: Optional[MailboxCredentialStore] = None,
         sync_orchestrator: Optional[MailboxSyncOrchestrator] = None,
         lock_dir: Optional[str] = None,
+        *,
+        runtime_config: Optional[DatabaseRuntimeConfig] = None,
     ):
+        self.runtime_config: Optional[DatabaseRuntimeConfig] = None
+        if runtime_config is not None:
+            if not isinstance(runtime_config, DatabaseRuntimeConfig):
+                raise TypeError(
+                    f"runtime_config must be a DatabaseRuntimeConfig or None, not {type(runtime_config).__name__}"
+                )
+            self.runtime_config = runtime_config
+            try:
+                self._validate_runtime_repo_consistency(mailbox_repo, "mailbox_repo.db_path")
+                if sync_orchestrator is not None:
+                    orch_repo = getattr(sync_orchestrator, "repo", None)
+                    self._validate_runtime_repo_consistency(orch_repo, "sync_orchestrator.repo.db_path")
+                if lock_dir is not None and runtime_config.protected_roots:
+                    enforce_protected_roots(
+                        lock_dir,
+                        protected_roots=runtime_config.protected_roots,
+                        label="lock_dir",
+                    )
+            except Exception:
+                self.runtime_config = None
+                raise
+
         self.repo = mailbox_repo
         self.credential_store = credential_store or MailboxCredentialStore()
-        self.orchestrator = sync_orchestrator or MailboxSyncOrchestrator(
-            mailbox_repo=self.repo,
-            credential_store=self.credential_store,
-        )
+        if sync_orchestrator is not None:
+            self.orchestrator = sync_orchestrator
+        elif self.runtime_config is not None:
+            effective_roots = self.runtime_config.protected_roots or None
+            reconciliation_service = MailboxReconciliationService(
+                mailbox_repo=self.repo,
+                candidate_store=CandidateStore(db_path=self.runtime_config.db_path_str),
+                review_store=ReviewStore(
+                    db_path=self.runtime_config.db_path_str,
+                    db_mode=ResolutionPolicy.CENTRALIZED_OPERATIONAL,
+                    protected_roots=effective_roots,
+                ),
+            )
+            self.orchestrator = MailboxSyncOrchestrator(
+                mailbox_repo=self.repo,
+                credential_store=self.credential_store,
+                reconciliation_service=reconciliation_service,
+            )
+        else:
+            self.orchestrator = MailboxSyncOrchestrator(
+                mailbox_repo=self.repo,
+                credential_store=self.credential_store,
+            )
         base_dir = lock_dir or (os.path.dirname(self.repo.db_path) if self.repo.db_path else ".")
         self.lock_path = os.path.join(base_dir, ".mailbox_sync.lock")
 
@@ -221,6 +295,8 @@ class ScheduledSyncRunner:
             is_manual_sync_now: True if triggered by explicit operator action.
                                 When False (unattended), skipped if is_enabled == 0.
         """
+        if self.runtime_config is not None:
+            self._validate_runtime_repo_consistency(self.repo, "mailbox_repo.db_path")
         lock = ScheduledSyncLock(self.lock_path)
         if not lock.acquire():
             return {
@@ -275,6 +351,8 @@ class ScheduledSyncRunner:
         }
 
         for acc_id in accounts_to_sync:
+            if self.runtime_config is not None:
+                self._validate_runtime_repo_consistency(self.repo, "mailbox_repo.db_path")
             account = self.repo.get_account(acc_id)
             if not account:
                 err = f"Account {acc_id} not registered in mailbox repository"

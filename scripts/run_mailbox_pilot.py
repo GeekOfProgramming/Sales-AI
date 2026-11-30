@@ -66,6 +66,11 @@ from sales_engine.db_resolver import (
     enforce_protected_roots,
     resolve_database_path,
 )
+from sales_engine.db_runtime import (
+    DatabaseConfigurationDriftError,
+    DatabaseRuntimeConfig,
+    DatabaseRuntimeConfigHolder,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -178,16 +183,51 @@ HISTORICAL_BACKFILL_ALLOWED_ACCOUNTS: List[str] = [
 MAX_HISTORICAL_BATCH_LIMIT = 50
 
 
+def _validate_mailbox_runtime_config(
+    runtime_config: DatabaseRuntimeConfig,
+    *,
+    db_path: Optional[Union[str, os.PathLike[str]]] = None,
+    db_mode: Optional[ResolutionPolicy] = None,
+    env: Optional[Mapping[str, str]] = None,
+    protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+) -> Tuple[str, Optional[Tuple[Union[str, os.PathLike[str]], ...]]]:
+    if not isinstance(runtime_config, DatabaseRuntimeConfig):
+        raise TypeError(
+            f"runtime_config must be a DatabaseRuntimeConfig or None, not {type(runtime_config).__name__}"
+        )
+    if db_mode is not None:
+        if not isinstance(db_mode, ResolutionPolicy):
+            raise TypeError(f"db_mode must be a ResolutionPolicy or None, not {type(db_mode).__name__}")
+        if db_mode is not ResolutionPolicy.CENTRALIZED_OPERATIONAL:
+            raise DatabaseConfigurationDriftError(
+                f"Mailbox CLI db_mode {db_mode.value!r} conflicts with active centralized runtime_config."
+            )
+    runtime_config.validate_consistency(
+        db_path=db_path,
+        env=env,
+        policy=ResolutionPolicy.CENTRALIZED_OPERATIONAL,
+        protected_roots=protected_roots,
+    )
+    merged_roots = tuple(runtime_config.protected_roots) + (
+        tuple(protected_roots) if protected_roots is not None else ()
+    )
+    return runtime_config.db_path_str, (merged_roots or None)
+
+
 def resolve_mailbox_pilot_db_path(
     db_path: Optional[Union[str, os.PathLike[str]]] = None,
     *,
     db_mode: Optional[ResolutionPolicy] = None,
     env: Optional[Mapping[str, str]] = None,
     protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+    runtime_config: Optional[DatabaseRuntimeConfig] = None,
 ) -> str:
     """
     Resolve the SQLite database path for MailboxPilotRunner without opening SQLite.
 
+    - When ``runtime_config`` is provided: validates the immutable centralized
+      ``DatabaseRuntimeConfig`` against ``db_path``, ``env``, ``db_mode``, and
+      ``protected_roots`` and returns its canonical path.
     - When ``db_mode`` is ``None`` (legacy default): explicit non-empty ``db_path`` wins;
       ``None`` delegates to ``resolve_configured_db_path()`` (P-1 precedence anchored to
       REPO_ROOT). Empty string (``""``) and whitespace-only explicit paths fail closed
@@ -195,6 +235,16 @@ def resolve_mailbox_pilot_db_path(
     - When ``db_mode`` is a ``ResolutionPolicy``: delegates directly to
       ``resolve_database_path(..., policy=db_mode, allow_memory=False)``.
     """
+    if runtime_config is not None:
+        canonical_db, _ = _validate_mailbox_runtime_config(
+            runtime_config,
+            db_path=db_path,
+            db_mode=db_mode,
+            env=env,
+            protected_roots=protected_roots,
+        )
+        return canonical_db
+
     if db_mode is not None and not isinstance(db_mode, ResolutionPolicy):
         raise TypeError(f"db_mode must be a ResolutionPolicy or None, not {type(db_mode).__name__}")
 
@@ -269,16 +319,37 @@ class MailboxPilotRunner:
         *,
         db_mode: Optional[ResolutionPolicy] = None,
         protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+        runtime_config: Optional[DatabaseRuntimeConfig] = None,
     ):
-        self._db_mode = db_mode
-        self._protected_roots = tuple(protected_roots) if protected_roots is not None else None
-        self.db_path = resolve_mailbox_pilot_db_path(
-            db_path=db_path,
-            db_mode=db_mode,
-            protected_roots=self._protected_roots,
-        )
-        self.cred_store = cred_store or MailboxCredentialStore()
-        self.repo = MailboxRepository(db_path=self.db_path)
+        self._runtime_config: Optional[DatabaseRuntimeConfig] = None
+        if runtime_config is not None:
+            canonical_db, effective_roots = _validate_mailbox_runtime_config(
+                runtime_config,
+                db_path=db_path,
+                db_mode=db_mode,
+                protected_roots=protected_roots,
+            )
+            self._runtime_config = runtime_config
+            self._db_mode = ResolutionPolicy.CENTRALIZED_OPERATIONAL
+            self._protected_roots = effective_roots
+            self.db_path = canonical_db
+            self.cred_store = cred_store or MailboxCredentialStore()
+            self.repo = MailboxRepository(
+                db_path=self.db_path,
+                auto_migrate=False,
+                db_mode=ResolutionPolicy.CENTRALIZED_OPERATIONAL,
+                protected_roots=self._protected_roots,
+            )
+        else:
+            self._db_mode = db_mode
+            self._protected_roots = tuple(protected_roots) if protected_roots is not None else None
+            self.db_path = resolve_mailbox_pilot_db_path(
+                db_path=db_path,
+                db_mode=db_mode,
+                protected_roots=self._protected_roots,
+            )
+            self.cred_store = cred_store or MailboxCredentialStore()
+            self.repo = MailboxRepository(db_path=self.db_path)
         self.account = account or get_pilot_account_config()
         self.provider_factory = provider_factory or (
             lambda acc: RegisterItReadOnlyIMAPProvider(account=acc, credential_store=self.cred_store)
@@ -601,8 +672,21 @@ class MailboxPilotRunner:
         # Save pilot account record in repo
         self.repo.save_account(self.account)
 
-        cand_store = CandidateStore(db_path=self.db_path)
-        rev_store = ReviewStore(db_path=self.db_path)
+        if self._runtime_config is not None:
+            self._runtime_config.validate_consistency(
+                db_path=self.db_path,
+                policy=ResolutionPolicy.CENTRALIZED_OPERATIONAL,
+                protected_roots=self._protected_roots,
+            )
+            cand_store = CandidateStore(db_path=self.db_path)
+            rev_store = ReviewStore(
+                db_path=self.db_path,
+                db_mode=ResolutionPolicy.CENTRALIZED_OPERATIONAL,
+                protected_roots=self._protected_roots,
+            )
+        else:
+            cand_store = CandidateStore(db_path=self.db_path)
+            rev_store = ReviewStore(db_path=self.db_path)
         recon_svc = MailboxReconciliationService(
             mailbox_repo=self.repo,
             candidate_store=cand_store,
@@ -1226,6 +1310,8 @@ class MailboxPilotRunner:
             source_db_path=self.db_path,
             dest_dir=backup_dir,
             mode="manual",
+            db_mode=self._db_mode,
+            protected_roots=self._protected_roots,
         )
         if not backup_res.success:
             return {
@@ -1690,8 +1776,21 @@ class MailboxPilotRunner:
             }
 
         # 4. Orchestrate sync using existing MailboxSyncOrchestrator
-        cand_store = CandidateStore(db_path=self.db_path)
-        rev_store = ReviewStore(db_path=self.db_path)
+        if self._runtime_config is not None:
+            self._runtime_config.validate_consistency(
+                db_path=self.db_path,
+                policy=ResolutionPolicy.CENTRALIZED_OPERATIONAL,
+                protected_roots=self._protected_roots,
+            )
+            cand_store = CandidateStore(db_path=self.db_path)
+            rev_store = ReviewStore(
+                db_path=self.db_path,
+                db_mode=ResolutionPolicy.CENTRALIZED_OPERATIONAL,
+                protected_roots=self._protected_roots,
+            )
+        else:
+            cand_store = CandidateStore(db_path=self.db_path)
+            rev_store = ReviewStore(db_path=self.db_path)
         recon_svc = MailboxReconciliationService(
             mailbox_repo=self.repo,
             candidate_store=cand_store,
@@ -1830,6 +1929,7 @@ def main(
     *,
     db_mode: Optional[ResolutionPolicy] = None,
     protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+    runtime_config: Optional[DatabaseRuntimeConfig] = None,
 ):
     parser = argparse.ArgumentParser(
         description="pyBIM Sales-AI: Operator-Controlled Read-Only IMAP Pilot (IMAP-SYNC-02B)",
@@ -1944,6 +2044,21 @@ Examples:
 
     args = parser.parse_args(argv)
 
+    holder = DatabaseRuntimeConfigHolder()
+    active_runtime: Optional[DatabaseRuntimeConfig] = None
+    if runtime_config is not None:
+        if not isinstance(runtime_config, DatabaseRuntimeConfig):
+            raise TypeError(
+                f"runtime_config must be a DatabaseRuntimeConfig or None, not {type(runtime_config).__name__}"
+            )
+        active_runtime = holder.initialize(runtime_config)
+        _validate_mailbox_runtime_config(
+            active_runtime,
+            db_path=args.db_path,
+            db_mode=db_mode,
+            protected_roots=protected_roots,
+        )
+
     # Resolve account configuration
     try:
         account_cfg = get_account_config_by_email(args.account)
@@ -1959,6 +2074,7 @@ Examples:
         account=account_cfg,
         db_mode=db_mode,
         protected_roots=protected_roots,
+        runtime_config=active_runtime,
     )
 
     if not args.command or args.command == "check":
@@ -2021,7 +2137,11 @@ Examples:
 
     # Command: scheduler-status (offline status report)
     if args.command == "scheduler-status":
-        sched_runner = ScheduledSyncRunner(mailbox_repo=runner.repo, credential_store=runner.cred_store)
+        sched_runner = ScheduledSyncRunner(
+            mailbox_repo=runner.repo,
+            credential_store=runner.cred_store,
+            runtime_config=runner._runtime_config,
+        )
         res = sched_runner.get_scheduler_status()
         if args.json:
             print(json.dumps(res, indent=2))
@@ -2391,7 +2511,11 @@ Examples:
                 print(f"ERROR: {msg}")
             sys.exit(3)
 
-        sched_runner = ScheduledSyncRunner(mailbox_repo=runner.repo, credential_store=runner.cred_store)
+        sched_runner = ScheduledSyncRunner(
+            mailbox_repo=runner.repo,
+            credential_store=runner.cred_store,
+            runtime_config=runner._runtime_config,
+        )
         res = sched_runner.execute_scheduled_sync(
             target_account_id=args.account if args.account != PILOT_EMAIL_ADDRESS else None,
             max_batches_per_folder=args.max_batches,

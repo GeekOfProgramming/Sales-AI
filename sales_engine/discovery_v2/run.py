@@ -15,10 +15,17 @@ import logging
 from collections.abc import Sequence
 import os
 from pathlib import Path
-from typing import List, Optional, Union
+import sys
+from typing import List, Optional, Tuple, Union
 
 from sales_engine.candidates.candidate_store import CandidateStore
 from sales_engine.candidates.classifier import CompanyClassifier
+from sales_engine.db_resolver import ResolutionPolicy
+from sales_engine.db_runtime import (
+    DatabaseConfigurationDriftError,
+    DatabaseRuntimeConfig,
+    DatabaseRuntimeConfigHolder,
+)
 from sales_engine.discovery_v2.bridges import Phase10ConsoleBridge
 from sales_engine.discovery_v2.db_path import DiscoveryDbMode, resolve_discovery_db_path
 from sales_engine.discovery_v2.discovery_engine import DiscoveryEngineV2
@@ -29,11 +36,42 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 logger = logging.getLogger(__name__)
 
 
+def _validate_discovery_runtime_config(
+    runtime_config: DatabaseRuntimeConfig,
+    *,
+    db_path: Optional[Union[str, os.PathLike[str]]] = None,
+    db_mode: Optional[DiscoveryDbMode] = None,
+    default_db_mode: Optional[DiscoveryDbMode] = None,
+    protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+) -> Tuple[str, Optional[Tuple[Union[str, os.PathLike[str]], ...]]]:
+    if not isinstance(runtime_config, DatabaseRuntimeConfig):
+        raise TypeError(
+            f"runtime_config must be a DatabaseRuntimeConfig or None, not {type(runtime_config).__name__}"
+        )
+    if db_mode is not None:
+        if not isinstance(db_mode, DiscoveryDbMode):
+            raise TypeError(f"db_mode must be a DiscoveryDbMode, not {type(db_mode).__name__}")
+        if db_mode is not default_db_mode and db_mode is not DiscoveryDbMode.CENTRALIZED_OPERATIONAL:
+            raise DatabaseConfigurationDriftError(
+                f"Discovery CLI db_mode {db_mode.value!r} conflicts with active centralized runtime_config."
+            )
+    runtime_config.validate_consistency(
+        db_path=db_path,
+        policy=ResolutionPolicy.CENTRALIZED_OPERATIONAL,
+        protected_roots=protected_roots,
+    )
+    merged_roots = tuple(runtime_config.protected_roots) + (
+        tuple(protected_roots) if protected_roots is not None else ()
+    )
+    return runtime_config.db_path_str, (merged_roots or None)
+
+
 def get_cli_services(
     db_path: Optional[str] = None,
     *,
     db_mode: DiscoveryDbMode = DiscoveryDbMode.LEGACY_P3,
     protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+    runtime_config: Optional[DatabaseRuntimeConfig] = None,
 ):
     if not isinstance(db_mode, DiscoveryDbMode):
         raise TypeError(f"db_mode must be a DiscoveryDbMode, not {type(db_mode).__name__}")
@@ -43,7 +81,29 @@ def get_cli_services(
         DiscoveryDbMode.CENTRALIZED_STRICT,
         DiscoveryDbMode.CENTRALIZED_LEGACY,
     )
-    if db_mode in centralized_modes:
+    if runtime_config is not None:
+        db, effective_roots = _validate_discovery_runtime_config(
+            runtime_config,
+            db_path=db_path,
+            db_mode=db_mode,
+            default_db_mode=DiscoveryDbMode.LEGACY_P3,
+            protected_roots=protected_roots,
+        )
+        effective_mode = DiscoveryDbMode.CENTRALIZED_OPERATIONAL
+        store = CandidateStore(db_path=db)
+        registry = SourceRegistry(
+            db_path=db,
+            db_mode=effective_mode,
+            protected_roots=effective_roots,
+        )
+        from sales_engine.discovery_v2.bridges import Phase9AuthorityBridge
+
+        authority_bridge = Phase9AuthorityBridge(
+            db_path=store.db_path,
+            db_mode=effective_mode,
+            protected_roots=effective_roots,
+        )
+    elif db_mode in centralized_modes:
         db = resolve_discovery_db_path(
             db_path=db_path,
             mode=db_mode,
@@ -51,7 +111,18 @@ def get_cli_services(
             protected_roots=protected_roots,
         )
         store = CandidateStore(db_path=db)
-        registry = SourceRegistry(db_path=db)
+        registry = SourceRegistry(
+            db_path=db,
+            db_mode=db_mode,
+            protected_roots=protected_roots,
+        )
+        from sales_engine.discovery_v2.bridges import Phase9AuthorityBridge
+
+        authority_bridge = Phase9AuthorityBridge(
+            db_path=store.db_path,
+            db_mode=db_mode,
+            protected_roots=protected_roots,
+        )
     else:
         db = resolve_discovery_db_path(
             db_path=db_path,
@@ -65,9 +136,10 @@ def get_cli_services(
             )
         store = CandidateStore(db_path=db)
         registry = SourceRegistry()
+        from sales_engine.discovery_v2.bridges import Phase9AuthorityBridge
 
-    from sales_engine.discovery_v2.bridges import Phase9AuthorityBridge
-    authority_bridge = Phase9AuthorityBridge(db_path=store.db_path)
+        authority_bridge = Phase9AuthorityBridge(db_path=store.db_path)
+
     classifier = CompanyClassifier(suppression_store=authority_bridge)
     engine = DiscoveryEngineV2(
         candidate_store=store,
@@ -78,7 +150,13 @@ def get_cli_services(
     return store, registry, classifier, engine, bridge
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def main(
+    argv: Optional[List[str]] = None,
+    *,
+    db_mode: Optional[DiscoveryDbMode] = None,
+    protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+    runtime_config: Optional[DatabaseRuntimeConfig] = None,
+) -> int:
     parser = argparse.ArgumentParser(
         prog="discovery_cli",
         description="SalesAI Phase 10 Candidate Discovery & Intelligence CLI (Zero-Send Invariant)",
@@ -126,11 +204,49 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     args = parser.parse_args(argv)
 
+    holder = DatabaseRuntimeConfigHolder()
+    active_runtime: Optional[DatabaseRuntimeConfig] = None
+    if runtime_config is not None:
+        if not isinstance(runtime_config, DatabaseRuntimeConfig):
+            raise TypeError(
+                f"runtime_config must be a DatabaseRuntimeConfig or None, not {type(runtime_config).__name__}"
+            )
+        if db_mode is not None:
+            if not isinstance(db_mode, DiscoveryDbMode):
+                raise TypeError(f"db_mode must be a DiscoveryDbMode or None, not {type(db_mode).__name__}")
+            if db_mode is not DiscoveryDbMode.CENTRALIZED_OPERATIONAL:
+                raise DatabaseConfigurationDriftError(
+                    f"Discovery CLI db_mode {db_mode.value!r} conflicts with active centralized runtime_config."
+                )
+        active_runtime = holder.initialize(runtime_config)
+        holder.validate_active(
+            db_path=args.db,
+            policy=ResolutionPolicy.CENTRALIZED_OPERATIONAL,
+            protected_roots=protected_roots,
+        )
+
     if not args.command:
         parser.print_help()
         return 0
 
-    store, registry, classifier, engine, bridge = get_cli_services(db_path=args.db)
+    if active_runtime is not None:
+        store, registry, classifier, engine, bridge = get_cli_services(
+            db_path=args.db,
+            protected_roots=protected_roots,
+            runtime_config=active_runtime,
+        )
+    elif db_mode is not None:
+        service_kwargs = {
+            "db_path": args.db,
+            "db_mode": db_mode,
+            "protected_roots": protected_roots,
+        }
+        store, registry, classifier, engine, bridge = get_cli_services(**service_kwargs)
+    else:
+        store, registry, classifier, engine, bridge = get_cli_services(
+            db_path=args.db,
+            protected_roots=protected_roots,
+        )
 
     if args.command == "run":
         sources = args.sources or [s.id for s in registry.list_sources(enabled_only=True)]

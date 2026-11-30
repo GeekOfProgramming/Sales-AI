@@ -43,6 +43,11 @@ from sales_engine.db_resolver import (
     enforce_protected_roots,
     resolve_database_path,
 )
+from sales_engine.db_runtime import (
+    DatabaseConfigurationDriftError,
+    DatabaseRuntimeConfig,
+    DatabaseRuntimeConfigHolder,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("migrate_outbound_queue")
@@ -74,16 +79,48 @@ REQUIRED_OUTBOUND_JOB_COLUMNS = [
 ]
 
 
+def _validate_migration_runtime_config(
+    runtime_config: DatabaseRuntimeConfig,
+    *,
+    db_path: Optional[Union[str, os.PathLike[str]]] = None,
+    db_mode: Optional[ResolutionPolicy] = None,
+    env: Optional[Mapping[str, str]] = None,
+    protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+) -> str:
+    if not isinstance(runtime_config, DatabaseRuntimeConfig):
+        raise TypeError(
+            f"runtime_config must be a DatabaseRuntimeConfig or None, not {type(runtime_config).__name__}"
+        )
+    if db_mode is not None:
+        if not isinstance(db_mode, ResolutionPolicy):
+            raise TypeError(f"db_mode must be a ResolutionPolicy or None, not {type(db_mode).__name__}")
+        if db_mode is not ResolutionPolicy.CENTRALIZED_OPERATIONAL:
+            raise DatabaseConfigurationDriftError(
+                f"Migration CLI db_mode {db_mode.value!r} conflicts with active centralized runtime_config."
+            )
+    runtime_config.validate_consistency(
+        db_path=db_path,
+        env=env,
+        policy=ResolutionPolicy.CENTRALIZED_OPERATIONAL,
+        protected_roots=protected_roots,
+    )
+    return runtime_config.db_path_str
+
+
 def resolve_migration_db_path(
     db_path: Optional[Union[str, os.PathLike[str]]] = None,
     *,
     env: Optional[Mapping[str, str]] = None,
     db_mode: Optional[ResolutionPolicy] = None,
     protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+    runtime_config: Optional[DatabaseRuntimeConfig] = None,
 ) -> str:
     """
     Resolve the migration SQLite database path at call time without opening SQLite.
 
+    - When ``runtime_config`` is provided: validates the immutable centralized
+      ``DatabaseRuntimeConfig`` against ``db_path``, ``env``, ``db_mode``, and
+      ``protected_roots`` and returns its canonical path.
     - When ``db_mode`` is ``None`` (legacy default): explicit ``db_path`` >
       ``SALES_OUTREACH_DB`` (evaluated at call time) > ``DEFAULT_DB_PATH``
       (``"data/sales_outreach.db"``). Rejects empty, whitespace-only, and
@@ -91,6 +128,15 @@ def resolve_migration_db_path(
     - When ``db_mode`` is a ``ResolutionPolicy``: delegates directly to
       ``resolve_database_path(..., policy=db_mode, allow_memory=False)``.
     """
+    if runtime_config is not None:
+        return _validate_migration_runtime_config(
+            runtime_config,
+            db_path=db_path,
+            db_mode=db_mode,
+            env=env,
+            protected_roots=protected_roots,
+        )
+
     if db_mode is not None and not isinstance(db_mode, ResolutionPolicy):
         raise TypeError(f"db_mode must be a ResolutionPolicy or None, not {type(db_mode).__name__}")
 
@@ -164,13 +210,19 @@ def run_migration(
     *,
     db_mode: Optional[ResolutionPolicy] = None,
     protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+    runtime_config: Optional[DatabaseRuntimeConfig] = None,
 ) -> Dict[str, Any]:
     resolved_path = resolve_migration_db_path(
         db_path=db_path,
         db_mode=db_mode,
         protected_roots=protected_roots,
+        runtime_config=runtime_config,
     )
-    abs_path = resolved_path if db_mode is not None else os.path.abspath(resolved_path)
+    abs_path = (
+        resolved_path
+        if (runtime_config is not None or db_mode is not None)
+        else os.path.abspath(resolved_path)
+    )
     if not os.path.exists(abs_path):
         raise FileNotFoundError(f"Target database file does not exist: {abs_path}")
 
@@ -398,6 +450,7 @@ def main(
     *,
     db_mode: Optional[ResolutionPolicy] = None,
     protected_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+    runtime_config: Optional[DatabaseRuntimeConfig] = None,
 ):
     parser = argparse.ArgumentParser(description="Migrate Sales-AI database for outbound queue and email scheduling.")
     parser.add_argument(
@@ -408,11 +461,27 @@ def main(
     parser.add_argument("--dry-run", action="store_true", help="Inspect and report required changes without applying them.")
     args = parser.parse_args(argv)
 
+    holder = DatabaseRuntimeConfigHolder()
+    active_runtime: Optional[DatabaseRuntimeConfig] = None
+    if runtime_config is not None:
+        if not isinstance(runtime_config, DatabaseRuntimeConfig):
+            raise TypeError(
+                f"runtime_config must be a DatabaseRuntimeConfig or None, not {type(runtime_config).__name__}"
+            )
+        active_runtime = holder.initialize(runtime_config)
+        _validate_migration_runtime_config(
+            active_runtime,
+            db_path=args.db_path,
+            db_mode=db_mode,
+            protected_roots=protected_roots,
+        )
+
     result = run_migration(
         args.db_path,
         dry_run=args.dry_run,
         db_mode=db_mode,
         protected_roots=protected_roots,
+        runtime_config=active_runtime,
     )
     print("\n--- Migration Preflight Report ---")
     print(f"Target DB: {result['db_path']}")

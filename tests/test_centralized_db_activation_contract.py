@@ -991,8 +991,18 @@ def test_db_final_b4b_remaining_consumers_defaults_remain_legacy_and_no_http_exp
 
 
 def test_db_final_b5a_runtime_foundation_not_auto_activated_in_consumers() -> None:
-    """db_runtime introduces no persistent activation flags; HTTP defaults remain legacy and CLI scripts remain unwired."""
+    """db_runtime introduces no persistent activation flags; HTTP, CLI, and worker defaults remain legacy."""
     import backend.main as main_mod
+    from sales_engine.discovery_v2 import run as discovery_run
+    from sales_engine.inbox import scheduled_sync
+    from sales_engine.sending import outbound_worker
+    from scripts import (
+        backup_manager,
+        migrate_outbound_queue,
+        run_mailbox_pilot,
+        run_outbound_pilot,
+        setup_operators,
+    )
 
     runtime_text = (_DEFAULT_REPO_ROOT / "sales_engine" / "db_runtime.py").read_text(encoding="utf-8")
     assert "SALESAI_DB_RESOLUTION_MODE" not in runtime_text
@@ -1003,26 +1013,59 @@ def test_db_final_b5a_runtime_foundation_not_auto_activated_in_consumers() -> No
     assert main_mod.app.state.db_runtime_holder.active_config is None
     assert main_mod.create_app().state.db_runtime_spec is None
 
-    # No persistent activation flag exists in HTTP composition modules
+    # All CLI entry points and core workers default to runtime_config=None (explicit opt-in only)
+    for fn in (
+        discovery_run.get_cli_services,
+        discovery_run.main,
+        run_mailbox_pilot.resolve_mailbox_pilot_db_path,
+        run_mailbox_pilot.MailboxPilotRunner.__init__,
+        run_mailbox_pilot.main,
+        run_outbound_pilot.resolve_outbound_db_path,
+        run_outbound_pilot.get_outbound_auth_service,
+        run_outbound_pilot.check_draft_eligibility,
+        run_outbound_pilot.admit_draft_to_queue,
+        run_outbound_pilot.get_diagnostics,
+        run_outbound_pilot.execute_single_message_pilot,
+        run_outbound_pilot.main,
+        setup_operators.get_setup_auth_service,
+        setup_operators.cmd_init_admin,
+        setup_operators.cmd_create_user,
+        setup_operators.cmd_list_users,
+        setup_operators.cmd_deactivate_user,
+        setup_operators.cmd_activate_user,
+        setup_operators.main,
+        migrate_outbound_queue.resolve_migration_db_path,
+        migrate_outbound_queue.run_migration,
+        migrate_outbound_queue.main,
+        backup_manager.cmd_backup,
+        backup_manager.main,
+        scheduled_sync.ScheduledSyncRunner.__init__,
+        outbound_worker.OutboundWorker.__init__,
+    ):
+        assert inspect.signature(fn).parameters["runtime_config"].default is None, (
+            f"{fn.__qualname__} must default runtime_config to None"
+        )
+
+    # No persistent activation flag exists in HTTP, CLI, or worker composition modules
     for rel_path in (
         "backend/main.py",
         "backend/sales_ui/router.py",
         "backend/sales_inbox_api.py",
         "backend/sales_analytics_api.py",
+        "sales_engine/discovery_v2/run.py",
+        "sales_engine/inbox/scheduled_sync.py",
+        "sales_engine/sending/outbound_worker.py",
+        "scripts/run_mailbox_pilot.py",
+        "scripts/run_outbound_pilot.py",
+        "scripts/migrate_outbound_queue.py",
+        "scripts/setup_operators.py",
+        "scripts/backup_manager.py",
     ):
         txt = (_DEFAULT_REPO_ROOT / rel_path).read_text(encoding="utf-8")
         assert "SALESAI_DB_RESOLUTION_MODE" not in txt
         assert "CENTRALIZED_DB_ENABLED" not in txt
+        assert "SALESAI_ENABLE_CENTRALIZED_DB" not in txt
 
-    # CLI entry points and backend/operator_auth.py remain unwired to db_runtime (CLI belongs to B5C)
-    unwired_entry_points = [
-        _DEFAULT_REPO_ROOT / "backend" / "operator_auth.py",
-        _DEFAULT_REPO_ROOT / "scripts" / "run_mailbox_pilot.py",
-        _DEFAULT_REPO_ROOT / "scripts" / "run_outbound_pilot.py",
-        _DEFAULT_REPO_ROOT / "scripts" / "migrate_outbound_queue.py",
-        _DEFAULT_REPO_ROOT / "scripts" / "setup_operators.py",
-        _DEFAULT_REPO_ROOT / "scripts" / "backup_manager.py",
-    ]
-    for path in unwired_entry_points:
-        text = path.read_text(encoding="utf-8")
-        assert "db_runtime" not in text, f"Unexpected early db_runtime wiring in {path}"
+    # backend/operator_auth.py remains independent of db_runtime
+    auth_text = (_DEFAULT_REPO_ROOT / "backend" / "operator_auth.py").read_text(encoding="utf-8")
+    assert "db_runtime" not in auth_text
