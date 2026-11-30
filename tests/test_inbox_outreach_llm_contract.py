@@ -569,8 +569,10 @@ def test_backend_generate_drafts_injection_boundary_isolated(
 
     # Start with completely uninitialized app.state (missing both llm_client and sales_llm_client)
     fake_app = SimpleNamespace(state=SimpleNamespace())
+    db_runtime_init_calls: list[object] = []
     ns: dict[str, object] = {
         "app": fake_app,
+        "_initialize_app_db_runtime": lambda target_app: db_runtime_init_calls.append(target_app),
         "threading": threading,
         "asynccontextmanager": asynccontextmanager,
         "FastAPI": object,
@@ -644,6 +646,7 @@ def test_backend_generate_drafts_injection_boundary_isolated(
     m1, m2 = asyncio.run(run_two_lifecycles())
     assert m1 == "cycle-one-model"
     assert m2 == "cycle-two-model"
+    assert db_runtime_init_calls == [fake_app, fake_app]
     gateway_client = ns["get_llm_client"]()
     assert isinstance(gateway_client, SalesLLMClient)
     assert gateway_client.default_model == "qwen2.5-coder:1.5b"

@@ -565,49 +565,56 @@ def test_no_llm_calls_in_sending_module():
 # 10. FASTAPI API INTEGRATION TESTS
 # =========================================================================
 
-def test_api_review_and_send_lifecycle(tmp_path, monkeypatch, sample_draft_dict):
-    from fastapi.testclient import TestClient
-    from backend.main import app
+def test_api_review_and_send_lifecycle(tmp_path, sample_draft_dict):
+    from tests.support.authenticated_client import open_authenticated_test_client
 
     test_db = tmp_path / "api_test.db"
-    monkeypatch.setenv("SALES_OUTREACH_DB", str(test_db))
 
-    client = TestClient(app)
+    with open_authenticated_test_client(test_db) as session:
+        client = session.client
+        headers = session.csrf_headers()
 
-    # 1. Import draft
-    imp_res = client.post("/api/sales/drafts/import", json={"drafts": [sample_draft_dict]})
-    assert imp_res.status_code == 200
-    assert imp_res.json()["imported_count"] == 1
+        # 1. Import draft
+        imp_res = client.post(
+            "/api/sales/drafts/import",
+            json={"drafts": [sample_draft_dict]},
+            headers=headers,
+        )
+        assert imp_res.status_code == 200
+        assert imp_res.json()["imported_count"] == 1
 
-    # 2. Get draft
-    get_res = client.get("/api/sales/drafts/draft:test-001")
-    assert get_res.status_code == 200
-    assert get_res.json()["approval_status"] == "pending_review"
+        # 2. Get draft
+        get_res = client.get("/api/sales/drafts/draft:test-001")
+        assert get_res.status_code == 200
+        assert get_res.json()["approval_status"] == "pending_review"
 
-    # 3. Edit draft
-    edit_res = client.post(
-        "/api/sales/drafts/draft:test-001/edit",
-        json={"subject": "Updated subject line", "reviewer": "editor"},
-    )
-    assert edit_res.status_code == 200
-    assert edit_res.json()["revision"] == 2
-    assert edit_res.json()["approval_status"] == "pending_review"
+        # 3. Edit draft
+        edit_res = client.post(
+            "/api/sales/drafts/draft:test-001/edit",
+            json={"subject": "Updated subject line", "reviewer": "editor"},
+            headers=headers,
+        )
+        assert edit_res.status_code == 200
+        assert edit_res.json()["revision"] == 2
+        assert edit_res.json()["approval_status"] == "pending_review"
 
-    # 4. Approve revision 2
-    app_res = client.post(
-        "/api/sales/drafts/draft:test-001/approve",
-        json={"revision": 2, "reviewer": "approver", "note": "Approved"},
-    )
-    assert app_res.status_code == 200
-    assert app_res.json()["approval_status"] == "approved"
+        # 4. Approve revision 2
+        app_res = client.post(
+            "/api/sales/drafts/draft:test-001/approve",
+            json={"revision": 2, "reviewer": "approver", "note": "Approved"},
+            headers=headers,
+        )
+        assert app_res.status_code == 200
+        assert app_res.json()["approval_status"] == "approved"
 
-    # 5. Send dry run
-    send_res = client.post(
-        "/api/sales/drafts/draft:test-001/send",
-        json={"revision": 2, "dry_run": True},
-    )
-    assert send_res.status_code == 200
-    assert send_res.json()["status"] == "dry_run"
+        # 5. Send dry run
+        send_res = client.post(
+            "/api/sales/drafts/draft:test-001/send",
+            json={"revision": 2, "dry_run": True},
+            headers=headers,
+        )
+        assert send_res.status_code == 200
+        assert send_res.json()["status"] == "dry_run"
 
 
 # =========================================================================
