@@ -111,9 +111,13 @@ REVIEWED_OPTIONAL_PLUGINS: dict[str, str] = {
 APPROVED_UNTRACKED_QA_PATHS: tuple[str, ...] = (
     "scripts/run_isolated_qa.py",
     "tests/support/authenticated_client.py",
+    "tests/support/browser_isolation.py",
     "tests/support/isolated_subprocess.py",
     "tests/conftest.py",
 )
+
+# Dedicated QA Playwright browser cache outside Git, outside operational checkout, and outside user profile
+APPROVED_PLAYWRIGHT_BROWSER_CACHE: Path = (REPO_ROOT.parent / "pw-browsers").resolve()
 
 # Flags that callers must not override through raw pytest_args
 FORBIDDEN_EXTRA_PYTEST_PREFIXES: tuple[str, ...] = (
@@ -455,6 +459,98 @@ def build_disposable_source_tree(
     return dest_tree
 
 
+def _has_chromium_binary(cache_root: Path) -> bool:
+    """Return True if cache_root contains an installed non-symlink Chromium or headless-shell binary."""
+    candidate_patterns = (
+        ("chromium-*", "chrome-win64", "chrome.exe"),
+        ("chromium-*", "chrome-win", "chrome.exe"),
+        ("chromium_headless_shell-*", "chrome-headless-shell-win64", "chrome-headless-shell.exe"),
+        ("chromium_headless_shell-*", "chrome-win", "headless_shell.exe"),
+        ("chromium-*", "chrome-linux", "chrome"),
+        ("chromium_headless_shell-*", "chrome-linux", "headless_shell"),
+    )
+    for top_glob, subdir, exe_name in candidate_patterns:
+        for top_dir in cache_root.glob(top_glob):
+            if _is_reparse_point_or_symlink(top_dir):
+                raise PermissionError(
+                    f"CRITICAL QA ISOLATION FAILURE: Refusing symlink/junction in browser cache: '{top_dir}'"
+                )
+            exe_path = top_dir / subdir / exe_name
+            if exe_path.exists():
+                if _is_reparse_point_or_symlink(top_dir / subdir) or _is_reparse_point_or_symlink(exe_path):
+                    raise PermissionError(
+                        f"CRITICAL QA ISOLATION FAILURE: Refusing symlink/junction browser binary: '{exe_path}'"
+                    )
+                if exe_path.is_file():
+                    return True
+    return False
+
+
+def validate_playwright_browser_cache(
+    cache_dir: Optional[Path] = None,
+    *,
+    approved_cache: Path = APPROVED_PLAYWRIGHT_BROWSER_CACHE,
+    protected_roots: Sequence[Path] = (),
+    repo_root: Path = REPO_ROOT,
+) -> Path:
+    """
+    Fail-closed validator for the explicitly authorized dedicated QA Playwright browser cache.
+    Rejects relative/UNC paths, symlinks/junctions, non-approved external paths, protected roots,
+    and missing Chromium binaries without triggering any automatic download.
+    """
+    raw_target = approved_cache if cache_dir is None else Path(cache_dir)
+    raw_str = str(raw_target)
+    if "\x00" in raw_str or raw_str.startswith(("\\\\", "//")):
+        raise ValueError(f"Invalid browser cache path: '{raw_str}'")
+    if not raw_target.is_absolute():
+        raise ValueError(f"Browser cache path must be absolute: '{raw_str}'")
+
+    # Reject symlinks/NTFS junctions along every component before resolving
+    cur = Path(raw_target.anchor)
+    for part in raw_target.parts[1:]:
+        cur = cur / part
+        if _is_reparse_point_or_symlink(cur):
+            raise PermissionError(
+                f"CRITICAL QA ISOLATION FAILURE: Refusing symlink/junction in browser cache path: '{cur}'"
+            )
+
+    resolved = raw_target.resolve()
+    resolved_approved = approved_cache.resolve()
+    norm_resolved = Path(os.path.normcase(str(resolved)))
+    norm_approved = Path(os.path.normcase(str(resolved_approved)))
+
+    # Reject protected roots (operational checkout, repo checkout, and caller protected roots)
+    forbidden_roots: list[Path] = [repo_root.resolve(), *(Path(p).resolve() for p in protected_roots)]
+    if os.name == "nt":
+        forbidden_roots.append(DEFAULT_PROTECTED_OPERATIONAL_DATA_ROOT.parent.resolve())
+    for root in forbidden_roots:
+        norm_root = Path(os.path.normcase(str(root)))
+        if norm_resolved == norm_root or norm_resolved.is_relative_to(norm_root):
+            raise PermissionError(
+                f"CRITICAL QA ISOLATION FAILURE: Browser cache path resides inside protected root '{root}': '{resolved}'"
+            )
+
+    if norm_resolved != norm_approved:
+        raise PermissionError(
+            f"CRITICAL QA ISOLATION FAILURE: Unapproved browser cache path '{resolved}'. "
+            f"Only the dedicated QA browser cache '{resolved_approved}' is authorized."
+        )
+
+    if not resolved.is_dir():
+        raise FileNotFoundError(
+            f"Approved Playwright browser cache directory does not exist: '{resolved}'. "
+            "Automatic browser downloads are disabled during QA execution."
+        )
+
+    if not _has_chromium_binary(resolved):
+        raise FileNotFoundError(
+            f"Approved Playwright browser cache '{resolved}' does not contain required Chromium binaries. "
+            "Automatic browser downloads are disabled during QA execution."
+        )
+
+    return resolved
+
+
 def run_isolated_qa(
     targets: Sequence[str],
     *,
@@ -467,6 +563,9 @@ def run_isolated_qa(
     pytest_args: Sequence[str] = (),
     extra_protected_roots: Sequence[Path] = (),
     extra_env: Optional[dict[str, str]] = None,
+    allow_browser_cache: bool = False,
+    browser_cache_dir: Optional[Path] = None,
+    approved_browser_cache: Path = APPROVED_PLAYWRIGHT_BROWSER_CACHE,
     capture_output: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     """
@@ -520,6 +619,26 @@ def run_isolated_qa(
         protected_roots.append(DEFAULT_PROTECTED_OPERATIONAL_DATA_ROOT)
     protected_roots.extend(Path(p).resolve() for p in extra_protected_roots)
 
+    if browser_cache_dir is not None and not allow_browser_cache:
+        raise ValueError("browser_cache_dir requires allow_browser_cache=True")
+
+    effective_extra_env: dict[str, str] = dict(extra_env) if extra_env else {}
+    for k in list(effective_extra_env.keys()):
+        if k.upper() == "PLAYWRIGHT_BROWSERS_PATH":
+            raise ValueError(
+                "PLAYWRIGHT_BROWSERS_PATH cannot be passed via extra_env; use allow_browser_cache=True."
+            )
+
+    if allow_browser_cache:
+        validated_browser_cache = validate_playwright_browser_cache(
+            browser_cache_dir,
+            approved_cache=approved_browser_cache,
+            protected_roots=protected_roots,
+            repo_root=resolved_src,
+        )
+        effective_extra_env["PLAYWRIGHT_BROWSERS_PATH"] = str(validated_browser_cache)
+        effective_extra_env["PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD"] = "1"
+
     try:
         run_dir.mkdir(parents=True, exist_ok=False)
         db_dir.mkdir(parents=True, exist_ok=True)
@@ -539,7 +658,7 @@ def run_isolated_qa(
             research_cache_db_path=db_dir / "research_cache_qa.db",
             api_secrets_dir=secrets_dir,
             protected_roots=protected_roots,
-            extra_env=extra_env,
+            extra_env=effective_extra_env or None,
         )
 
         pytest_cli_args: list[str] = [
@@ -627,6 +746,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=None,
         help="Optional approved temporary base directory for disposable runner directory",
     )
+    parser.add_argument(
+        "--allow-browser-cache",
+        action="store_true",
+        help="Explicitly authorize the dedicated QA Playwright Chromium browser cache (C:\\Sales-AI-Dev\\pw-browsers)",
+    )
+    parser.add_argument(
+        "--browser-cache",
+        type=Path,
+        default=None,
+        help="Optional explicit browser cache path (must match the approved dedicated QA browser cache; requires --allow-browser-cache)",
+    )
     args = parser.parse_args(argv)
 
     extra_pytest_args: list[str] = []
@@ -642,6 +772,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         noconftest=args.noconftest,
         trace_plugins=args.trace_plugins,
         pytest_args=extra_pytest_args,
+        allow_browser_cache=args.allow_browser_cache,
+        browser_cache_dir=args.browser_cache,
     )
     return result.returncode
 

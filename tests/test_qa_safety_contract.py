@@ -712,3 +712,227 @@ def test_explicit_optional_async_plugin_loading_and_safety_boundaries(
     assert "AssertionError" in (res_async_fail.stdout + res_async_fail.stderr)
     assert sibling_marker.read_text(encoding="utf-8") == "KEEP"
     assert not list(temp_base.glob("sqa_*"))
+
+
+# =============================================================================
+# 5. Explicitly Authorized Isolated Browser Cache Infrastructure (QA-01D-BROWSER-SETUP)
+# =============================================================================
+
+
+def _create_synthetic_chromium_cache(cache_dir: Path) -> Path:
+    """Create a synthetic approved Chromium cache layout with a mock non-symlink binary."""
+    if os.name == "nt":
+        exe = cache_dir / "chromium-1255" / "chrome-win64" / "chrome.exe"
+    else:
+        exe = cache_dir / "chromium-1255" / "chrome-linux" / "chrome"
+    exe.parent.mkdir(parents=True, exist_ok=True)
+    exe.write_bytes(b"MOCK_CHROMIUM_BINARY")
+    return cache_dir
+
+
+def test_browser_cache_validation_rejects_external_protected_junction_and_missing_binaries(
+    tmp_path: Path,
+) -> None:
+    """Unit checks (C, D, E, H): validate_playwright_browser_cache fails closed without downloading."""
+    fake_repo = tmp_path / "dev_repo"
+    fake_repo.mkdir()
+    approved_cache = _create_synthetic_chromium_cache(tmp_path / "approved_pw_browsers")
+    synthetic_protected = (tmp_path / "protected_ops_root").resolve()
+    synthetic_protected.mkdir()
+
+    # Approved cache with synthetic binary succeeds
+    validated = qa_runner.validate_playwright_browser_cache(
+        approved_cache,
+        approved_cache=approved_cache,
+        protected_roots=[synthetic_protected],
+        repo_root=fake_repo,
+    )
+    assert validated == approved_cache.resolve()
+
+    # C. Unexpected external cache path rejected
+    external_cache = _create_synthetic_chromium_cache(tmp_path / "external_pw_browsers")
+    with pytest.raises(PermissionError, match="Unapproved browser cache path"):
+        qa_runner.validate_playwright_browser_cache(
+            external_cache,
+            approved_cache=approved_cache,
+            protected_roots=[synthetic_protected],
+            repo_root=fake_repo,
+        )
+
+    # D. Protected roots (and repo-internal cache) rejected
+    protected_cache = _create_synthetic_chromium_cache(synthetic_protected / "pw-browsers")
+    with pytest.raises(PermissionError, match="protected root"):
+        qa_runner.validate_playwright_browser_cache(
+            protected_cache,
+            approved_cache=protected_cache,
+            protected_roots=[synthetic_protected],
+            repo_root=fake_repo,
+        )
+
+    repo_cache = _create_synthetic_chromium_cache(fake_repo / "pw-browsers")
+    with pytest.raises(PermissionError, match="protected root"):
+        qa_runner.validate_playwright_browser_cache(
+            repo_cache,
+            approved_cache=repo_cache,
+            protected_roots=[synthetic_protected],
+            repo_root=fake_repo,
+        )
+
+    # H. Missing cache directory or missing Chromium binary fails clearly without downloading
+    missing_dir = tmp_path / "missing_pw_browsers"
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        qa_runner.validate_playwright_browser_cache(
+            missing_dir,
+            approved_cache=missing_dir,
+            protected_roots=[synthetic_protected],
+            repo_root=fake_repo,
+        )
+
+    empty_cache = tmp_path / "empty_pw_browsers"
+    empty_cache.mkdir()
+    with pytest.raises(FileNotFoundError, match="does not contain required Chromium binaries"):
+        qa_runner.validate_playwright_browser_cache(
+            empty_cache,
+            approved_cache=empty_cache,
+            protected_roots=[synthetic_protected],
+            repo_root=fake_repo,
+        )
+
+    # E. Junction or symlink redirection in cache path rejected
+    link_cache = tmp_path / "junction_pw_browsers"
+    created_link = False
+    try:
+        os.symlink(approved_cache, link_cache, target_is_directory=True)
+        created_link = True
+    except OSError:
+        if os.name == "nt":
+            res = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link_cache), str(approved_cache)],
+                capture_output=True,
+                text=True,
+            )
+            created_link = res.returncode == 0
+
+    if created_link:
+        try:
+            with pytest.raises(PermissionError, match="symlink/junction"):
+                qa_runner.validate_playwright_browser_cache(
+                    link_cache,
+                    approved_cache=approved_cache,
+                    protected_roots=[synthetic_protected],
+                    repo_root=fake_repo,
+                )
+        finally:
+            if link_cache.exists() or os.path.islink(link_cache):
+                if os.name == "nt":
+                    subprocess.run(["cmd", "/c", "rmdir", str(link_cache)], capture_output=True)
+                else:
+                    link_cache.unlink()
+
+
+def test_browser_cache_opt_in_preserves_env_scrubbing_sqlite_guards_plugins_and_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Runner checks (A, B, F, G, I, J): default mode ignores ambient cache; opt-in browser mode preserves all guards."""
+    fake_repo = _create_synthetic_repo(tmp_path)
+    temp_base = tmp_path / "browser_runner_temp"
+    temp_base.mkdir()
+    sibling_keep = temp_base / "keep_browser_sibling.txt"
+    sibling_keep.write_text("KEEP", encoding="utf-8")
+
+    approved_cache = _create_synthetic_chromium_cache(tmp_path / "approved_qa_pw_browsers")
+    synthetic_protected = (tmp_path / "browser_protected_data").resolve()
+    synthetic_protected.mkdir()
+    forbidden_db = synthetic_protected / "sales_outreach.db"
+
+    # Inject ambient browser override and fake secrets into parent env
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path / "ambient_user_browsers"))
+    monkeypatch.setenv("GEMINI_API_KEY", "FAKE_GEMINI_SECRET")
+    monkeypatch.setenv("BRAVE_API_KEY", "FAKE_BRAVE_SECRET")
+    monkeypatch.setenv("SMTP_PASSWORD", "FAKE_SMTP_SECRET")
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-p evil_ambient_plugin")
+    monkeypatch.setenv("PYTEST_PLUGINS", "evil_ambient_plugin")
+
+    # A. Default mode does NOT inherit ambient PLAYWRIGHT_BROWSERS_PATH
+    default_probe = fake_repo / "tests" / "test_browser_default_probe.py"
+    default_probe.write_text(
+        "import os\n"
+        "def test_no_ambient_browser_path_in_default_mode():\n"
+        "    assert 'PLAYWRIGHT_BROWSERS_PATH' not in os.environ\n",
+        encoding="utf-8",
+    )
+    res_default = qa_runner.run_isolated_qa(
+        ["tests/test_browser_default_probe.py"],
+        source_root=fake_repo,
+        python_exe=Path(sys.executable),
+        temp_base=temp_base,
+        capture_output=True,
+    )
+    assert res_default.returncode == 0, res_default.stdout + res_default.stderr
+    assert not list(temp_base.glob("sqa_*"))
+
+    # Smuggling PLAYWRIGHT_BROWSERS_PATH via extra_env or passing browser_cache_dir without opt-in fails closed
+    with pytest.raises(ValueError, match="allow_browser_cache=True"):
+        qa_runner.run_isolated_qa(
+            ["tests/test_browser_default_probe.py"],
+            source_root=fake_repo,
+            python_exe=Path(sys.executable),
+            temp_base=temp_base,
+            browser_cache_dir=approved_cache,
+        )
+    with pytest.raises(ValueError, match="PLAYWRIGHT_BROWSERS_PATH"):
+        qa_runner.run_isolated_qa(
+            ["tests/test_browser_default_probe.py"],
+            source_root=fake_repo,
+            python_exe=Path(sys.executable),
+            temp_base=temp_base,
+            extra_env={"PLAYWRIGHT_BROWSERS_PATH": str(approved_cache)},
+        )
+
+    # I. Unapproved pytest plugins remain rejected in browser mode
+    with pytest.raises(ValueError, match="Unreviewed pytest plugin"):
+        qa_runner.run_isolated_qa(
+            ["tests/test_browser_default_probe.py"],
+            source_root=fake_repo,
+            python_exe=Path(sys.executable),
+            temp_base=temp_base,
+            allow_browser_cache=True,
+            approved_browser_cache=approved_cache,
+            plugins=["unapproved_browser_plugin"],
+        )
+
+    # B, F, G, J. Explicit approved browser mode exposes ONLY approved cache while preserving scrubbing, SQLite guards, and cleanup
+    browser_probe = fake_repo / "tests" / "test_browser_opt_in_probe.py"
+    browser_probe.write_text(
+        "import os, sqlite3\n"
+        "from pathlib import Path\n"
+        "import pytest\n"
+        "def test_browser_mode_env_and_sqlite_guard():\n"
+        f"    assert Path(os.environ['PLAYWRIGHT_BROWSERS_PATH']).resolve() == Path({str(approved_cache.resolve())!r})\n"
+        "    assert os.environ.get('PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD') == '1'\n"
+        "    assert 'GEMINI_API_KEY' not in os.environ\n"
+        "    assert 'BRAVE_API_KEY' not in os.environ\n"
+        "    assert 'SMTP_PASSWORD' not in os.environ\n"
+        "    assert 'PYTEST_ADDOPTS' not in os.environ\n"
+        "    assert 'PYTEST_PLUGINS' not in os.environ\n"
+        "    assert os.environ.get('PYTEST_DISABLE_PLUGIN_AUTOLOAD') == '1'\n"
+        "    assert os.environ.get('EMAIL_SEND_ENABLED') == 'false'\n"
+        "    assert os.environ.get('OUTBOUND_SEND_ENABLED') == 'false'\n"
+        f"    with pytest.raises(PermissionError, match='CRITICAL QA ISOLATION GUARD'):\n"
+        f"        sqlite3.connect({str(forbidden_db)!r})\n",
+        encoding="utf-8",
+    )
+    res_browser = qa_runner.run_isolated_qa(
+        ["tests/test_browser_opt_in_probe.py"],
+        source_root=fake_repo,
+        python_exe=Path(sys.executable),
+        temp_base=temp_base,
+        allow_browser_cache=True,
+        approved_browser_cache=approved_cache,
+        extra_protected_roots=[synthetic_protected],
+        capture_output=True,
+    )
+    assert res_browser.returncode == 0, res_browser.stdout + res_browser.stderr
+    assert not forbidden_db.exists()
+    assert sibling_keep.read_text(encoding="utf-8") == "KEEP"
+    assert not list(temp_base.glob("sqa_*"))

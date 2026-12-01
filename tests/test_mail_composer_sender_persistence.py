@@ -232,38 +232,114 @@ def test_composer_html_dom_sender_defaults_and_js_hook(test_client, disposable_e
     assert "formData.set('account_id', accountSelect.value)" in resp.text
 
 
-def test_playwright_browser_sender_persistence(test_client, disposable_env):
+def test_playwright_browser_sender_persistence(auth_session, disposable_env):
     """
-    Task D: Browser-level JavaScript DOM verification using Playwright Chromium headless.
-    Conditionally skips ONLY if the Playwright Chromium binary is absent in the isolated QA environment.
+    Task D: Real browser-level JavaScript DOM & SQLite persistence verification using
+    Playwright Chromium headless through the isolated loopback server and browser context.
+    Never skips on missing executable; verifies external-request denial, sender selection,
+    draft persistence, UI reload state, and synthetic SQLite state.
     """
-    from playwright.sync_api import sync_playwright, Error as PlaywrightError
+    import urllib.parse
+    from playwright.sync_api import sync_playwright
+    from tests.support.browser_isolation import (
+        open_isolated_chromium_context,
+        run_loopback_asgi_server,
+    )
 
-    resp = test_client.get("/sales/mail-operations/compose")
-    assert resp.status_code == 200
+    with run_loopback_asgi_server(auth_session.app) as base_url:
+        with sync_playwright() as p:
+            with open_isolated_chromium_context(
+                p,
+                allowed_origins=[base_url],
+                headless=True,
+            ) as browser_session:
+                assert browser_session.browser_version.startswith("159.")
+                assert auth_session.session_token, "Expected authenticated session token"
+                browser_session.context.add_cookies(
+                    [
+                        {
+                            "name": "sales_session",
+                            "value": auth_session.session_token,
+                            "url": base_url,
+                        }
+                    ]
+                )
 
-    with sync_playwright() as p:
-        try:
-            browser = p.chromium.launch(headless=True)
-        except PlaywrightError as exc:
-            if "Executable doesn't exist" in str(exc):
-                pytest.skip(f"Playwright Chromium executable unavailable in isolated QA environment: {exc}")
-            raise
-        page = browser.new_page()
+                page = browser_session.context.new_page()
+                page.goto(f"{base_url}/sales/mail-operations/compose", wait_until="networkidle")
 
-        # Load content into browser DOM
-        page.set_content(resp.text)
+                # Verify external-request and unrelated-loopback-port denial controls
+                import socket
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as unused_sock:
+                    unused_sock.bind(("127.0.0.1", 0))
+                    other_port = unused_sock.getsockname()[1]
 
-        # Verify DOM initial state
-        initial_acc = page.eval_on_selector("#account_id", "el => el.value")
-        assert initial_acc == "acc_info_com"
+                probes_blocked = page.evaluate(
+                    """async (otherPort) => {
+                        const results = [];
+                        for (const url of [
+                            'https://external-probe.example.invalid/telemetry',
+                            `http://127.0.0.1:${otherPort}/unrelated-service`
+                        ]) {
+                            try {
+                                await fetch(url);
+                                results.push(false);
+                            } catch (e) {
+                                results.push(true);
+                            }
+                        }
+                        return results;
+                    }""",
+                    other_port,
+                )
+                assert probes_blocked == [True, True]
+                assert any(
+                    "external-probe.example.invalid" in u for u in browser_session.blocked_urls
+                )
+                assert any(
+                    f"127.0.0.1:{other_port}" in u for u in browser_session.blocked_urls
+                )
 
-        # Change select option in browser
-        page.select_option("#account_id", "acc_info_it")
-        changed_acc = page.eval_on_selector("#account_id", "el => el.value")
-        assert changed_acc == "acc_info_it"
+                # Verify initial DOM state
+                assert page.eval_on_selector("#account_id", "el => el.value") == "acc_info_com"
 
-        browser.close()
+                # Select acc_info_it in browser, fill draft fields, and submit via Save Draft button
+                page.select_option("#account_id", "acc_info_it")
+                assert page.eval_on_selector("#account_id", "el => el.value") == "acc_info_it"
+                page.fill("#to_addresses", "partner@example.it")
+                page.fill("#subject", "Browser Sender Persistence Check")
+                page.click("#rich_body_editor")
+                page.keyboard.type("Hello from isolated Chromium.")
+
+                with page.expect_navigation(wait_until="networkidle"):
+                    page.click('button[name="action_type"][value="save"]')
+
+                assert "draft_id=" in page.url
+                draft_id = urllib.parse.parse_qs(urllib.parse.urlparse(page.url).query)["draft_id"][0]
+
+                # Verify reopened UI state retains acc_info_it (no silent fallback to acc_info_com)
+                assert page.eval_on_selector("#account_id", "el => el.value") == "acc_info_it"
+                assert page.eval_on_selector("#to_addresses", "el => el.value") == "partner@example.it"
+                assert page.eval_on_selector("#subject", "el => el.value") == "Browser Sender Persistence Check"
+
+                # Verify durable synthetic SQLite persistence
+                saved = disposable_env["repo"].get_draft(draft_id)
+                assert saved is not None
+                assert saved.account_id == "acc_info_it"
+                assert saved.sender_email == "info@pybim.it"
+                assert saved.to_addresses == ["partner@example.it"]
+                assert saved.subject == "Browser Sender Persistence Check"
+                assert "Hello from isolated Chromium." in (saved.body_plain_text or "")
+                assert saved.draft_status == "draft"
+
+                # Verify zero unintended outbound jobs, SMTP dispatch, or sent history
+                with sqlite3.connect(disposable_env["db_path"]) as conn:
+                    queued_or_sent = conn.execute(
+                        "SELECT COUNT(*) FROM mailbox_drafts WHERE draft_status != 'draft'"
+                    ).fetchone()[0]
+                    assert queued_or_sent == 0
+                    sent_msgs = conn.execute("SELECT COUNT(*) FROM mailbox_messages").fetchone()[0]
+                    assert sent_msgs == 0
 
 
 def test_unauthorized_sender_rejection(test_client, disposable_env):
