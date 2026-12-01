@@ -10,17 +10,16 @@ Verifies:
 6. Verifies direct navigation to target routes via dropdown clicks without nav scrolling.
 """
 
-import os
-import time
-import tempfile
-import threading
 import pytest
-import uvicorn
 from playwright.sync_api import sync_playwright
 
 from sales_engine.inbox.mailbox_repository import MailboxRepository
 from sales_engine.inbox.models import MailboxAccountRecord
 from backend.operator_auth import get_auth_service, init_auth_schema
+from tests.support.browser_isolation import (
+    open_isolated_chromium_context,
+    run_loopback_asgi_server,
+)
 
 
 @pytest.fixture(scope="function")
@@ -29,7 +28,9 @@ def geometry_server(tmp_path, monkeypatch):
     monkeypatch.setenv("SALES_OUTREACH_DB", test_db)
     monkeypatch.setenv("SALESAI_DB_PATH", test_db)
     monkeypatch.setenv("SALESAI_CANDIDATES_DB", test_db)
+    monkeypatch.setenv("OUTBOUND_SEND_ENABLED", "false")
     monkeypatch.setenv("EMAIL_SEND_ENABLED", "false")
+    monkeypatch.setenv("PILOT_ALLOW_LIVE_SEND", "false")
 
     repo = MailboxRepository(db_path=test_db)
     repo.apply_migrations()
@@ -59,23 +60,13 @@ def geometry_server(tmp_path, monkeypatch):
     session_token = auth.create_session(user.user_id)
 
     from backend.main import app
-    port = 8899
-    config = uvicorn.Config(
-        app,
-        host="127.0.0.1",
-        port=port,
-        log_level="error",
-    )
-    server = uvicorn.Server(config)
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
-
-    time.sleep(2)
-    base_url = f"http://127.0.0.1:{port}"
-    yield {"base_url": base_url, "db_path": test_db, "session_token": session_token}
-
-    server.should_exit = True
-    thread.join(timeout=3)
+    with run_loopback_asgi_server(app) as base_url:
+        yield {
+            "base_url": base_url,
+            "db_path": test_db,
+            "session_token": session_token,
+            "reports_dir": tmp_path / "reports",
+        }
 
 
 def auth_page(page, base_url, session_token):
@@ -111,65 +102,65 @@ def test_administration_all_items_visible_and_clickable_without_nav_scroll(geome
     ]
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        for w, h in viewports:
-            page = browser.new_page(viewport={"width": w, "height": h})
-            auth_page(page, base_url, session_token)
-            page.goto(f"{base_url}/sales/analytics")
-            page.wait_for_load_state("networkidle")
+        with open_isolated_chromium_context(p, allowed_origins=[base_url], headless=True) as bs:
+            for w, h in viewports:
+                page = bs.context.new_page()
+                page.set_viewport_size({"width": w, "height": h})
+                auth_page(page, base_url, session_token)
+                page.goto(f"{base_url}/sales/analytics")
+                page.wait_for_load_state("networkidle")
 
-            admin_btn = page.locator("#nav-admin-btn")
-            assert admin_btn.is_visible()
-            admin_btn.click()
-            page.wait_for_timeout(200)
+                admin_btn = page.locator("#nav-admin-btn")
+                assert admin_btn.is_visible()
+                admin_btn.click()
+                page.wait_for_timeout(200)
 
-            # Measure Administration dropdown geometry
-            metrics = page.evaluate('''() => {
-                const nav = document.querySelector(".nav-bar-unified");
-                const header = document.querySelector(".app-header-unified");
-                const menu = document.querySelector(".nav-dropdown-menu-right");
-                const items = Array.from(menu.querySelectorAll(".nav-dropdown-item"));
+                # Measure Administration dropdown geometry
+                metrics = page.evaluate('''() => {
+                    const nav = document.querySelector(".nav-bar-unified");
+                    const header = document.querySelector(".app-header-unified");
+                    const menu = document.querySelector(".nav-dropdown-menu-right");
+                    const items = Array.from(menu.querySelectorAll(".nav-dropdown-item"));
 
-                return {
-                    navScrollTop: nav.scrollTop,
-                    navScrollLeft: nav.scrollLeft,
-                    navClientHeight: nav.clientHeight,
-                    menuRect: menu.getBoundingClientRect(),
-                    items: items.map(it => {
-                        const r = it.getBoundingClientRect();
-                        const cx = r.left + r.width / 2;
-                        const cy = r.top + r.height / 2;
-                        const elAtPoint = document.elementFromPoint(cx, cy);
-                        return {
-                            text: it.innerText.trim(),
-                            rect: { top: r.top, bottom: r.bottom, left: r.left, right: r.right, height: r.height },
-                            hitTargetMatches: it.contains(elAtPoint)
-                        };
-                    })
-                };
-            }''')
+                    return {
+                        navScrollTop: nav.scrollTop,
+                        navScrollLeft: nav.scrollLeft,
+                        navClientHeight: nav.clientHeight,
+                        menuRect: menu.getBoundingClientRect(),
+                        items: items.map(it => {
+                            const r = it.getBoundingClientRect();
+                            const cx = r.left + r.width / 2;
+                            const cy = r.top + r.height / 2;
+                            const elAtPoint = document.elementFromPoint(cx, cy);
+                            return {
+                                text: it.innerText.trim(),
+                                rect: { top: r.top, bottom: r.bottom, left: r.left, right: r.right, height: r.height },
+                                hitTargetMatches: it.contains(elAtPoint)
+                            };
+                        })
+                    };
+                }''')
 
-            # 1. Zero scrolling required in nav
-            assert metrics["navScrollTop"] == 0, f"Nav bar scrollTop was {metrics['navScrollTop']} (expected 0) at {w}x{h}"
-            assert metrics["navScrollLeft"] == 0, f"Nav bar scrollLeft was {metrics['navScrollLeft']} (expected 0) at {w}x{h}"
+                # 1. Zero scrolling required in nav
+                assert metrics["navScrollTop"] == 0, f"Nav bar scrollTop was {metrics['navScrollTop']} (expected 0) at {w}x{h}"
+                assert metrics["navScrollLeft"] == 0, f"Nav bar scrollLeft was {metrics['navScrollLeft']} (expected 0) at {w}x{h}"
 
-            # 2. All 5 links present
-            items = metrics["items"]
-            item_texts = [it["text"] for it in items]
-            expected_links = ["Excluded Companies", "Do Not Contact", "Watchlist", "Settings", "Users"]
-            for exp in expected_links:
-                assert any(exp in txt for txt in item_texts), f"Link '{exp}' missing in Admin dropdown at {w}x{h}"
+                # 2. All 5 links present
+                items = metrics["items"]
+                item_texts = [it["text"] for it in items]
+                expected_links = ["Excluded Companies", "Do Not Contact", "Watchlist", "Settings", "Users"]
+                for exp in expected_links:
+                    assert any(exp in txt for txt in item_texts), f"Link '{exp}' missing in Admin dropdown at {w}x{h}"
 
-            # 3. Every link is fully visible (hit target matches, not covered or clipped by ancestors)
-            for it in items:
-                assert it["hitTargetMatches"] is True, f"Link '{it['text']}' was clipped or obscured at {w}x{h}: {it}"
-                assert it["rect"]["height"] > 20, f"Link '{it['text']}' had invalid height: {it['rect']}"
+                # 3. Every link is fully visible (hit target matches, not covered or clipped by ancestors)
+                for it in items:
+                    assert it["hitTargetMatches"] is True, f"Link '{it['text']}' was clipped or obscured at {w}x{h}: {it}"
+                    assert it["rect"]["height"] > 20, f"Link '{it['text']}' had invalid height: {it['rect']}"
 
-            # 4. Dropdown sits below trigger, floating over main content (top > 40px)
-            assert metrics["menuRect"]["top"] >= 40, f"Menu did not position below header at {w}x{h}"
+                # 4. Dropdown sits below trigger, floating over main content (top > 40px)
+                assert metrics["menuRect"]["top"] >= 40, f"Menu did not position below header at {w}x{h}"
 
-            page.close()
-        browser.close()
+                page.close()
 
 
 def test_all_dropdown_groups_unclipped_across_viewports(geometry_server):
@@ -195,55 +186,55 @@ def test_all_dropdown_groups_unclipped_across_viewports(geometry_server):
     ]
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        for w, h in viewports:
-            page = browser.new_page(viewport={"width": w, "height": h})
-            auth_page(page, base_url, session_token)
-            page.goto(f"{base_url}/sales/analytics")
-            page.wait_for_load_state("networkidle")
+        with open_isolated_chromium_context(p, allowed_origins=[base_url], headless=True) as bs:
+            for w, h in viewports:
+                page = bs.context.new_page()
+                page.set_viewport_size({"width": w, "height": h})
+                auth_page(page, base_url, session_token)
+                page.goto(f"{base_url}/sales/analytics")
+                page.wait_for_load_state("networkidle")
 
-            for name, trigger_sel, menu_sel in dropdowns:
-                btn = page.locator(trigger_sel)
-                assert btn.is_visible(), f"Trigger {trigger_sel} not visible at {w}x{h}"
-                btn.click()
-                page.wait_for_timeout(150)
+                for name, trigger_sel, menu_sel in dropdowns:
+                    btn = page.locator(trigger_sel)
+                    assert btn.is_visible(), f"Trigger {trigger_sel} not visible at {w}x{h}"
+                    btn.click()
+                    page.wait_for_timeout(150)
 
-                # Validate menu item geometry & unclipped visibility
-                metrics = page.evaluate('''(menuSelector) => {
-                    const nav = document.querySelector(".nav-bar-unified");
-                    const menu = document.querySelector(menuSelector);
-                    const items = Array.from(menu.querySelectorAll(".nav-dropdown-item"));
+                    # Validate menu item geometry & unclipped visibility
+                    metrics = page.evaluate('''(menuSelector) => {
+                        const nav = document.querySelector(".nav-bar-unified");
+                        const menu = document.querySelector(menuSelector);
+                        const items = Array.from(menu.querySelectorAll(".nav-dropdown-item"));
 
-                    return {
-                        navScrollTop: nav.scrollTop,
-                        navScrollLeft: nav.scrollLeft,
-                        items: items.map(it => {
-                            const r = it.getBoundingClientRect();
-                            const cx = r.left + r.width / 2;
-                            const cy = r.top + r.height / 2;
-                            const elAtPoint = document.elementFromPoint(cx, cy);
-                            return {
-                                text: it.innerText.trim(),
-                                hitTargetMatches: it.contains(elAtPoint),
-                                height: r.height
-                            };
-                        })
-                    };
-                }''', menu_sel)
+                        return {
+                            navScrollTop: nav.scrollTop,
+                            navScrollLeft: nav.scrollLeft,
+                            items: items.map(it => {
+                                const r = it.getBoundingClientRect();
+                                const cx = r.left + r.width / 2;
+                                const cy = r.top + r.height / 2;
+                                const elAtPoint = document.elementFromPoint(cx, cy);
+                                return {
+                                    text: it.innerText.trim(),
+                                    hitTargetMatches: it.contains(elAtPoint),
+                                    height: r.height
+                                };
+                            })
+                        };
+                    }''', menu_sel)
 
-                assert metrics["navScrollTop"] == 0, f"Nav scrollTop != 0 for {name} at {w}x{h}"
-                assert len(metrics["items"]) > 0, f"No items found in {name} menu at {w}x{h}"
+                    assert metrics["navScrollTop"] == 0, f"Nav scrollTop != 0 for {name} at {w}x{h}"
+                    assert len(metrics["items"]) > 0, f"No items found in {name} menu at {w}x{h}"
 
-                for it in metrics["items"]:
-                    assert it["hitTargetMatches"] is True, f"Item '{it['text']}' in '{name}' was clipped or covered at {w}x{h}"
-                    assert it["height"] > 20, f"Item '{it['text']}' in '{name}' had invalid height at {w}x{h}"
+                    for it in metrics["items"]:
+                        assert it["hitTargetMatches"] is True, f"Item '{it['text']}' in '{name}' was clipped or covered at {w}x{h}"
+                        assert it["height"] > 20, f"Item '{it['text']}' in '{name}' had invalid height at {w}x{h}"
 
-                # Close dropdown before testing next
-                page.click("body", position={"x": 5, "y": 5})
-                page.wait_for_timeout(100)
+                    # Close dropdown before testing next
+                    page.click("body", position={"x": 5, "y": 5})
+                    page.wait_for_timeout(100)
 
-            page.close()
-        browser.close()
+                page.close()
 
 
 def test_open_dropdown_screenshots_captured(geometry_server):
@@ -252,29 +243,34 @@ def test_open_dropdown_screenshots_captured(geometry_server):
     """
     base_url = geometry_server["base_url"]
     session_token = geometry_server["session_token"]
-    os.makedirs("tests/reports", exist_ok=True)
+    reports_dir = geometry_server["reports_dir"]
+    reports_dir.mkdir(parents=True, exist_ok=True)
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        for w, h in [(1440, 900), (1024, 768)]:
-            # 1. Administration open
-            page = browser.new_page(viewport={"width": w, "height": h})
-            auth_page(page, base_url, session_token)
-            page.goto(f"{base_url}/sales/analytics")
-            page.wait_for_load_state("networkidle")
-            page.click("#nav-admin-btn")
-            page.wait_for_timeout(200)
-            page.screenshot(path=f"tests/reports/admin_open_{w}x{h}.png")
-            page.close()
+        with open_isolated_chromium_context(p, allowed_origins=[base_url], headless=True) as bs:
+            for w, h in [(1440, 900), (1024, 768)]:
+                # 1. Administration open
+                page = bs.context.new_page()
+                page.set_viewport_size({"width": w, "height": h})
+                auth_page(page, base_url, session_token)
+                page.goto(f"{base_url}/sales/analytics")
+                page.wait_for_load_state("networkidle")
+                page.click("#nav-admin-btn")
+                page.wait_for_timeout(200)
+                admin_shot = reports_dir / f"admin_open_{w}x{h}.png"
+                page.screenshot(path=str(admin_shot))
+                assert admin_shot.is_file()
+                page.close()
 
-            # 2. Mail open
-            page = browser.new_page(viewport={"width": w, "height": h})
-            auth_page(page, base_url, session_token)
-            page.goto(f"{base_url}/sales/analytics")
-            page.wait_for_load_state("networkidle")
-            page.click("#nav-mail-btn")
-            page.wait_for_timeout(200)
-            page.screenshot(path=f"tests/reports/mail_open_{w}x{h}.png")
-            page.close()
-
-        browser.close()
+                # 2. Mail open
+                page = bs.context.new_page()
+                page.set_viewport_size({"width": w, "height": h})
+                auth_page(page, base_url, session_token)
+                page.goto(f"{base_url}/sales/analytics")
+                page.wait_for_load_state("networkidle")
+                page.click("#nav-mail-btn")
+                page.wait_for_timeout(200)
+                mail_shot = reports_dir / f"mail_open_{w}x{h}.png"
+                page.screenshot(path=str(mail_shot))
+                assert mail_shot.is_file()
+                page.close()
