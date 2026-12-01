@@ -19,7 +19,6 @@ Covers all 12 required scenarios:
 import os
 import hashlib
 import pytest
-from starlette.testclient import TestClient
 
 from backend.schemas import ContactCandidate
 from sales_engine.candidates.candidate_store import CandidateStore
@@ -29,6 +28,7 @@ from sales_engine.leads.register_store import LeadRegisterStore
 from sales_engine.research.research_store import ResearchSnapshotStore, ResearchSnapshot, PageEvidence
 from sales_engine.sending.review_store import ReviewStore
 from sales_engine.sending.suppression_store import SuppressionStore
+from tests.support.authenticated_client import open_authenticated_test_client
 from backend.sales_ui.router import (
     evaluate_candidate_readiness,
     evaluate_research_readiness,
@@ -41,7 +41,7 @@ from backend.sales_ui.router import (
 
 @pytest.fixture
 def env_setup(tmp_path, monkeypatch):
-    """Creates isolated temporary databases and TestClient using backend.main.app for UX-LP-03 tests."""
+    """Creates isolated temporary databases and authenticated TestClient using backend.main:app for UX-LP-03 tests."""
     outreach_db = str(tmp_path / "test_lp03_outreach.db")
     research_db = str(tmp_path / "test_lp03_research.sqlite3")
 
@@ -50,6 +50,8 @@ def env_setup(tmp_path, monkeypatch):
     monkeypatch.setenv("SALESAI_CANDIDATES_DB", outreach_db)
     monkeypatch.setenv("SALESAI_RESEARCH_CACHE_DB", research_db)
     monkeypatch.setenv("EMAIL_SEND_ENABLED", "false")
+    monkeypatch.setenv("OUTBOUND_SEND_ENABLED", "false")
+    monkeypatch.setenv("PILOT_ALLOW_LIVE_SEND", "false")
 
     cand_store = CandidateStore(db_path=outreach_db)
     reg_store = LeadRegisterStore(db_path=outreach_db)
@@ -57,25 +59,25 @@ def env_setup(tmp_path, monkeypatch):
     supp_store = SuppressionStore(rev_store)
     snap_store = ResearchSnapshotStore(db_path=research_db)
 
-    from backend.main import app
-    client = TestClient(app)
-    dash_resp = client.get("/sales/dashboard")
-    csrf_token = dash_resp.cookies.get("sales_csrf_token") or "test_csrf_token"
-    client.cookies.set("sales_csrf_token", csrf_token)
-    headers = {"Origin": "http://testserver", "X-CSRF-Token": csrf_token}
-
-    return {
-        "client": client,
-        "cand_store": cand_store,
-        "reg_store": reg_store,
-        "rev_store": rev_store,
-        "supp_store": supp_store,
-        "snap_store": snap_store,
-        "csrf_token": csrf_token,
-        "headers": headers,
-        "outreach_db": outreach_db,
-        "research_db": research_db,
-    }
+    with open_authenticated_test_client(
+        outreach_db,
+        role="operator",
+        follow_redirects=False,
+    ) as auth_sess:
+        headers = auth_sess.csrf_headers({"Origin": "http://testserver"})
+        yield {
+            "client": auth_sess.client,
+            "session": auth_sess,
+            "cand_store": cand_store,
+            "reg_store": reg_store,
+            "rev_store": rev_store,
+            "supp_store": supp_store,
+            "snap_store": snap_store,
+            "csrf_token": auth_sess.csrf_token,
+            "headers": headers,
+            "outreach_db": outreach_db,
+            "research_db": research_db,
+        }
 
 
 def test_scenario_01_qualified_approved_research_verified_recipient(env_setup):
@@ -132,7 +134,7 @@ def test_scenario_01_qualified_approved_research_verified_recipient(env_setup):
     assert resp.status_code == 200
     assert "AI Handoff &amp; Brief" in resp.text
     assert "Research Ready" in resp.text
-    assert "Eligible for Manual Draft" in resp.text
+    assert "Ready to Email" in resp.text
 
 
 def test_scenario_02_qualified_approved_research_unverified_recipient(env_setup):
@@ -622,3 +624,19 @@ def test_scenario_12_zero_network_zero_llm_zero_db_mutation(env_setup):
 
     assert outreach_hash_pre == outreach_hash_post
     assert research_hash_pre == research_hash_post
+
+
+def test_scenario_13_unauthenticated_handoff_routes_denied(env_setup):
+    """Unauthenticated access to dashboard, qualified leads, and candidate workspace fails closed."""
+    outreach_db = env_setup["outreach_db"]
+    with open_authenticated_test_client(
+        outreach_db,
+        role="operator",
+        login=False,
+        provision_user=True,
+        follow_redirects=False,
+    ) as unauth_sess:
+        for path in ("/sales/dashboard", "/sales/leads", "/sales/candidates/cand:s12:zero_side_effect"):
+            resp = unauth_sess.client.get(path, follow_redirects=False)
+            assert resp.status_code == 303
+            assert "/sales/login" in resp.headers.get("location", "")

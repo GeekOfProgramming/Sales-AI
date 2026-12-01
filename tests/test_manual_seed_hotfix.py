@@ -14,55 +14,39 @@ Verifies:
 import os
 import json
 import pytest
-from starlette.testclient import TestClient
 
 from sales_engine.candidates.candidate_store import CandidateStore
 from sales_engine.candidates.models import CandidateCompany, CompanyTier, BIMMaturity
 from sales_engine.sending.review_store import ReviewStore
-from backend.operator_auth import OperatorAuthService
-from backend.main import app
+from tests.support.authenticated_client import open_authenticated_test_client
 
 
 @pytest.fixture
 def disposable_seed_env(tmp_path, monkeypatch):
-    """Sets up an isolated database for manual seed regression testing."""
+    """Sets up an isolated, authenticated database session for manual seed regression testing."""
     test_db = str(tmp_path / "test_manual_seed.db")
     monkeypatch.setenv("SALES_OUTREACH_DB", test_db)
     monkeypatch.setenv("SALESAI_DB_PATH", test_db)
     monkeypatch.setenv("SALESAI_CANDIDATES_DB", test_db)
+    monkeypatch.setenv("EMAIL_SEND_ENABLED", "false")
+    monkeypatch.setenv("OUTBOUND_SEND_ENABLED", "false")
+    monkeypatch.setenv("PILOT_ALLOW_LIVE_SEND", "false")
 
     store = CandidateStore(db_path=test_db)
-    rev_store = ReviewStore(db_path=test_db)
-    auth_svc = OperatorAuthService(db_path=test_db)
+    ReviewStore(db_path=test_db)
 
-    # Set up operators for SEC-01
-    auth_svc.create_user("operator_bob", "Password123!", role="operator")
-    auth_svc.create_user("admin_alice", "Password123!", role="admin")
-
-    # Wire up services for router
-    from backend.sales_ui import router as ui_router
-    def fake_services():
-        return {
-            "cand_store": store,
-            "rev_store": rev_store,
+    with open_authenticated_test_client(
+        test_db,
+        role="operator",
+        follow_redirects=False,
+    ) as auth_sess:
+        yield {
+            "db_path": test_db,
+            "store": store,
+            "client": auth_sess.client,
+            "csrf_token": auth_sess.csrf_token,
+            "session": auth_sess,
         }
-    monkeypatch.setattr(ui_router, "get_console_services", fake_services)
-    monkeypatch.setattr(ui_router, "get_auth_service", lambda: auth_svc)
-    monkeypatch.setattr("backend.operator_auth.get_auth_service", lambda: auth_svc)
-
-    user = auth_svc.authenticate_user("operator_bob", "Password123!", client_ip="127.0.0.1")
-    session_token = auth_svc.create_session(user.user_id, client_ip="127.0.0.1")
-
-    client = TestClient(app, base_url="http://127.0.0.1:8000")
-    client.cookies.set("sales_session", session_token)
-    csrf_token = "valid_csrf_token_seed_test"
-    client.cookies.set("sales_csrf_token", csrf_token)
-
-    return {
-        "store": store,
-        "client": client,
-        "csrf_token": csrf_token,
-    }
 
 
 def test_new_manual_candidate_seed_redirects_303(disposable_seed_env):
@@ -75,16 +59,16 @@ def test_new_manual_candidate_seed_redirects_303(disposable_seed_env):
     store = env["store"]
     csrf = env["csrf_token"]
 
+    sess = env["session"]
     resp = client.post(
         "/sales/sources/manual-seed",
-        data={
+        data=sess.csrf_form({
             "company_name": "Piuarch",
             "domain": "piuarch.it",
             "country": "Italy",
             "source_url": "https://piuarch.it/",
-            "csrf_token": csrf,
-        },
-        headers={"Origin": "http://127.0.0.1:8000"},
+        }),
+        headers=sess.csrf_headers({"Origin": "http://testserver"}),
         follow_redirects=False,
     )
 
@@ -134,15 +118,15 @@ def test_existing_candidate_same_domain_deduplication(disposable_seed_env):
     store.save_candidate(existing_cand)
 
     # Post manual seed for the same domain
+    sess = env["session"]
     resp = client.post(
         "/sales/sources/manual-seed",
-        data={
+        data=sess.csrf_form({
             "company_name": "Piuarch",
             "domain": "piuarch.it",
             "country": "IT",
-            "csrf_token": csrf,
-        },
-        headers={"Origin": "http://127.0.0.1:8000"},
+        }),
+        headers=sess.csrf_headers({"Origin": "http://testserver"}),
         follow_redirects=False,
     )
 
@@ -183,21 +167,26 @@ def test_manual_seed_csrf_and_auth_protection(disposable_seed_env):
             "domain": "testco.com",
             "csrf_token": "wrong_csrf",
         },
-        headers={"Origin": "http://127.0.0.1:8000"},
+        headers={"Origin": "http://testserver", "x-csrf-token": "wrong_csrf"},
         follow_redirects=False,
     )
     assert bad_csrf_resp.status_code == 403
 
     # Unauthenticated client
-    unauth_client = TestClient(app, base_url="http://127.0.0.1:8000")
-    unauth_resp = unauth_client.post(
-        "/sales/sources/manual-seed",
-        data={
-            "company_name": "Test Co",
-            "domain": "testco.com",
-            "csrf_token": "valid_token",
-        },
-        headers={"Origin": "http://127.0.0.1:8000"},
+    with open_authenticated_test_client(
+        env["db_path"],
+        role="operator",
+        login=False,
+        provision_user=True,
         follow_redirects=False,
-    )
-    assert unauth_resp.status_code in (401, 303)
+    ) as unauth_sess:
+        unauth_resp = unauth_sess.client.post(
+            "/sales/sources/manual-seed",
+            data=unauth_sess.csrf_form({
+                "company_name": "Test Co",
+                "domain": "testco.com",
+            }),
+            headers=unauth_sess.csrf_headers({"Origin": "http://testserver"}),
+            follow_redirects=False,
+        )
+        assert unauth_resp.status_code in (401, 303)

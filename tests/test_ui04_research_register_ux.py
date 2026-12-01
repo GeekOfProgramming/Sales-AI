@@ -14,30 +14,66 @@ UI-04 Minimal Verification Tests.
 """
 
 import pytest
-from fastapi.testclient import TestClient
 
-from backend.main import app
 from sales_engine.candidates.candidate_store import CandidateStore, CandidateCompany
 from sales_engine.candidates.exclusion_store import ExcludedCompaniesStore
 from sales_engine.candidates.models import DiscoveryStatus
 from sales_engine.leads.register_store import LeadRegisterStore
 from sales_engine.leads.register_models import LeadRegisterRecord
+from sales_engine.research.research_store import PageEvidence, ResearchSnapshotStore
 from sales_engine.sending.review_store import ReviewStore
+from tests.support.authenticated_client import open_authenticated_test_client
 
 
 @pytest.fixture
 def disposable_ui04_env(tmp_path, monkeypatch):
     db_file = tmp_path / "ui04_test.db"
+    research_db = tmp_path / "ui04_research_cache.sqlite3"
     cand_store = CandidateStore(str(db_file))
-    rev_store = ReviewStore(str(db_file))
+    ReviewStore(str(db_file))
     reg_store = LeadRegisterStore(str(db_file))
     reg_store._init_db()
     excl_store = ExcludedCompaniesStore(str(db_file))
     excl_store._init_db()
 
     monkeypatch.setenv("SALES_OUTREACH_DB", str(db_file))
+    monkeypatch.setenv("SALESAI_DB_PATH", str(db_file))
+    monkeypatch.setenv("SALESAI_CANDIDATES_DB", str(db_file))
+    monkeypatch.setenv("SALESAI_RESEARCH_CACHE_DB", str(research_db))
     monkeypatch.setenv("EMAIL_SEND_ENABLED", "false")
+    monkeypatch.setenv("OUTBOUND_SEND_ENABLED", "false")
+    monkeypatch.setenv("PILOT_ALLOW_LIVE_SEND", "false")
     monkeypatch.setenv("PREVIEW_SIGNING_SECRET", "test_secret_32_bytes_long_key_ui04!!")
+
+    snap_store = ResearchSnapshotStore(db_path=str(research_db))
+    page_text = (
+        "Energy MEP Srl Integrated MEP engineering BIM coordination Padova "
+        "P.IVA 03340490279 Via Savelli 12 info@energymep.it +39 049 8774150"
+    )
+    snap_store.create_snapshot(
+        candidate_id="cand:domain:energymep.it",
+        canonical_domain="energymep.it",
+        company_name="Energy MEP Srl",
+        pages=[
+            PageEvidence(
+                snapshot_id="snap_ui04_energymep",
+                evidence_id="EV_01",
+                requested_url="https://www.energymep.it/",
+                resolved_url="https://www.energymep.it/",
+                page_type="home",
+                http_status=200,
+                retrieval_status="FETCH_SUCCESS",
+                retrieved_at="2026-11-30T10:00:00+00:00",
+                title="Energy MEP Srl — Integrated MEP & BIM Engineering",
+                meta_description="Integrated MEP engineering and BIM coordination.",
+                content_sha256="a" * 64,
+                cleaned_text=page_text,
+            )
+        ],
+        research_status="complete",
+        snapshot_id="snap_ui04_energymep",
+        created_at="2026-11-30T10:00:00+00:00",
+    )
 
     # Seed Candidate 1: Research Excel imported company
     cand1 = CandidateCompany(
@@ -75,14 +111,19 @@ def disposable_ui04_env(tmp_path, monkeypatch):
         verification_status="EXTRACTED",
     ))
 
-    client = TestClient(app)
-    yield {
-        "client": client,
-        "cand_store": cand_store,
-        "reg_store": reg_store,
-        "excl_store": excl_store,
-        "db_file": db_file,
-    }
+    with open_authenticated_test_client(
+        db_file,
+        role="operator",
+        follow_redirects=False,
+    ) as auth_sess:
+        yield {
+            "client": auth_sess.client,
+            "session": auth_sess,
+            "cand_store": cand_store,
+            "reg_store": reg_store,
+            "excl_store": excl_store,
+            "db_file": db_file,
+        }
 
 
 def test_01_research_review_rendering_and_field_state_smoke(disposable_ui04_env):
@@ -161,3 +202,23 @@ def test_02_navigation_from_register_and_candidate_detail_to_research_review(dis
     html_reg_det = resp_reg_det.text
     assert "/sales/candidates/cand:domain:energymep.it/research" in html_reg_det
     assert "Research Review" in html_reg_det
+
+
+def test_03_unauthenticated_research_and_register_views_denied(disposable_ui04_env):
+    """Unauthenticated GETs to Research Review and Register redirect fail-closed to /sales/login."""
+    db_file = disposable_ui04_env["db_file"]
+    with open_authenticated_test_client(
+        db_file,
+        role="operator",
+        login=False,
+        provision_user=True,
+        follow_redirects=False,
+    ) as unauth_sess:
+        for path in (
+            "/sales/candidates/cand:domain:energymep.it/research",
+            "/sales/register",
+            "/sales/register/cand:domain:energymep.it",
+        ):
+            resp = unauth_sess.client.get(path, follow_redirects=False)
+            assert resp.status_code == 303
+            assert "/sales/login" in resp.headers.get("location", "")
