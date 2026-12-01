@@ -13,19 +13,24 @@ Verification suite for SalesAI UX-01.1 Closure:
 import pytest
 import sqlite3
 from pathlib import Path
-from starlette.testclient import TestClient
 
-from backend.main import app
 from sales_engine.candidates.candidate_store import CandidateStore
 from sales_engine.candidates.models import CandidateCompany
 from sales_engine.leads.register_store import LeadRegisterStore, LeadRegisterRecord
 from sales_engine.sending.review_store import ReviewStore
 from sales_engine.sending.suppression_store import SuppressionStore
+from tests.support.authenticated_client import open_authenticated_test_client
 
 
 @pytest.fixture
-def test_setup(tmp_path):
+def test_setup(tmp_path, monkeypatch):
     test_db = tmp_path / "test_ux01_1.db"
+    monkeypatch.setenv("SALES_OUTREACH_DB", str(test_db))
+    monkeypatch.setenv("SALESAI_DB_PATH", str(test_db))
+    monkeypatch.setenv("SALESAI_CANDIDATES_DB", str(test_db))
+    monkeypatch.setenv("EMAIL_SEND_ENABLED", "false")
+    monkeypatch.setenv("OUTBOUND_SEND_ENABLED", "false")
+    monkeypatch.setenv("PILOT_ALLOW_LIVE_SEND", "false")
     cand_store = CandidateStore(db_path=test_db)
     reg_store = LeadRegisterStore(db_path=test_db)
     rev_store = ReviewStore(db_path=test_db)
@@ -125,80 +130,105 @@ def test_setup(tmp_path):
     }
 
 
-def test_01_leads_excludes_unqualified_and_rejected(test_setup, monkeypatch):
+def test_01_leads_excludes_unqualified_and_rejected(test_setup):
     """Verify /sales/leads strictly excludes new, unverified and rejected candidates."""
-    monkeypatch.setenv("SALES_OUTREACH_DB", str(test_setup["db_path"]))
-    client = TestClient(app)
+    with open_authenticated_test_client(
+        test_setup["db_path"],
+        role="operator",
+        follow_redirects=False,
+    ) as auth_sess:
+        res = auth_sess.client.get("/sales/leads")
+        assert res.status_code == 200
 
-    res = client.get("/sales/leads")
-    assert res.status_code == 200
+        # Unqualified and rejected candidates MUST NOT appear
+        assert "Unqualified General Contractor" not in res.text
+        assert "unqualified-gc.it" not in res.text
+        assert "Rejected Plumbing Supplies" not in res.text
+        assert "rejected-plumb.it" not in res.text
 
-    # Unqualified and rejected candidates MUST NOT appear
-    assert "Unqualified General Contractor" not in res.text
-    assert "unqualified-gc.it" not in res.text
-    assert "Rejected Plumbing Supplies" not in res.text
-    assert "rejected-plumb.it" not in res.text
-
-    # Qualified candidates MUST appear
-    assert "Studio Qualificato BIM" in res.text
-    assert "studio-qual.it" in res.text
+        # Qualified candidates MUST appear
+        assert "Studio Qualificato BIM" in res.text
+        assert "studio-qual.it" in res.text
 
 
-def test_02_leads_missing_data_does_not_invent_positive_defaults(test_setup, monkeypatch):
+def test_02_leads_missing_data_does_not_invent_positive_defaults(test_setup):
     """Verify missing fit/intent/opportunity render as Unknown / Not Evaluated, never invented high/medium."""
-    monkeypatch.setenv("SALES_OUTREACH_DB", str(test_setup["db_path"]))
-    client = TestClient(app)
+    with open_authenticated_test_client(
+        test_setup["db_path"],
+        role="operator",
+        follow_redirects=False,
+    ) as auth_sess:
+        res = auth_sess.client.get("/sales/leads")
+        assert res.status_code == 200
 
-    res = client.get("/sales/leads")
-    assert res.status_code == 200
-
-    # Missing fit/intent should be Unknown or Not Evaluated, not false defaults
-    assert "Unknown" in res.text
-    assert "Not Evaluated" in res.text
-    assert "Enrichment Qualified" in res.text
+        # Missing fit/intent should be Unknown or Not Evaluated, not false defaults
+        assert "Unknown" in res.text
+        assert "Not Evaluated" in res.text
+        assert "Enrichment Qualified" in res.text
 
 
-def test_03_suppressed_lead_clearly_flagged(test_setup, monkeypatch):
+def test_03_suppressed_lead_clearly_flagged(test_setup):
     """Verify suppressed candidates in qualified leads are marked with suppressed badges."""
-    monkeypatch.setenv("SALES_OUTREACH_DB", str(test_setup["db_path"]))
-    client = TestClient(app)
+    with open_authenticated_test_client(
+        test_setup["db_path"],
+        role="operator",
+        follow_redirects=False,
+    ) as auth_sess:
+        res = auth_sess.client.get("/sales/leads")
+        assert res.status_code == 200
 
-    res = client.get("/sales/leads")
-    assert res.status_code == 200
-
-    assert "Suppressed Engineering S.r.l." in res.text
-    assert "Suppressed" in res.text
+        assert "Suppressed Engineering S.r.l." in res.text
+        assert "Suppressed" in res.text
 
 
-def test_04_lead_register_summary_multilingual_and_email_splitting(test_setup, monkeypatch):
+def test_04_lead_register_summary_multilingual_and_email_splitting(test_setup):
     """Verify lead register summary handles long multilingual text and splits comma/semicolon emails."""
-    monkeypatch.setenv("SALES_OUTREACH_DB", str(test_setup["db_path"]))
-    client = TestClient(app)
+    with open_authenticated_test_client(
+        test_setup["db_path"],
+        role="operator",
+        follow_redirects=False,
+    ) as auth_sess:
+        res = auth_sess.client.get("/sales/register?view=summary")
+        assert res.status_code == 200
 
-    res = client.get("/sales/register?view=summary")
-    assert res.status_code == 200
+        # Multilingual Persian & English content preserved
+        assert "Aria BIM Engineering" in res.text
+        assert "مهندسین مشاور" in res.text
 
-    # Multilingual Persian & English content preserved
-    assert "Aria BIM Engineering" in res.text
-    assert "مهندسین مشاور" in res.text
-
-    # Multiple email addresses split into clean mailto links without malformed concatenation
-    assert 'href="mailto:info@aria-bim.com"' in res.text
-    assert 'href="mailto:contact@aria-bim.com"' in res.text
-    assert 'href="mailto:admin@aria-bim.com"' in res.text
+        # Multiple email addresses split into clean mailto links without malformed concatenation
+        assert 'href="mailto:info@aria-bim.com"' in res.text
+        assert 'href="mailto:contact@aria-bim.com"' in res.text
+        assert 'href="mailto:admin@aria-bim.com"' in res.text
 
 
-def test_05_navigation_distinct_groups(test_setup, monkeypatch):
+def test_05_navigation_distinct_groups(test_setup):
     """Verify base navigation displays clear workflow pillars without repetitive labels."""
-    monkeypatch.setenv("SALES_OUTREACH_DB", str(test_setup["db_path"]))
-    client = TestClient(app)
+    with open_authenticated_test_client(
+        test_setup["db_path"],
+        role="operator",
+        follow_redirects=False,
+    ) as auth_sess:
+        res = auth_sess.client.get("/sales/dashboard")
+        assert res.status_code == 200
 
-    res = client.get("/sales/dashboard")
-    assert res.status_code == 200
+        assert "Discovery" in res.text
+        assert "Discovery Runs" in res.text
+        assert "Companies &amp; Research" in res.text or "Companies & Research" in res.text
+        assert "Qualified Leads" in res.text
+        assert "Outreach" in res.text
+        assert "Administration" in res.text
 
-    assert "Intelligence" in res.text
-    assert "Discovery Runs" in res.text
-    assert "Lead Pipeline" in res.text
-    assert "Qualified Leads" in res.text
-    assert "Outreach" in res.text
-    assert "Administration" in res.text
+
+def test_06_unauthenticated_ux01_routes_denied(test_setup):
+    """Unauthenticated GETs to /sales/leads, /sales/register, and /sales/dashboard redirect to /sales/login."""
+    with open_authenticated_test_client(
+        test_setup["db_path"],
+        role="operator",
+        login=False,
+        provision_user=True,
+        follow_redirects=False,
+    ) as unauth_sess:
+        for path in ("/sales/leads", "/sales/register", "/sales/dashboard"):
+            res = unauth_sess.client.get(path, follow_redirects=False)
+            assert res.status_code == 303
+            assert "/sales/login" in res.headers.get("location", "")

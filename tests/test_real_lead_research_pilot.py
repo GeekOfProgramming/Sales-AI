@@ -14,10 +14,9 @@ import csv
 import openpyxl
 import pytest
 from unittest.mock import patch, MagicMock
-from fastapi.testclient import TestClient
 
-from backend.main import app
 from backend.sales_ui.router import get_console_services, sanitize_spreadsheet_cell
+from tests.support.authenticated_client import open_authenticated_test_client
 from sales_engine.candidates.candidate_store import CandidateStore
 from sales_engine.candidates.models import (
     CandidateCompany,
@@ -41,12 +40,21 @@ from sales_engine.research.pilot_research import (
 
 
 @pytest.fixture
-def client(tmp_path):
-    # Enforce isolated database for TestClient
+def auth_session(tmp_path, monkeypatch):
+    # Enforce isolated database and disabled sending with real authenticated session
     test_db = str(tmp_path / "client_isolated_test.db")
-    with patch.dict(os.environ, {"SALES_OUTREACH_DB": test_db, "EMAIL_SEND_ENABLED": "false"}):
-        with TestClient(app) as test_client:
-            yield test_client
+    monkeypatch.setenv("SALES_OUTREACH_DB", test_db)
+    monkeypatch.setenv("SALESAI_DB_PATH", test_db)
+    monkeypatch.setenv("SALESAI_CANDIDATES_DB", test_db)
+    monkeypatch.setenv("EMAIL_SEND_ENABLED", "false")
+    monkeypatch.setenv("OUTBOUND_SEND_ENABLED", "false")
+    monkeypatch.setenv("PILOT_ALLOW_LIVE_SEND", "false")
+    with open_authenticated_test_client(
+        test_db,
+        role="operator",
+        follow_redirects=False,
+    ) as sess:
+        yield sess
 
 
 def test_operational_db_never_accessed_during_tests():
@@ -210,8 +218,9 @@ def test_conservative_business_assumptions_on_pilot_save(tmp_path):
         assert "Public Inbound" in contacts[0].job_title or "Office" in contacts[0].full_name
 
 
-def test_register_http_routes_and_export(client):
+def test_register_http_routes_and_export(auth_session):
     """Verify web UI register list, detail, and CSV/XLSX export routes."""
+    client = auth_session.client
     # 1. GET /sales/register
     resp = client.get("/sales/register")
     assert resp.status_code == 200
@@ -219,7 +228,6 @@ def test_register_http_routes_and_export(client):
     assert "13-Field Core Workbook" in resp.text
 
     # 2. POST /sales/register/research-new (Bounded new company addition - mocked fetch)
-    csrf_token = resp.cookies.get("sales_csrf_token")
     with patch("sales_engine.research.lead_researcher.extract_website_public_facts") as mock_facts:
         mock_facts.return_value = {
             "canonical_domain": "studiobeta.it",
@@ -235,15 +243,14 @@ def test_register_http_routes_and_export(client):
         }
         add_resp = client.post(
             "/sales/register/research-new",
-            data={
+            data=auth_session.csrf_form({
                 "company_name": "Studio Beta S.r.l.",
                 "website_url": "https://www.studiobeta.it",
                 "priority_level": "B",
                 "operator_notes": "Added for testing bounded research workflow",
-                "csrf_token": csrf_token
-            },
-            cookies={"sales_csrf_token": csrf_token},
-            follow_redirects=True
+            }),
+            headers=auth_session.csrf_headers({"Origin": "http://testserver"}),
+            follow_redirects=True,
         )
     assert add_resp.status_code == 200
     assert "Studio Beta S.r.l." in add_resp.text
@@ -272,42 +279,62 @@ def test_register_http_routes_and_export(client):
     assert csv_headers[3] == "Company Name & Legal Identity"
 
 
-def test_review_decision_guardrails(client):
+def test_review_decision_guardrails(auth_session):
     """Verify invalid decisions and mismatched domains are rejected with HTTP 400."""
+    client = auth_session.client
     resp = client.get("/sales/research/pilot")
-    csrf_token = resp.cookies.get("sales_csrf_token")
+    assert resp.status_code == 200
 
     # Save a candidate first
     save_resp = client.post(
         "/sales/research/pilot/save-single",
-        data={"domain": "incide.it", "csrf_token": csrf_token},
-        cookies={"sales_csrf_token": csrf_token},
-        follow_redirects=True
+        data=auth_session.csrf_form({"domain": "incide.it"}),
+        headers=auth_session.csrf_headers({"Origin": "http://testserver"}),
+        follow_redirects=True,
     )
     assert save_resp.status_code == 200
 
     # Test invalid decision string
     bad_dec_resp = client.post(
         "/sales/research/pilot/review-candidate",
-        data={
+        data=auth_session.csrf_form({
             "candidate_id": "cand:domain:incide.it",
             "decision": "INVALID_RANDOM_DECISION",
             "domain": "incide.it",
-            "csrf_token": csrf_token
-        },
-        cookies={"sales_csrf_token": csrf_token}
+        }),
+        headers=auth_session.csrf_headers({"Origin": "http://testserver"}),
     )
     assert bad_dec_resp.status_code == 400
 
     # Test mismatched domain
     mismatch_resp = client.post(
         "/sales/research/pilot/review-candidate",
-        data={
+        data=auth_session.csrf_form({
             "candidate_id": "cand:domain:incide.it",
             "decision": "APPROVED",
             "domain": "another-different-domain.it",
-            "csrf_token": csrf_token
-        },
-        cookies={"sales_csrf_token": csrf_token}
+        }),
+        headers=auth_session.csrf_headers({"Origin": "http://testserver"}),
     )
     assert mismatch_resp.status_code == 400
+
+
+def test_unauthenticated_pilot_and_register_denied(auth_session):
+    """Unauthenticated GET/POST on pilot and register endpoints fail closed."""
+    with open_authenticated_test_client(
+        auth_session.db_path,
+        role="operator",
+        login=False,
+        provision_user=True,
+        follow_redirects=False,
+    ) as unauth_sess:
+        resp_get = unauth_sess.client.get("/sales/research/pilot", follow_redirects=False)
+        assert resp_get.status_code == 303
+        assert "/sales/login" in resp_get.headers.get("location", "")
+        resp_post = unauth_sess.client.post(
+            "/sales/research/pilot/save-single",
+            data=unauth_sess.csrf_form({"domain": "incide.it"}),
+            headers=unauth_sess.csrf_headers({"Origin": "http://testserver"}),
+            follow_redirects=False,
+        )
+        assert resp_post.status_code == 401

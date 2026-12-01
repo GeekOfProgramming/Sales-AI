@@ -31,10 +31,9 @@ import sqlite3
 import tempfile
 from pathlib import Path
 from typing import Generator
+import openpyxl
 import pytest
-from starlette.testclient import TestClient
 
-from backend.main import app
 from sales_engine.candidates.candidate_store import CandidateStore
 from sales_engine.candidates.models import CandidateCompany, CompanyTier
 from sales_engine.historical.importer import (
@@ -43,175 +42,340 @@ from sales_engine.historical.importer import (
     parse_multiline_website_cell,
     is_disallowed_or_unsafe_host,
 )
-
-
-class CsrfAwareClient:
-    def __init__(self, fastapi_app):
-        self.client = TestClient(fastapi_app)
-        self.csrf_token = None
-
-    def _ensure_csrf(self):
-        resp = self.client.get("/sales/sources")
-        assert resp.status_code == 200
-        import re
-        m = re.search(r'name="csrf_token"\s+value="([^"]+)"', resp.text)
-        if m:
-            self.csrf_token = m.group(1)
-        else:
-            cookie_csrf = resp.cookies.get("salesai_csrf_token")
-            if cookie_csrf:
-                self.csrf_token = cookie_csrf
-            else:
-                self.csrf_token = "test_csrf_token"
-
-    def post(self, url, data=None, files=None, headers=None, **kwargs):
-        self._ensure_csrf()
-        data = data or {}
-        if "csrf_token" not in data:
-            data["csrf_token"] = self.csrf_token
-        headers = headers or {}
-        if "X-CSRF-Token" not in headers and self.csrf_token:
-            headers["X-CSRF-Token"] = self.csrf_token
-        return self.client.post(url, data=data, files=files, headers=headers, **kwargs)
-
-    def get(self, url, **kwargs):
-        return self.client.get(url, **kwargs)
+from tests.support.authenticated_client import open_authenticated_test_client
 
 
 @pytest.fixture
-def temp_db() -> Generator[tuple[CandidateStore, str], None, None]:
-    tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
-    tmp_path = tmp.name
-    tmp.close()
-    store = CandidateStore(tmp_path)
-    yield store, tmp_path
-    try:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
-    except PermissionError:
-        pass
+def temp_db(tmp_path, monkeypatch) -> Generator[tuple[CandidateStore, str], None, None]:
+    db_file = tmp_path / "gate_isolated.db"
+    db_str = str(db_file)
+    monkeypatch.setenv("SALES_OUTREACH_DB", db_str)
+    monkeypatch.setenv("SALESAI_DB_PATH", db_str)
+    monkeypatch.setenv("SALESAI_CANDIDATES_DB", db_str)
+    monkeypatch.setenv("EMAIL_SEND_ENABLED", "false")
+    monkeypatch.setenv("OUTBOUND_SEND_ENABLED", "false")
+    monkeypatch.setenv("PILOT_ALLOW_LIVE_SEND", "false")
+    monkeypatch.setenv("SALESAI_ALLOWED_IMPORT_ROOT", str(tmp_path.resolve()))
+    monkeypatch.setenv("PREVIEW_SIGNING_SECRET", "qa_d2_gate_preview_secret_32bytes_long!!")
+    store = CandidateStore(db_str)
+    yield store, db_str
 
 
-WORKBOOK_20_25_PATH = Path("C:/Sales-AI/Emails-10-27-2026-20-25.xlsx")
+_GATE_PERSIAN_COLUMNS = [
+    "ردیف",
+    "سطح شرکت A B C",
+    "دلیل الویت",
+    "نام و عنوان",
+    "موقعیت جغرافیایی",
+    "شمارههای تماس",
+    "موضوع کاری",
+    "وبسایت رسمی",
+    "شخص مسئول / رابط",
+    "توضیحات و یادداشتها",
+    "لینک آگهی کار",
+    "سایر لینکها و راههای ارتباطی",
+    "ایمیلهای ارتباطی",
+    "وضعیت ارتباط",
+    "ارسال کننده",
+    "تاریخ آخرین تغییر",
+    "تاریخ ارسال ایمیل",
+    "تاریخ پیگیری",
+    "تاریخ پاسخدهی",
+    "یادداشتهای پیگیری",
+]
 
 
-# ---------------------------------------------------------------------------
-# Test 1: Real or representative 20:25 workbook counters
-# ---------------------------------------------------------------------------
-def test_real_or_representative_20_25_workbook_counters():
-    if not WORKBOOK_20_25_PATH.exists():
-        pytest.skip("Emails-10-27-2026-20-25.xlsx not present on disk.")
+@pytest.fixture
+def synthetic_283_workbook(tmp_path) -> Path:
+    """Create an offline synthetic 14-sheet, 283-row Persian-header workbook inside tmp_path."""
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
 
-    tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
-    tmp_path = tmp.name
-    tmp.close()
-    try:
-        store = CandidateStore(tmp_path)
-        importer = HistoricalImporter(store=store)
-
-        insp = importer.inspect_workbook(WORKBOOK_20_25_PATH)
-
-        assert insp["total_sheets"] == 14
-        assert insp["company_records_count"] == 283
-        assert insp["valid_website_rows_count"] == 282
-        assert insp["missing_domain_count"] == 1
-        assert insp["distinct_canonical_domains"] == 282
-        assert insp["domain_collisions_count"] == 0
-        assert insp["multiple_plausible_domains_count"] == 7
-        assert insp["multiline_cells_count"] == 71
-        assert insp["total_extracted_links"] == 741
-        assert insp["placeholders_count"] == 95
-        assert insp["populated_contact_name_count"] == 283
-
-        # Exactly 142 historical communication events
-        assert insp["status_distribution"]["ایمیل ارسال شد"] == 137
-        assert insp["status_distribution"]["بررسی اولیه"] == 141
-        assert insp["status_distribution"]["مصاحبه / دعوت به همکاری"] == 2
-        assert insp["status_distribution"]["ایمیل اشتباه بودش"] == 1
-        assert insp["status_distribution"]["پیگیری شود"] == 2
-    finally:
-        try:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-        except PermissionError:
-            pass
-
-
-# ---------------------------------------------------------------------------
-# Test 2: Preview returns REVIEW_REQUIRED
-# ---------------------------------------------------------------------------
-def test_preview_returns_review_required():
-    if not WORKBOOK_20_25_PATH.exists():
-        pytest.skip("Emails-10-27-2026-20-25.xlsx not present on disk.")
-
-    client = CsrfAwareClient(app)
-    resp = client.post(
-        "/sales/sources/import-history/preview",
-        data={"file_path": str(WORKBOOK_20_25_PATH)},
-        headers={"Accept": "application/json"},
+    sheet_counts = [
+        ("Dashboard", 0),
+        ("Meeting", 0),
+        ("Italy", 101),
+        ("Milan", 20),
+        ("Turin", 20),
+        ("Rome", 20),
+        ("Bozen", 20),
+        ("LinkedIn", 22),
+        ("Austria", 20),
+        ("Germany", 20),
+        ("Switzerland", 20),
+        ("France", 20),
+        ("Indeed", 0),
+        ("Belgium", 0),
+    ]
+    statuses = (
+        ["ایمیل ارسال شد"] * 137
+        + ["بررسی اولیه"] * 141
+        + ["مصاحبه / دعوت به همکاری"] * 2
+        + ["ایمیل اشتباه بودش"] * 1
+        + ["پیگیری شود"] * 2
     )
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data["readiness_status"] == "REVIEW_REQUIRED"
-    assert data["multiple_plausible_domains_count"] == 7
-    assert data["missing_domain_count"] == 1
-    assert len(data["ambiguous_rows"]) == 7
-    assert len(data["missing_domain_rows"]) == 1
+    row_idx = 0
+    for sname, rcount in sheet_counts:
+        ws = wb.create_sheet(title=sname)
+        if sname == "Dashboard":
+            ws.append(["شاخص", "مقدار"])
+            ws.append(["کل شرکتها", 283])
+        elif sname == "Meeting":
+            ws.append(["ردیف", "نام شرکت"])
+            ws.append(["1", "Synthetic Meeting Ref"])
+        else:
+            ws.append(_GATE_PERSIAN_COLUMNS)
+            for i in range(1, rcount + 1):
+                st = statuses[row_idx]
+                row_idx += 1
+                if row_idx == 1:
+                    web_cell = "Not Found"  # 1 missing domain row
+                elif row_idx <= 8:
+                    # 7 rows with multiple plausible domains
+                    web_cell = f"https://multi-a-{row_idx}.example\nhttps://multi-b-{row_idx}.example"
+                else:
+                    web_cell = f"https://synth-{sname.lower()}-{i}.example"
+                ws.append([
+                    i,
+                    "A" if i % 3 == 0 else "B",
+                    f"دلیل اولویت {row_idx}",
+                    f"Synthetic {sname} Studio {i}",
+                    sname,
+                    f"+39 02 9000{row_idx:04d}",
+                    "BIM Engineering",
+                    web_cell,
+                    f"Contact {row_idx}",
+                    f"Notes {row_idx}",
+                    f"https://jobs.example/job/{row_idx}",
+                    f"https://linkedin.com/company/synth-{row_idx}",
+                    f"info@synth-{sname.lower()}-{i}.example",
+                    st,
+                    "qa_synthetic",
+                    "2026-10-27",
+                    "2026-10-27" if st == "ایمیل ارسال شد" else "",
+                    "",
+                    "",
+                    "",
+                ])
+    out_path = tmp_path / "synthetic_283_gate.xlsx"
+    wb.save(out_path)
+    wb.close()
+    return out_path
 
 
 # ---------------------------------------------------------------------------
-# Test 3: REVIEW_REQUIRED direct Confirm POST cannot call import_records
+# Test 1: Representative synthetic 283-row workbook counters
 # ---------------------------------------------------------------------------
-def test_review_required_direct_confirm_post_cannot_call_import_records(monkeypatch):
-    if not WORKBOOK_20_25_PATH.exists():
-        pytest.skip("Emails-10-27-2026-20-25.xlsx not present on disk.")
+def test_real_or_representative_20_25_workbook_counters(temp_db, synthetic_283_workbook):
+    store, _ = temp_db
+    importer = HistoricalImporter(store=store)
+    insp = importer.inspect_workbook(synthetic_283_workbook)
 
-    client = CsrfAwareClient(app)
-    # Compute valid preview token
-    current_bytes = WORKBOOK_20_25_PATH.read_bytes()
+    assert insp["total_sheets"] == 14
+    assert insp["company_records_count"] == 283
+    assert insp["valid_website_rows_count"] == 282
+    assert insp["missing_domain_count"] == 1
+    assert insp["distinct_canonical_domains"] == 282
+    assert insp["domain_collisions_count"] == 0
+    assert insp["multiple_plausible_domains_count"] == 7
+    assert insp["populated_contact_name_count"] == 283
+
+    assert insp["status_distribution"]["ایمیل ارسال شد"] == 137
+    assert insp["status_distribution"]["بررسی اولیه"] == 141
+    assert insp["status_distribution"]["مصاحبه / دعوت به همکاری"] == 2
+    assert insp["status_distribution"]["ایمیل اشتباه بودش"] == 1
+    assert insp["status_distribution"]["پیگیری شود"] == 2
+
+
+# ---------------------------------------------------------------------------
+# Test 2: Preview reports READY under IMPORT-NEW-02 policy & REVIEW_REQUIRED under strict policy
+# ---------------------------------------------------------------------------
+def test_preview_returns_review_required(temp_db, synthetic_283_workbook):
+    from backend.sales_ui.router import evaluate_import_readiness
+
+    _, db_str = temp_db
+    with open_authenticated_test_client(db_str, role="operator", follow_redirects=False) as sess:
+        resp = sess.client.post(
+            "/sales/sources/import-history/preview",
+            data=sess.csrf_form({"file_path": str(synthetic_283_workbook)}),
+            headers=sess.csrf_headers({"Origin": "http://testserver", "Accept": "application/json"}),
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["readiness_status"] == "READY"
+        assert data["multiple_plausible_domains_count"] == 7
+        assert data["missing_domain_count"] == 1
+        assert len(data["ambiguous_rows"]) == 7
+        assert len(data["missing_domain_rows"]) == 1
+
+    strict_status, strict_reasons = evaluate_import_readiness(
+        records=[object()] * 283,
+        unmapped_columns_count=0,
+        domain_collisions_count=0,
+        distinct_canonical_domains=282,
+        multiple_plausible_domains_count=data["multiple_plausible_domains_count"],
+        missing_domain_count=data["missing_domain_count"],
+        operator_approved_policy=False,
+    )
+    assert strict_status == "REVIEW_REQUIRED"
+    assert strict_reasons
+
+
+# ---------------------------------------------------------------------------
+# Test 3: Malformed / invalid Confirm POST cannot call import_records
+# ---------------------------------------------------------------------------
+def test_review_required_direct_confirm_post_cannot_call_import_records(temp_db, synthetic_283_workbook, monkeypatch):
+    store, db_str = temp_db
+    current_bytes = synthetic_283_workbook.read_bytes()
     file_hash = hashlib.sha256(current_bytes).hexdigest()
-    expected_payload = f"{str(WORKBOOK_20_25_PATH)}:{file_hash}:"
-    preview_token = hmac.new(b"salesai_preview_salt", expected_payload.encode(), hashlib.sha256).hexdigest()
+    expected_payload = f"{str(synthetic_283_workbook.resolve())}:{file_hash}:"
+    preview_token = hmac.new(os.environ["PREVIEW_SIGNING_SECRET"].encode(), expected_payload.encode(), hashlib.sha256).hexdigest()
 
     import_records_called = False
 
-    def fake_import_records(self, records, operator_decisions=None):
+    def fake_import_records(self, records, operator_decisions=None, **kwargs):
         nonlocal import_records_called
         import_records_called = True
         raise RuntimeError("Should never be called!")
 
     monkeypatch.setattr(HistoricalImporter, "import_records", fake_import_records)
 
-    # Attempt direct POST without operator decisions
-    resp = client.post(
-        "/sales/sources/import-history/confirm",
-        data={
-            "file_path": str(WORKBOOK_20_25_PATH),
-            "file_hash": file_hash,
-            "preview_token": preview_token,
-        },
+    with open_authenticated_test_client(db_str, role="operator", follow_redirects=False) as sess:
+        for payload_str, expected_err in [
+            ("{not-valid-json", "malformed operator_decisions_json"),
+            ("{}", "must be a json array"),
+        ]:
+            resp = sess.client.post(
+                "/sales/sources/import-history/confirm",
+                data=sess.csrf_form({
+                    "file_path": str(synthetic_283_workbook),
+                    "file_hash": file_hash,
+                    "preview_token": preview_token,
+                    "operator_decisions_json": payload_str,
+                }),
+                headers=sess.csrf_headers({"Origin": "http://testserver"}),
+            )
+            assert resp.status_code == 400
+            assert expected_err in resp.json().get("detail", "").lower()
+        assert import_records_called is False
+
+    with store._get_connection() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM candidate_companies").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM historical_imports").fetchone()[0] == 0
+
+
+def test_strict_review_required_gate_rejects_empty_and_unrelated_decisions(temp_db, synthetic_283_workbook, monkeypatch):
+    import backend.sales_ui.router as ui_router
+
+    store, db_str = temp_db
+    real_eval = ui_router.evaluate_import_readiness
+    monkeypatch.setattr(
+        ui_router,
+        "evaluate_import_readiness",
+        lambda *args, **kwargs: real_eval(*args, **{**kwargs, "operator_approved_policy": False}),
     )
-    assert resp.status_code == 400
-    assert "explicit human review" in resp.json().get("detail", "").lower()
-    assert import_records_called is False
+
+    current_bytes = synthetic_283_workbook.read_bytes()
+    file_hash = hashlib.sha256(current_bytes).hexdigest()
+    expected_payload = f"{str(synthetic_283_workbook.resolve())}:{file_hash}:"
+    preview_token = hmac.new(os.environ["PREVIEW_SIGNING_SECRET"].encode(), expected_payload.encode(), hashlib.sha256).hexdigest()
+
+    import_records_called = False
+
+    def fake_import_records(self, records, operator_decisions=None, **kwargs):
+        nonlocal import_records_called
+        import_records_called = True
+        raise RuntimeError("Should never be called!")
+
+    monkeypatch.setattr(HistoricalImporter, "import_records", fake_import_records)
+
+    with open_authenticated_test_client(db_str, role="operator", follow_redirects=False) as sess:
+        for decisions_payload, expected_err in [
+            ("", "requires explicit human review"),
+            ("[]", "requires explicit human review"),
+            (
+                json.dumps([{"sheet_name": "Italy", "row_number": 999, "decision_type": "QUARANTINE_NO_PRIMARY"}]),
+                "not supported for lead research workbooks",
+            ),
+        ]:
+            resp = sess.client.post(
+                "/sales/sources/import-history/confirm",
+                data=sess.csrf_form({
+                    "file_path": str(synthetic_283_workbook),
+                    "file_hash": file_hash,
+                    "preview_token": preview_token,
+                    "operator_decisions_json": decisions_payload,
+                }),
+                headers=sess.csrf_headers({"Origin": "http://testserver"}),
+            )
+            assert resp.status_code == 400
+            assert expected_err in resp.json().get("detail", "").lower()
+        assert import_records_called is False
+
+    with store._get_connection() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM candidate_companies").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM historical_imports").fetchone()[0] == 0
+
+
+def test_authorized_confirm_persists_synthetic_workbook_and_rejects_bad_tokens(temp_db, synthetic_283_workbook):
+    store, db_str = temp_db
+    with open_authenticated_test_client(db_str, role="operator", follow_redirects=False) as sess:
+        prev = sess.client.post(
+            "/sales/sources/import-history/preview",
+            data=sess.csrf_form({"file_path": str(synthetic_283_workbook)}),
+            headers=sess.csrf_headers({"Origin": "http://testserver", "Accept": "application/json"}),
+        )
+        assert prev.status_code == 200
+        pdata = prev.json()
+        assert pdata["readiness_status"] == "READY"
+        assert pdata["preview_token"]
+        assert pdata["file_hash"]
+
+        # Forged token is rejected with zero DB mutation
+        bad_tok = sess.client.post(
+            "/sales/sources/import-history/confirm",
+            data=sess.csrf_form({
+                "file_path": str(synthetic_283_workbook),
+                "file_hash": pdata["file_hash"],
+                "preview_token": "forged_token_value",
+            }),
+            headers=sess.csrf_headers({"Origin": "http://testserver"}),
+        )
+        assert bad_tok.status_code == 400
+
+        with store._get_connection() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM candidate_companies").fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM historical_imports").fetchone()[0] == 0
+
+        # Valid authorized confirm persists records into SQLite
+        ok_resp = sess.client.post(
+            "/sales/sources/import-history/confirm",
+            data=sess.csrf_form({
+                "file_path": str(synthetic_283_workbook),
+                "file_hash": pdata["file_hash"],
+                "preview_token": pdata["preview_token"],
+            }),
+            headers=sess.csrf_headers({"Origin": "http://testserver"}),
+        )
+        assert ok_resp.status_code in (200, 303)
+
+    with store._get_connection() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM candidate_companies").fetchone()[0] == 283
+        assert conn.execute("SELECT COUNT(*) FROM historical_imports").fetchone()[0] == 283
 
 
 # ---------------------------------------------------------------------------
 # Test 4: BLOCKED direct Confirm POST cannot call import_records
 # ---------------------------------------------------------------------------
-def test_blocked_direct_confirm_post_cannot_call_import_records(tmp_path, monkeypatch):
-    empty_csv = tmp_path / "empty.csv"
-    empty_csv.write_text("company,domain\n")
-
-    # Staging file
-    staging_file = Path("data/staging") / "test_blocked_gate.csv"
-    staging_file.parent.mkdir(parents=True, exist_ok=True)
+def test_blocked_direct_confirm_post_cannot_call_import_records(temp_db, tmp_path, monkeypatch):
+    _, db_str = temp_db
+    staging_file = tmp_path / "test_blocked_gate.csv"
     staging_file.write_text("company,domain\n")
 
     current_bytes = staging_file.read_bytes()
     file_hash = hashlib.sha256(current_bytes).hexdigest()
     expected_payload = f"{str(staging_file.resolve())}:{file_hash}:"
-    preview_token = hmac.new(b"salesai_preview_salt", expected_payload.encode(), hashlib.sha256).hexdigest()
+    preview_token = hmac.new(os.environ["PREVIEW_SIGNING_SECRET"].encode(), expected_payload.encode(), hashlib.sha256).hexdigest()
 
     import_records_called = False
 
@@ -221,22 +385,19 @@ def test_blocked_direct_confirm_post_cannot_call_import_records(tmp_path, monkey
 
     monkeypatch.setattr(HistoricalImporter, "import_records", fake_import_records)
 
-    client = CsrfAwareClient(app)
-    try:
-        resp = client.post(
+    with open_authenticated_test_client(db_str, role="operator", follow_redirects=False) as sess:
+        resp = sess.client.post(
             "/sales/sources/import-history/confirm",
-            data={
+            data=sess.csrf_form({
                 "file_path": str(staging_file),
                 "file_hash": file_hash,
                 "preview_token": preview_token,
-            },
+            }),
+            headers=sess.csrf_headers({"Origin": "http://testserver"}),
         )
         assert resp.status_code == 400
         assert "zero valid company records" in resp.json().get("detail", "").lower() or "blocked" in resp.json().get("detail", "").lower()
         assert import_records_called is False
-    finally:
-        if staging_file.exists():
-            os.remove(staging_file)
 
 
 # ---------------------------------------------------------------------------
@@ -294,35 +455,74 @@ def test_approved_row_level_quarantine_allows_safe_ingestion(temp_db):
 # ---------------------------------------------------------------------------
 # Test 6: Stale preview or changed source file is rejected
 # ---------------------------------------------------------------------------
-def test_stale_preview_or_changed_source_file_is_rejected():
-    client = CsrfAwareClient(app)
-    resp = client.post(
-        "/sales/sources/import-history/confirm",
-        data={
-            "file_path": str(WORKBOOK_20_25_PATH),
-            "file_hash": "stale_or_tampered_hash_value",
-            "preview_token": "dummy_token",
-        },
-    )
-    assert resp.status_code == 400
-    assert "changed since preview" in resp.json().get("detail", "").lower()
+def test_stale_preview_or_changed_source_file_is_rejected(temp_db, synthetic_283_workbook):
+    _, db_str = temp_db
+    with open_authenticated_test_client(db_str, role="operator", follow_redirects=False) as sess:
+        resp = sess.client.post(
+            "/sales/sources/import-history/confirm",
+            data=sess.csrf_form({
+                "file_path": str(synthetic_283_workbook),
+                "file_hash": "stale_or_tampered_hash_value",
+                "preview_token": "dummy_token",
+            }),
+            headers=sess.csrf_headers({"Origin": "http://testserver"}),
+        )
+        assert resp.status_code == 400
+        assert "changed since preview" in resp.json().get("detail", "").lower()
 
 
 # ---------------------------------------------------------------------------
 # Test 7: Invalid CSRF/token/hash is rejected
 # ---------------------------------------------------------------------------
-def test_invalid_csrf_token_hash_is_rejected():
-    client = CsrfAwareClient(app)
-    resp = client.post(
-        "/sales/sources/import-history/confirm",
-        data={
-            "file_path": str(WORKBOOK_20_25_PATH),
-            "file_hash": hashlib.sha256(WORKBOOK_20_25_PATH.read_bytes()).hexdigest(),
-            "preview_token": "invalid_forged_preview_token",
-        },
-    )
-    assert resp.status_code == 400
-    assert "invalid preview confirmation token" in resp.json().get("detail", "").lower()
+def test_invalid_csrf_token_hash_is_rejected(temp_db, synthetic_283_workbook):
+    _, db_str = temp_db
+    with open_authenticated_test_client(db_str, role="operator", follow_redirects=False) as sess:
+        resp = sess.client.post(
+            "/sales/sources/import-history/confirm",
+            data=sess.csrf_form({
+                "file_path": str(synthetic_283_workbook),
+                "file_hash": hashlib.sha256(synthetic_283_workbook.read_bytes()).hexdigest(),
+                "preview_token": "invalid_forged_preview_token",
+            }),
+            headers=sess.csrf_headers({"Origin": "http://testserver"}),
+        )
+        assert resp.status_code == 400
+        assert "invalid preview confirmation token" in resp.json().get("detail", "").lower()
+
+        bad_csrf_resp = sess.client.post(
+            "/sales/sources/import-history/confirm",
+            data={
+                "file_path": str(synthetic_283_workbook),
+                "file_hash": hashlib.sha256(synthetic_283_workbook.read_bytes()).hexdigest(),
+                "preview_token": "dummy_token",
+                "csrf_token": "invalid_csrf",
+            },
+            headers={"Origin": "http://testserver", "x-csrf-token": "invalid_csrf"},
+        )
+        assert bad_csrf_resp.status_code == 403
+
+
+def test_unauthenticated_import_preview_and_confirm_denied(temp_db, synthetic_283_workbook):
+    _, db_str = temp_db
+    with open_authenticated_test_client(
+        db_str,
+        role="operator",
+        login=False,
+        provision_user=True,
+        follow_redirects=False,
+    ) as unauth_sess:
+        resp_prev = unauth_sess.client.post(
+            "/sales/sources/import-history/preview",
+            data=unauth_sess.csrf_form({"file_path": str(synthetic_283_workbook)}),
+            headers=unauth_sess.csrf_headers({"Origin": "http://testserver", "Accept": "application/json"}),
+        )
+        assert resp_prev.status_code == 401
+        resp_conf = unauth_sess.client.post(
+            "/sales/sources/import-history/confirm",
+            data=unauth_sess.csrf_form({"file_path": str(synthetic_283_workbook)}),
+            headers=unauth_sess.csrf_headers({"Origin": "http://testserver"}),
+        )
+        assert resp_conf.status_code == 401
 
 
 # ---------------------------------------------------------------------------
@@ -373,7 +573,7 @@ def test_verified_backup_exists_before_mutation(temp_db):
 # Test 10, 11, 12: Failure at row 2, 50, 282 rolls back everything
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("fail_at_row", [2, 50, 282])
-def test_staged_transaction_rollback_on_failure(fail_at_row, temp_db):
+def test_staged_transaction_rollback_on_failure(fail_at_row, temp_db, synthetic_283_workbook):
     store, db_path = temp_db
     importer = HistoricalImporter(store=store)
 
@@ -400,7 +600,7 @@ def test_staged_transaction_rollback_on_failure(fail_at_row, temp_db):
         staged_store = CandidateStore(staging_path)
         staged_imp = HistoricalImporter(store=staged_store)
 
-        records = staged_imp.parse_xlsx(WORKBOOK_20_25_PATH)
+        records = staged_imp.parse_xlsx(synthetic_283_workbook)
 
         caught_error = False
         try:

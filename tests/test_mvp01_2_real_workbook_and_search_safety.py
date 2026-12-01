@@ -37,9 +37,7 @@ import urllib.parse
 import pytest
 import openpyxl
 from pathlib import Path
-from fastapi.testclient import TestClient
 
-from backend.main import app
 from sales_engine.candidates.models import (
     CandidateCompany,
     CompanyTier,
@@ -149,13 +147,19 @@ def create_synthetic_pybim_workbook() -> str:
 def test_db():
     with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as f:
         db_path = f.name
-    old_env = os.environ.get("SALES_OUTREACH_DB")
+    prev = {k: os.environ.get(k) for k in ("SALES_OUTREACH_DB", "SALESAI_DB_PATH", "SALESAI_CANDIDATES_DB", "EMAIL_SEND_ENABLED", "OUTBOUND_SEND_ENABLED", "PILOT_ALLOW_LIVE_SEND")}
     os.environ["SALES_OUTREACH_DB"] = db_path
+    os.environ["SALESAI_DB_PATH"] = db_path
+    os.environ["SALESAI_CANDIDATES_DB"] = db_path
+    os.environ["EMAIL_SEND_ENABLED"] = "false"
+    os.environ["OUTBOUND_SEND_ENABLED"] = "false"
+    os.environ["PILOT_ALLOW_LIVE_SEND"] = "false"
     yield db_path
-    if old_env:
-        os.environ["SALES_OUTREACH_DB"] = old_env
-    else:
-        os.environ.pop("SALES_OUTREACH_DB", None)
+    for k, v in prev.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
     if os.path.exists(db_path):
         try:
             os.remove(db_path)
@@ -174,38 +178,16 @@ def synthetic_workbook():
             pass
 
 
-class CsrfAwareClient(TestClient):
-    def post(self, url, *args, **kwargs):
-        token = self.cookies.get("sales_csrf_token") or "test_csrf_token_secret_12345"
-        if "sales_csrf_token" not in self.cookies:
-            self.cookies.set("sales_csrf_token", token)
-        data = kwargs.get("data")
-        if isinstance(data, dict) and "csrf_token" not in data:
-            data_copy = dict(data)
-            data_copy["csrf_token"] = token
-            kwargs["data"] = data_copy
-        elif isinstance(data, dict):
-            token = data.get("csrf_token") or token
-            self.cookies.set("sales_csrf_token", token)
-        headers = kwargs.get("headers")
-        if headers is None:
-            kwargs["headers"] = {"Origin": "http://testserver", "x-csrf-token": token}
-        else:
-            headers_copy = dict(headers)
-            if "Origin" not in headers_copy:
-                headers_copy["Origin"] = "http://testserver"
-            if "x-csrf-token" not in headers_copy:
-                headers_copy["x-csrf-token"] = token
-            kwargs["headers"] = headers_copy
-        return super().post(url, *args, **kwargs)
-
-
 @pytest.fixture
-def client(test_db):
-    os.environ["SALES_AUTH_DISABLED"] = "true"
-    os.environ["EMAIL_SEND_ENABLED"] = "false"
-    with CsrfAwareClient(app) as c:
-        yield c
+def auth_session(test_db):
+    from tests.support.authenticated_client import open_authenticated_test_client
+
+    with open_authenticated_test_client(
+        test_db,
+        role="operator",
+        follow_redirects=False,
+    ) as sess:
+        yield sess
 
 
 # ==============================================================================
@@ -369,20 +351,21 @@ def test_atomic_pre_dispatch_reservation_enforces_cap_and_states(test_db):
     assert stats2["uncertain_attempts"] == 18
 
 
-def test_search_preview_makes_zero_network_calls_and_zero_reservations(client, test_db):
+def test_search_preview_makes_zero_network_calls_and_zero_reservations(auth_session, test_db):
     store = CandidateStore(test_db)
     init_stats = store.get_pilot_search_stats()
 
-    resp = client.post(
+    resp = auth_session.client.post(
         "/sales/discovery/run",
-        data={
+        data=auth_session.csrf_form({
             "query": "BIM Specialist",
             "country": "Italy",
             "city": "Milan",
             "category": "Architecture",
             "dry_run": "true",
             "billing_confirmed": "false",
-        },
+        }),
+        headers=auth_session.csrf_headers({"Origin": "http://testserver"}),
         follow_redirects=False,
     )
     assert resp.status_code == 303
@@ -394,18 +377,19 @@ def test_search_preview_makes_zero_network_calls_and_zero_reservations(client, t
     assert after_stats["total_attempts"] == init_stats["total_attempts"]
 
 
-def test_live_search_blocked_without_explicit_billing_confirmation(client, test_db):
+def test_live_search_blocked_without_explicit_billing_confirmation(auth_session, test_db):
     os.environ["BRAVE_SEARCH_API_KEY"] = "mock_test_key"
     try:
-        resp = client.post(
+        resp = auth_session.client.post(
             "/sales/discovery/run",
-            data={
+            data=auth_session.csrf_form({
                 "query": "BIM Specialist",
                 "country": "Italy",
                 "city": "Milan",
                 "confirm_live": "true",
                 "billing_confirmed": "false",
-            },
+            }),
+            headers=auth_session.csrf_headers({"Origin": "http://testserver"}),
             follow_redirects=False,
         )
         assert resp.status_code == 303
@@ -469,7 +453,7 @@ def test_export_approved_leads_excludes_auto_qualified_and_includes_human_approv
     assert "Rejected General Contractor" not in names
 
 
-def test_export_endpoint_approved_only_enforces_manual_approval(client, test_db):
+def test_export_endpoint_approved_only_enforces_manual_approval(auth_session, test_db):
     store = CandidateStore(test_db)
     store.save_candidate(CandidateCompany(
         candidate_id="c_auto_1",
@@ -488,7 +472,7 @@ def test_export_endpoint_approved_only_enforces_manual_approval(client, test_db)
     ))
 
     # Approved only CSV export (default approved_only=true)
-    resp = client.get("/sales/candidates/export?format=csv&approved_only=true")
+    resp = auth_session.client.get("/sales/candidates/export?format=csv&approved_only=true")
     assert resp.status_code == 200
     csv_text = resp.text
 
@@ -499,9 +483,31 @@ def test_export_endpoint_approved_only_enforces_manual_approval(client, test_db)
 # ==============================================================================
 # Defect 4: System Isolation & Launch Safety
 # ==============================================================================
-def test_dashboard_starts_and_email_send_disabled(client):
-    resp = client.get("/sales/dashboard")
+def test_dashboard_starts_and_email_send_disabled(auth_session):
+    resp = auth_session.client.get("/sales/dashboard")
     assert resp.status_code == 200
-    assert "SalesAI" in resp.text
+    assert "Email Led" in resp.text
     # Verify email send is safely disabled
     assert os.getenv("EMAIL_SEND_ENABLED") == "false"
+
+
+def test_unauthenticated_discovery_and_export_denied(test_db):
+    from tests.support.authenticated_client import open_authenticated_test_client
+
+    with open_authenticated_test_client(
+        test_db,
+        role="operator",
+        login=False,
+        provision_user=True,
+        follow_redirects=False,
+    ) as unauth_sess:
+        resp_post = unauth_sess.client.post(
+            "/sales/discovery/run",
+            data=unauth_sess.csrf_form({"query": "BIM", "dry_run": "true"}),
+            headers=unauth_sess.csrf_headers({"Origin": "http://testserver"}),
+            follow_redirects=False,
+        )
+        assert resp_post.status_code == 401
+        resp_export = unauth_sess.client.get("/sales/candidates/export?format=csv&approved_only=true")
+        assert resp_export.status_code == 303
+        assert "/sales/login" in resp_export.headers.get("location", "")
