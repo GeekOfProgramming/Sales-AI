@@ -42,7 +42,18 @@ from sales_engine.candidates.candidate_store import CandidateStore
 from sales_engine.candidates.exclusion_store import ExcludedCompaniesStore
 from sales_engine.leads.register_store import LeadRegisterStore
 from sales_engine.leads.register_models import LeadRegisterRecord, FieldReviewRecord
-from backend.main import app
+from tests.support.authenticated_client import open_authenticated_test_client
+
+
+@pytest.fixture(autouse=True)
+def _isolate_hv02_env(tmp_path, monkeypatch):
+    default_db = str(tmp_path / "hv02_autouse.db")
+    monkeypatch.setenv("SALES_OUTREACH_DB", default_db)
+    monkeypatch.setenv("SALESAI_DB_PATH", default_db)
+    monkeypatch.setenv("SALESAI_CANDIDATES_DB", default_db)
+    monkeypatch.setenv("OUTBOUND_SEND_ENABLED", "false")
+    monkeypatch.setenv("EMAIL_SEND_ENABLED", "false")
+    monkeypatch.setenv("PILOT_ALLOW_LIVE_SEND", "false")
 
 
 @pytest.fixture
@@ -428,10 +439,7 @@ def test_06_exclusion_and_dnc_precedence_preserved_during_reimport(temp_db_path)
 # Test 7: Staged transaction rollback cleanly restores initial state on error
 # ---------------------------------------------------------------------------
 def test_07_staged_transaction_rollback_preserves_database_integrity(tmp_path, monkeypatch):
-    # Place workbook inside data/staging to satisfy resolve_safe_import_path
-    staging_dir = Path("data/staging").resolve()
-    staging_dir.mkdir(parents=True, exist_ok=True)
-    wb_file = staging_dir / f"test_rollback_{os.getpid()}.xlsx"
+    wb_file = tmp_path / f"test_rollback_{os.getpid()}.xlsx"
 
     wb = openpyxl.Workbook()
     ws_veneto = wb.active
@@ -454,21 +462,28 @@ def test_07_staged_transaction_rollback_preserves_database_integrity(tmp_path, m
 
     temp_db_path = str(tmp_path / "test_hv02_sales.db")
     store = CandidateStore(temp_db_path)
-    # Initialize schema tables
     HistoricalImporter(store=store)
 
-    client = TestClient(app)
-    monkeypatch.setattr("backend.sales_ui.router.get_console_services", lambda: {"cand_store": store})
-
-    csrf_token = "valid_csrf_token_test_07"
-    client.cookies.set("sales_csrf_token", csrf_token)
-
-    try:
-        # Get preview token
-        prev_resp = client.post(
+    with open_authenticated_test_client(
+        temp_db_path,
+        role="operator",
+        login=False,
+        provision_user=True,
+        follow_redirects=False,
+    ) as unauth_sess:
+        unauth_resp = unauth_sess.client.post(
             "/sales/sources/import-history/preview",
-            data={"file_path": str(wb_file), "csrf_token": csrf_token},
-            headers={"Accept": "application/json"},
+            data=unauth_sess.csrf_form({"file_path": str(wb_file)}),
+            headers=unauth_sess.csrf_headers({"Origin": "http://testserver", "Accept": "application/json"}),
+        )
+        assert unauth_resp.status_code == 401
+
+    with open_authenticated_test_client(temp_db_path, role="operator", follow_redirects=False) as sess:
+        # Get preview token
+        prev_resp = sess.client.post(
+            "/sales/sources/import-history/preview",
+            data=sess.csrf_form({"file_path": str(wb_file)}),
+            headers=sess.csrf_headers({"Origin": "http://testserver", "Accept": "application/json"}),
         )
         assert prev_resp.status_code == 200
         token = prev_resp.json()["preview_token"]
@@ -483,13 +498,13 @@ def test_07_staged_transaction_rollback_preserves_database_integrity(tmp_path, m
 
         monkeypatch.setattr(HistoricalImporter, "import_records", broken_import)
 
-        confirm_resp = client.post(
+        confirm_resp = sess.client.post(
             "/sales/sources/import-history/confirm",
-            data={
+            data=sess.csrf_form({
                 "file_path": str(wb_file),
                 "preview_token": token,
-                "csrf_token": csrf_token,
-            },
+            }),
+            headers=sess.csrf_headers({"Origin": "http://testserver"}),
         )
         assert confirm_resp.status_code == 500
         assert "Import failed during execution and was completely rolled back" in confirm_resp.json()["detail"]
@@ -498,18 +513,13 @@ def test_07_staged_transaction_rollback_preserves_database_integrity(tmp_path, m
         with store._get_connection() as conn:
             after_count = conn.execute("SELECT COUNT(*) FROM candidate_companies").fetchone()[0]
         assert after_count == init_count
-    finally:
-        if wb_file.exists():
-            wb_file.unlink()
 
 
 # ---------------------------------------------------------------------------
 # Test 8: Zero authoritative mutation during preview simulation
 # ---------------------------------------------------------------------------
-def test_08_zero_authoritative_mutation_during_preview(tmp_path, monkeypatch):
-    staging_dir = Path("data/staging").resolve()
-    staging_dir.mkdir(parents=True, exist_ok=True)
-    wb_file = staging_dir / f"test_preview_zero_mut_{os.getpid()}.xlsx"
+def test_08_zero_authoritative_mutation_during_preview(tmp_path):
+    wb_file = tmp_path / f"test_preview_zero_mut_{os.getpid()}.xlsx"
 
     wb = openpyxl.Workbook()
     ws_veneto = wb.active
@@ -534,21 +544,16 @@ def test_08_zero_authoritative_mutation_during_preview(tmp_path, monkeypatch):
     store = CandidateStore(temp_db_path)
     HistoricalImporter(store=store)
 
-    client = TestClient(app)
-    monkeypatch.setattr("backend.sales_ui.router.get_console_services", lambda: {"cand_store": store})
-
-    csrf_token = "valid_csrf_token_test_08"
-    client.cookies.set("sales_csrf_token", csrf_token)
-
-    try:
+    with open_authenticated_test_client(temp_db_path, role="operator", follow_redirects=False) as sess:
         with store._get_connection() as conn:
             c_count_before = conn.execute("SELECT COUNT(*) FROM candidate_companies").fetchone()[0]
             h_count_before = conn.execute("SELECT COUNT(*) FROM historical_imports").fetchone()[0]
             s_count_before = conn.execute("SELECT COUNT(*) FROM historical_sent_emails").fetchone()[0]
 
-        resp = client.post(
+        resp = sess.client.post(
             "/sales/sources/import-history/preview",
-            data={"file_path": str(wb_file), "csrf_token": csrf_token},
+            data=sess.csrf_form({"file_path": str(wb_file)}),
+            headers=sess.csrf_headers({"Origin": "http://testserver", "Accept": "application/json"}),
         )
         assert resp.status_code == 200
 
@@ -560,76 +565,92 @@ def test_08_zero_authoritative_mutation_during_preview(tmp_path, monkeypatch):
         assert c_count_before == c_count_after == 0
         assert h_count_before == h_count_after == 0
         assert s_count_before == s_count_after == 0
-    finally:
-        if wb_file.exists():
-            wb_file.unlink()
 
 
 # ---------------------------------------------------------------------------
-# Test 9: Complete validation of actual uploaded workbook on cloned database
+# Test 9: Full synthetic workbook simulation on cloned isolated database
 # ---------------------------------------------------------------------------
-def test_09_actual_uploaded_workbook_simulation_on_cloned_db(tmp_path):
-    actual_workbook = Path("data/staging/upload_20261103_215831_Emails.xlsx")
-    if not actual_workbook.exists():
-        pytest.skip(f"Actual workbook {actual_workbook} not present in staging")
+def test_09_full_workbook_simulation_on_cloned_db(synthetic_hv02_workbook, tmp_path):
+    """
+    Verifies end-to-end workbook ingestion (companies, Sent_Emails, Meeting)
+    against an isolated cloned SQLite database without touching any repository DB or customer workbook.
+    Preserves pre-existing DNC/suppression, operator-reviewed Lead Register data, historical contact state,
+    and reimport idempotency. (Real operational workbook acceptance remains an independent future gate.)
+    """
+    seed_db = tmp_path / "seed_hv02.db"
+    seed_store = CandidateStore(str(seed_db))
+    seed_lr = LeadRegisterStore(str(seed_db))
+    seed_excl = ExcludedCompaniesStore(str(seed_db))
+    HistoricalImporter(store=seed_store)
 
-    # Clone authoritative database into temporary directory
-    prod_db = Path("data/sales_outreach.db")
-    test_db = tmp_path / "cloned_sales_outreach.db"
+    # Pre-seed an existing DNC/excluded company and an operator-reviewed Lead Register record
+    seed_excl.exclude_company(
+        company_name="Gamma Studio Architettura",
+        canonical_domain="gammastudio.it",
+        exclusion_reason="DNC_OPT_OUT",
+        operator="operator",
+        operator_note="Pre-existing DNC opt-out",
+    )
+    seed_lr.save_record(
+        LeadRegisterRecord(
+            candidate_id="cand:domain:alphabim.it",
+            company_name="Alpha BIM S.r.l.",
+            verification_status="OPERATOR_REVIEWED",
+            responsible_person="Ing. Mario Rossi (Pre-Verified)",
+            official_website="https://www.alphabim.it/",
+        )
+    )
 
-    src_conn = sqlite3.connect(prod_db)
-    dst_conn = sqlite3.connect(test_db)
-    try:
-        src_conn.backup(dst_conn)
-    finally:
-        src_conn.close()
-        dst_conn.close()
+    cloned_db = tmp_path / "cloned_hv02.db"
+    src_conn = sqlite3.connect(str(seed_db))
+    dst_conn = sqlite3.connect(str(cloned_db))
+    src_conn.backup(dst_conn)
+    src_conn.close()
+    dst_conn.close()
 
-    store = CandidateStore(str(test_db))
+    store = CandidateStore(str(cloned_db))
+    lr_store = LeadRegisterStore(str(cloned_db))
     importer = HistoricalImporter(store=store)
 
-    # 1. Inspect workbook
-    inspection = importer.inspect_workbook(actual_workbook)
-    assert inspection["company_records_count"] == 284
-
-    # 2. Parse and import Sent_Emails
-    sent_msgs = importer.parse_sent_emails(actual_workbook)
-    assert len(sent_msgs) == 295
-
-    # 3. Parse and import Meeting activities
-    meetings = importer.parse_meeting_activities(actual_workbook)
-    assert len(meetings) == 5
-
-    # 4. Parse company records
-    comp_records = importer.parse_xlsx(actual_workbook)
-    assert len(comp_records) == 284
-
-    # Reconcile Sent Emails against staged records and store
-    reconciled_sent = importer.reconcile_sent_emails(sent_msgs, staged_records=comp_records)
-    matched_sent = [m for m in reconciled_sent if m.reconciliation_status == "matched"]
-    unmatched_sent = [m for m in reconciled_sent if m.reconciliation_status == "unmatched"]
-    ambiguous_sent = [m for m in reconciled_sent if m.reconciliation_status == "ambiguous"]
-
-    assert len(matched_sent) == 279
-    assert len(unmatched_sent) == 16
-    assert len(ambiguous_sent) == 0
-
-    # Execute import on cloned database
     with store._get_connection() as conn:
-        # Load existing operator decisions
-        dec_rows = conn.execute("SELECT * FROM operator_import_decisions").fetchall()
-        op_decisions = [dict(r) for r in dec_rows]
+        assert conn.execute("SELECT COUNT(*) FROM candidate_companies").fetchone()[0] == 0
 
-    imp_result = importer.import_records(comp_records, operator_decisions=op_decisions)
-    assert imp_result.records_parsed == 284
-    # 283 existing + 1 new (ETC STUDIO S.R.L.)
-    assert imp_result.companies_created >= 1
+    comp_records = importer.parse_xlsx(synthetic_hv02_workbook)
+    sent_msgs = importer.parse_sent_emails(synthetic_hv02_workbook)
+    meetings = importer.parse_meeting_activities(synthetic_hv02_workbook)
+
+    assert len(comp_records) == 3
+    assert len(sent_msgs) == 2
+    assert len(meetings) == 2
+
+    imp_result = importer.import_records(comp_records)
+    assert imp_result.companies_created == 3
 
     sent_stats = importer.import_sent_emails(sent_msgs)
-    assert sent_stats["imported"] == 295
-    assert sent_stats["matched"] == 279
-    assert sent_stats["unmatched"] == 16
+    assert sent_stats["imported"] == 2
+    assert sent_stats["matched"] == 1
+    assert sent_stats["unmatched"] == 1
+
+    # Reimport idempotency check
+    sent_stats_repeat = importer.import_sent_emails(sent_msgs)
+    assert sent_stats_repeat["imported"] == 0
+    assert sent_stats_repeat["duplicates"] == 2
 
     meet_stats = importer.import_meeting_activities(meetings, staged_records=comp_records)
-    assert meet_stats["imported"] == 5
-    assert meet_stats["matched"] == 5
+    assert meet_stats["imported"] == 2
+    assert meet_stats["matched"] == 2
+
+    # Final DB state verification: DNC/suppression, historical contact state, and existing Research preserved
+    with store._get_connection() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM candidate_companies").fetchone()[0] == 3
+    gamma = store.get_by_domain("gammastudio.it")
+    assert gamma is not None
+    assert gamma.cold_outreach_allowed is False
+    alpha = store.get_by_domain("alphabim.it")
+    assert alpha is not None
+    assert alpha.cold_outreach_allowed is False
+    assert alpha.active_conversation is True
+    alpha_reg = lr_store.get_record("cand:domain:alphabim.it")
+    assert alpha_reg is not None
+    assert alpha_reg.verification_status == "OPERATOR_REVIEWED"
+    assert alpha_reg.responsible_person == "Ing. Mario Rossi (Pre-Verified)"

@@ -38,8 +38,7 @@ from sales_engine.inbox.mailbox_repository import MailboxRepository
 from sales_engine.candidates.candidate_store import CandidateStore
 from sales_engine.candidates.models import CandidateCompany
 from backend.schemas import ContactCandidate
-from backend.sales_ui.router import CSRF_COOKIE_NAME
-from backend.operator_auth import get_auth_service
+from tests.support.authenticated_client import open_authenticated_test_client
 
 
 @pytest.fixture
@@ -51,7 +50,9 @@ def disposable_reconciliation_env(tmp_path, monkeypatch):
     monkeypatch.setenv("SALES_OUTREACH_DB", test_db)
     monkeypatch.setenv("SALESAI_DB_PATH", test_db)
     monkeypatch.setenv("SALESAI_CANDIDATES_DB", test_db)
+    monkeypatch.setenv("OUTBOUND_SEND_ENABLED", "false")
     monkeypatch.setenv("EMAIL_SEND_ENABLED", "false")
+    monkeypatch.setenv("PILOT_ALLOW_LIVE_SEND", "false")
 
     # Initialize repository and candidate store
     repo = MailboxRepository(db_path=test_db)
@@ -217,17 +218,10 @@ def disposable_reconciliation_env(tmp_path, monkeypatch):
     )
     repo.save_message(msg_sec)
 
-    # 5. Authenticated Operator Setup
-    auth_svc = get_auth_service()
-    user = auth_svc.create_user("operator_hamid", "SuperSecretPass123!", "admin", "Operator Hamid")
-    session_token = auth_svc.create_session(user.user_id)
-
     return {
         "db_path": test_db,
         "repo": repo,
         "cand_store": cand_store,
-        "session_token": session_token,
-        "user": user,
         "msg1": msg1,
         "msg2": msg2,
         "msg_sec": msg_sec,
@@ -259,310 +253,289 @@ def test_01_review_status_filtering(disposable_reconciliation_env):
 
 def test_02_reconcile_approve_action(disposable_reconciliation_env):
     """Operator approves proposed match -> verified with immutable audit entry."""
-    from backend.main import app
-    client = TestClient(app)
     env = disposable_reconciliation_env
+    with open_authenticated_test_client(env["db_path"], role="operator", follow_redirects=False) as sess:
+        post_data = sess.csrf_form({
+            "message_id": "msg_review_01",
+            "action": "approve",
+            "reason": "Verified BIM match",
+            "account_filter": "all",
+            "folder_filter": "all",
+            "review_filter": "all",
+            "search_q": "",
+            "page": 1,
+        })
 
-    client.cookies.set("sales_session", env["session_token"])
-    # Get CSRF token
-    res = client.get("/sales/mail-operations")
-    assert res.status_code == 200
-    csrf_token = res.cookies.get(CSRF_COOKIE_NAME)
+        resp = sess.client.post(
+            "/sales/mail-operations/reconcile",
+            data=post_data,
+            headers=sess.csrf_headers({"origin": "http://testserver"}),
+            follow_redirects=False,
+        )
+        assert resp.status_code == 303
 
-    post_data = {
-        "csrf_token": csrf_token,
-        "message_id": "msg_review_01",
-        "action": "approve",
-        "reason": "Verified BIM match",
-        "account_filter": "all",
-        "folder_filter": "all",
-        "review_filter": "all",
-        "search_q": "",
-        "page": 1,
-    }
+        # Check updated link state
+        updated_link = env["repo"].get_crm_link_for_message("msg_review_01")
+        assert updated_link is not None
+        assert updated_link.link_status == "verified"
+        assert updated_link.verified_by == sess.user.username
 
-    resp = client.post(
-        "/sales/mail-operations/reconcile",
-        data=post_data,
-        headers={"origin": "http://testserver"},
-        follow_redirects=False,
-    )
-    assert resp.status_code == 303
-
-    # Check updated link state
-    updated_link = env["repo"].get_crm_link_for_message("msg_review_01")
-    assert updated_link is not None
-    assert updated_link.link_status == "verified"
-    assert updated_link.verified_by == "operator_hamid"
-
-    # Check audit record
-    audits = env["repo"].get_reconciliation_audit_for_message("msg_review_01")
-    assert len(audits) == 1
-    assert audits[0].actor_username == "operator_hamid"
-    assert audits[0].action_type == "approve"
-    assert audits[0].previous_status == "suggested_pending_review"
-    assert audits[0].new_status == "verified"
+        # Check audit record
+        audits = env["repo"].get_reconciliation_audit_for_message("msg_review_01")
+        assert len(audits) == 1
+        assert audits[0].actor_username == sess.user.username
+        assert audits[0].action_type == "approve"
+        assert audits[0].previous_status == "suggested_pending_review"
+        assert audits[0].new_status == "verified"
 
 
 def test_03_reconcile_reject_action(disposable_reconciliation_env):
     """Operator rejects proposed match -> rejected with audit record."""
-    from backend.main import app
-    client = TestClient(app)
     env = disposable_reconciliation_env
+    with open_authenticated_test_client(env["db_path"], role="operator", follow_redirects=False) as sess:
+        post_data = sess.csrf_form({
+            "message_id": "msg_review_01",
+            "action": "reject",
+            "reason": "Not related to Acme SRL",
+            "account_filter": "all",
+            "folder_filter": "all",
+            "review_filter": "all",
+            "search_q": "",
+            "page": 1,
+        })
 
-    client.cookies.set("sales_session", env["session_token"])
-    res = client.get("/sales/mail-operations")
-    csrf_token = res.cookies.get(CSRF_COOKIE_NAME)
+        resp = sess.client.post(
+            "/sales/mail-operations/reconcile",
+            data=post_data,
+            headers=sess.csrf_headers({"origin": "http://testserver"}),
+            follow_redirects=False,
+        )
+        assert resp.status_code == 303
 
-    post_data = {
-        "csrf_token": csrf_token,
-        "message_id": "msg_review_01",
-        "action": "reject",
-        "reason": "Not related to Acme SRL",
-        "account_filter": "all",
-        "folder_filter": "all",
-        "review_filter": "all",
-        "search_q": "",
-        "page": 1,
-    }
+        updated_link = env["repo"].get_crm_link_for_message("msg_review_01")
+        assert updated_link is not None
+        assert updated_link.link_status == "rejected"
+        assert updated_link.verified_by == sess.user.username
 
-    resp = client.post(
-        "/sales/mail-operations/reconcile",
-        data=post_data,
-        headers={"origin": "http://testserver"},
-        follow_redirects=False,
-    )
-    assert resp.status_code == 303
-
-    updated_link = env["repo"].get_crm_link_for_message("msg_review_01")
-    assert updated_link is not None
-    assert updated_link.link_status == "rejected"
-    assert updated_link.verified_by == "operator_hamid"
-
-    audits = env["repo"].get_reconciliation_audit_for_message("msg_review_01")
-    assert len(audits) == 1
-    assert audits[0].action_type == "reject"
-    assert audits[0].new_status == "rejected"
-    assert "Not related to Acme SRL" in audits[0].reason
+        audits = env["repo"].get_reconciliation_audit_for_message("msg_review_01")
+        assert len(audits) == 1
+        assert audits[0].action_type == "reject"
+        assert audits[0].new_status == "rejected"
+        assert "Not related to Acme SRL" in audits[0].reason
 
 
 def test_04_reassign_candidate_and_contact(disposable_reconciliation_env):
     """Operator reassigns message to Beta Progetti with Laura Bianchi contact."""
-    from backend.main import app
-    client = TestClient(app)
     env = disposable_reconciliation_env
+    with open_authenticated_test_client(env["db_path"], role="operator", follow_redirects=False) as sess:
+        post_data = sess.csrf_form({
+            "message_id": "msg_unmatched_02",
+            "action": "reassign",
+            "candidate_id": "cand:domain:beta.it",
+            "contact_id": "cont_beta_01",
+            "reason": "Client confirmed company identity via phone",
+            "account_filter": "all",
+            "folder_filter": "all",
+            "review_filter": "all",
+            "search_q": "",
+            "page": 1,
+        })
 
-    client.cookies.set("sales_session", env["session_token"])
-    res = client.get("/sales/mail-operations")
-    csrf_token = res.cookies.get(CSRF_COOKIE_NAME)
+        resp = sess.client.post(
+            "/sales/mail-operations/reconcile",
+            data=post_data,
+            headers=sess.csrf_headers({"origin": "http://testserver"}),
+            follow_redirects=False,
+        )
+        assert resp.status_code == 303
 
-    post_data = {
-        "csrf_token": csrf_token,
-        "message_id": "msg_unmatched_02",
-        "action": "reassign",
-        "candidate_id": "cand:domain:beta.it",
-        "contact_id": "cont_beta_01",
-        "reason": "Client confirmed company identity via phone",
-        "account_filter": "all",
-        "folder_filter": "all",
-        "review_filter": "all",
-        "search_q": "",
-        "page": 1,
-    }
+        updated_link = env["repo"].get_crm_link_for_message("msg_unmatched_02")
+        assert updated_link is not None
+        assert updated_link.candidate_id == "cand:domain:beta.it"
+        assert updated_link.contact_id == "cont_beta_01"
+        assert updated_link.link_status == "verified"
 
-    resp = client.post(
-        "/sales/mail-operations/reconcile",
-        data=post_data,
-        headers={"origin": "http://testserver"},
-        follow_redirects=False,
-    )
-    assert resp.status_code == 303
-
-    updated_link = env["repo"].get_crm_link_for_message("msg_unmatched_02")
-    assert updated_link is not None
-    assert updated_link.candidate_id == "cand:domain:beta.it"
-    assert updated_link.contact_id == "cont_beta_01"
-    assert updated_link.link_status == "verified"
-
-    audits = env["repo"].get_reconciliation_audit_for_message("msg_unmatched_02")
-    assert len(audits) == 1
-    assert audits[0].action_type == "reassign"
-    assert audits[0].new_candidate_id == "cand:domain:beta.it"
-    assert audits[0].new_contact_id == "cont_beta_01"
+        audits = env["repo"].get_reconciliation_audit_for_message("msg_unmatched_02")
+        assert len(audits) == 1
+        assert audits[0].action_type == "reassign"
+        assert audits[0].new_candidate_id == "cand:domain:beta.it"
+        assert audits[0].new_contact_id == "cont_beta_01"
 
 
 def test_05_reassign_validation_rejection(disposable_reconciliation_env):
     """Reassign rejects non-existent candidate or invalid cross-company contact."""
-    from backend.main import app
-    client = TestClient(app)
     env = disposable_reconciliation_env
+    with open_authenticated_test_client(env["db_path"], role="operator", follow_redirects=False) as sess:
+        # 1. Non-existent candidate
+        resp1 = sess.client.post(
+            "/sales/mail-operations/reconcile",
+            data=sess.csrf_form({
+                "message_id": "msg_unmatched_02",
+                "action": "reassign",
+                "candidate_id": "cand:domain:doesnotexist.xyz",
+                "account_filter": "all",
+                "folder_filter": "all",
+                "review_filter": "all",
+                "search_q": "",
+                "page": 1,
+            }),
+            headers=sess.csrf_headers({"origin": "http://testserver"}),
+        )
+        assert resp1.status_code == 400
+        assert "does not exist in CRM" in resp1.text
 
-    client.cookies.set("sales_session", env["session_token"])
-    res = client.get("/sales/mail-operations")
-    csrf_token = res.cookies.get(CSRF_COOKIE_NAME)
-
-    # 1. Non-existent candidate
-    resp1 = client.post(
-        "/sales/mail-operations/reconcile",
-        data={
-            "csrf_token": csrf_token,
-            "message_id": "msg_unmatched_02",
-            "action": "reassign",
-            "candidate_id": "cand:domain:doesnotexist.xyz",
-            "account_filter": "all",
-            "folder_filter": "all",
-            "review_filter": "all",
-            "search_q": "",
-            "page": 1,
-        },
-        headers={"origin": "http://testserver"},
-    )
-    assert resp1.status_code == 400
-    assert "does not exist in CRM" in resp1.text
-
-    # 2. Contact does not belong to candidate (cross-company contamination)
-    resp2 = client.post(
-        "/sales/mail-operations/reconcile",
-        data={
-            "csrf_token": csrf_token,
-            "message_id": "msg_unmatched_02",
-            "action": "reassign",
-            "candidate_id": "cand:domain:beta.it",
-            "contact_id": "cont_acme_01",  # belongs to acme, not beta!
-            "account_filter": "all",
-            "folder_filter": "all",
-            "review_filter": "all",
-            "search_q": "",
-            "page": 1,
-        },
-        headers={"origin": "http://testserver"},
-    )
-    assert resp2.status_code == 400
-    assert "does not exist for candidate" in resp2.text
+        # 2. Contact does not belong to candidate (cross-company contamination)
+        resp2 = sess.client.post(
+            "/sales/mail-operations/reconcile",
+            data=sess.csrf_form({
+                "message_id": "msg_unmatched_02",
+                "action": "reassign",
+                "candidate_id": "cand:domain:beta.it",
+                "contact_id": "cont_acme_01",  # belongs to acme, not beta!
+                "account_filter": "all",
+                "folder_filter": "all",
+                "review_filter": "all",
+                "search_q": "",
+                "page": 1,
+            }),
+            headers=sess.csrf_headers({"origin": "http://testserver"}),
+        )
+        assert resp2.status_code == 400
+        assert "does not exist for candidate" in resp2.text
 
 
 def test_06_clear_association(disposable_reconciliation_env):
     """Operator clears association -> unlinked, candidate_id=None."""
-    from backend.main import app
-    client = TestClient(app)
     env = disposable_reconciliation_env
+    with open_authenticated_test_client(env["db_path"], role="operator", follow_redirects=False) as sess:
+        resp = sess.client.post(
+            "/sales/mail-operations/reconcile",
+            data=sess.csrf_form({
+                "message_id": "msg_review_01",
+                "action": "clear",
+                "reason": "Mistaken association",
+                "account_filter": "all",
+                "folder_filter": "all",
+                "review_filter": "all",
+                "search_q": "",
+                "page": 1,
+            }),
+            headers=sess.csrf_headers({"origin": "http://testserver"}),
+            follow_redirects=False,
+        )
+        assert resp.status_code == 303
 
-    client.cookies.set("sales_session", env["session_token"])
-    res = client.get("/sales/mail-operations")
-    csrf_token = res.cookies.get(CSRF_COOKIE_NAME)
-
-    resp = client.post(
-        "/sales/mail-operations/reconcile",
-        data={
-            "csrf_token": csrf_token,
-            "message_id": "msg_review_01",
-            "action": "clear",
-            "reason": "Mistaken association",
-            "account_filter": "all",
-            "folder_filter": "all",
-            "review_filter": "all",
-            "search_q": "",
-            "page": 1,
-        },
-        headers={"origin": "http://testserver"},
-        follow_redirects=False,
-    )
-    assert resp.status_code == 303
-
-    updated_link = env["repo"].get_crm_link_for_message("msg_review_01")
-    assert updated_link.link_status == "unlinked"
-    assert updated_link.candidate_id is None
-    assert updated_link.contact_id is None
+        updated_link = env["repo"].get_crm_link_for_message("msg_review_01")
+        assert updated_link.link_status == "unlinked"
+        assert updated_link.candidate_id is None
+        assert updated_link.contact_id is None
 
 
 def test_07_security_csrf_and_secondary_account_protection(disposable_reconciliation_env):
-    """Verify CSRF rejection on missing token and 403 on secondary account messages."""
-    from backend.main import app
-    client = TestClient(app)
+    """Verify authentication denial, CSRF rejection on missing token, and 403 on secondary account messages."""
     env = disposable_reconciliation_env
 
-    # 1. Missing CSRF
-    client.cookies.set("sales_session", env["session_token"])
-    resp_no_csrf = client.post(
-        "/sales/mail-operations/reconcile",
-        data={"message_id": "msg_review_01", "action": "approve"},
-        headers={"origin": "http://testserver"},
-    )
-    assert resp_no_csrf.status_code == 403
+    # 0. Unauthenticated requests denied without mutating state or triggering mailbox sync
+    with open_authenticated_test_client(
+        env["db_path"],
+        role="operator",
+        login=False,
+        provision_user=True,
+        follow_redirects=False,
+    ) as unauth_sess:
+        unauth_get = unauth_sess.client.get("/sales/mail-operations")
+        assert unauth_get.status_code == 303
+        assert "/login" in unauth_get.headers.get("location", "")
+        assert unauth_sess.client.post(
+            "/sales/mail-operations/reconcile",
+            data=unauth_sess.csrf_form({"message_id": "msg_review_01", "action": "approve"}),
+            headers=unauth_sess.csrf_headers({"origin": "http://testserver"}),
+        ).status_code == 401
+        with patch("sales_engine.inbox.scheduled_sync.ScheduledSyncRunner.execute_scheduled_sync") as mock_sync:
+            assert unauth_sess.client.post(
+                "/sales/mail-operations/sync-now",
+                data=unauth_sess.csrf_form({}),
+                headers=unauth_sess.csrf_headers({"origin": "http://testserver"}),
+            ).status_code == 401
+            mock_sync.assert_not_called()
 
-    # 2. Secondary account isolation (attempting to mutate msg_secondary_03)
-    res = client.get("/sales/mail-operations")
-    csrf_token = res.cookies.get(CSRF_COOKIE_NAME)
+    link_after_unauth = env["repo"].get_crm_link_for_message("msg_review_01")
+    assert link_after_unauth is not None
+    assert link_after_unauth.link_status == "suggested_pending_review"
+    assert len(env["repo"].get_reconciliation_audit_for_message("msg_review_01")) == 0
 
-    resp_sec = client.post(
-        "/sales/mail-operations/reconcile",
-        data={
-            "csrf_token": csrf_token,
-            "message_id": "msg_secondary_03",
-            "action": "approve",
-        },
-        headers={"origin": "http://testserver"},
-    )
-    assert resp_sec.status_code == 403
-    assert "restricted strictly to primary sales mailboxes" in resp_sec.text
+    with open_authenticated_test_client(env["db_path"], role="operator", follow_redirects=False) as sess:
+        # 1. Missing CSRF
+        resp_no_csrf = sess.client.post(
+            "/sales/mail-operations/reconcile",
+            data={"message_id": "msg_review_01", "action": "approve"},
+            headers={"origin": "http://testserver"},
+        )
+        assert resp_no_csrf.status_code == 403
+        assert env["repo"].get_crm_link_for_message("msg_review_01").link_status == "suggested_pending_review"
+        assert len(env["repo"].get_reconciliation_audit_for_message("msg_review_01")) == 0
+
+        # 2. Secondary account isolation (attempting to mutate msg_secondary_03)
+        resp_sec = sess.client.post(
+            "/sales/mail-operations/reconcile",
+            data=sess.csrf_form({
+                "message_id": "msg_secondary_03",
+                "action": "approve",
+            }),
+            headers=sess.csrf_headers({"origin": "http://testserver"}),
+        )
+        assert resp_sec.status_code == 403
+        assert "restricted strictly to primary sales mailboxes" in resp_sec.text
+        assert env["repo"].get_crm_link_for_message("msg_secondary_03") is None
+        assert len(env["repo"].get_reconciliation_audit_for_message("msg_secondary_03")) == 0
 
 
 def test_08_candidate_and_contact_search_apis(disposable_reconciliation_env):
     """Verify JSON endpoints for candidate autocomplete search and contact retrieval."""
-    from backend.main import app
-    client = TestClient(app)
     env = disposable_reconciliation_env
+    with open_authenticated_test_client(env["db_path"], role="operator", follow_redirects=False) as sess:
+        # Search candidates
+        res_search = sess.client.get("/sales/api/candidates/search?q=acme")
+        assert res_search.status_code == 200
+        data = res_search.json()
+        assert len(data["candidates"]) == 1
+        assert data["candidates"][0]["candidate_id"] == "cand:domain:acme.com"
 
-    client.cookies.set("sales_session", env["session_token"])
-
-    # Search candidates
-    res_search = client.get("/sales/api/candidates/search?q=acme")
-    assert res_search.status_code == 200
-    data = res_search.json()
-    assert len(data["candidates"]) == 1
-    assert data["candidates"][0]["candidate_id"] == "cand:domain:acme.com"
-
-    # Get contacts for candidate
-    res_contacts = client.get("/sales/api/candidates/cand:domain:acme.com/contacts")
-    assert res_contacts.status_code == 200
-    cdata = res_contacts.json()
-    assert len(cdata["contacts"]) == 1
-    assert cdata["contacts"][0]["contact_id"] == "cont_acme_01"
-    assert cdata["contacts"][0]["full_name"] == "Marco Rossi"
+        # Get contacts for candidate
+        res_contacts = sess.client.get("/sales/api/candidates/cand:domain:acme.com/contacts")
+        assert res_contacts.status_code == 200
+        cdata = res_contacts.json()
+        assert len(cdata["contacts"]) == 1
+        assert cdata["contacts"][0]["contact_id"] == "cont_acme_01"
+        assert cdata["contacts"][0]["full_name"] == "Marco Rossi"
 
 
 def test_09_manual_sync_now(disposable_reconciliation_env):
     """Verify operator manual Sync Now execution endpoint."""
-    from backend.main import app
-    client = TestClient(app)
     env = disposable_reconciliation_env
+    with open_authenticated_test_client(env["db_path"], role="operator", follow_redirects=False) as sess:
+        # Mock execute_scheduled_sync to avoid live IMAP call in unit test
+        with patch("sales_engine.inbox.scheduled_sync.ScheduledSyncRunner.execute_scheduled_sync") as mock_sync:
+            mock_sync.return_value = {
+                "status": "success",
+                "accounts_processed": 2,
+                "folders_processed": 4,
+                "messages_ingested": 0,
+                "messages_deferred": 0,
+                "errors": [],
+            }
 
-    client.cookies.set("sales_session", env["session_token"])
-    res = client.get("/sales/mail-operations")
-    csrf_token = res.cookies.get(CSRF_COOKIE_NAME)
-
-    # Mock execute_scheduled_sync to avoid live IMAP call in unit test
-    with patch("sales_engine.inbox.scheduled_sync.ScheduledSyncRunner.execute_scheduled_sync") as mock_sync:
-        mock_sync.return_value = {
-            "status": "success",
-            "accounts_processed": 2,
-            "folders_processed": 4,
-            "messages_ingested": 0,
-            "messages_deferred": 0,
-            "errors": [],
-        }
-
-        resp = client.post(
-            "/sales/mail-operations/sync-now",
-            headers={"origin": "http://testserver", "X-CSRF-Token": csrf_token},
-            data={"csrf_token": csrf_token},
-        )
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["success"] is True
-        assert data["status"] == "success"
-        assert data["accounts_processed"] == 2
-        mock_sync.assert_called_once_with(is_manual_sync_now=True)
+            resp = sess.client.post(
+                "/sales/mail-operations/sync-now",
+                headers=sess.csrf_headers({"origin": "http://testserver"}),
+                data=sess.csrf_form({}),
+            )
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["success"] is True
+            assert data["status"] == "success"
+            assert data["accounts_processed"] == 2
+            mock_sync.assert_called_once_with(is_manual_sync_now=True)
 
 
 def test_10_zero_crm_mutations_enforced(disposable_reconciliation_env):
