@@ -71,9 +71,11 @@
             <div style="display: flex; gap: 0.35rem;">
               <a href="/sales/candidates/{{ w.candidate_id }}/research" class="btn btn-secondary btn-sm" title="Inspect research & 13 fields">Research ↗</a>
               <form method="POST" action="/sales/candidates/{{ w.candidate_id }}/qualify" style="display:inline;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <button type="submit" class="btn btn-primary btn-sm">Qualify</button>
               </form>
               <form method="POST" action="/sales/watchlist/{{ w.candidate_id }}/remove" style="display:inline;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <button type="submit" class="btn btn-secondary btn-sm" style="color:#ef4444;">Remove</button>
               </form>
             </div>

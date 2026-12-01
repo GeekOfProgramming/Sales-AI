@@ -993,6 +993,23 @@ def format_company_display_name(raw_name: Optional[str], canonical_domain: Optio
     return first_line or (canonical_domain.strip().lower() if canonical_domain else "Unnamed Company")
 
 
+def _filter_prefetched_field_reviews(
+    prefetched_field_reviews: Dict[str, Any],
+    candidate_id: str,
+) -> Dict[str, Any]:
+    """Return prefetched field reviews matching candidate_id (fail closed on empty/mismatched ID)."""
+    clean_cid = (candidate_id or "").strip()
+    if not clean_cid:
+        return {}
+    filtered: Dict[str, Any] = {}
+    for fn, rev in prefetched_field_reviews.items():
+        rev_cid = getattr(rev, "candidate_id", None)
+        if rev_cid is not None and str(rev_cid).strip() != clean_cid:
+            continue
+        filtered[fn] = rev
+    return filtered
+
+
 def evaluate_research_readiness(
     cand: Any,
     reg_store: Optional[Any] = None,
@@ -1000,6 +1017,7 @@ def evaluate_research_readiness(
     prefetched_reg_record: Optional[Any] = None,
     prefetched_snapshot: Optional[Any] = None,
     prefetched_analysis: Optional[Any] = None,
+    prefetched_field_reviews: Optional[Dict[str, Any]] = None,
     has_prefetched: bool = False,
 ) -> Dict[str, Any]:
     """
@@ -1066,10 +1084,13 @@ def evaluate_research_readiness(
 
     is_approved_status = (v_status in ("OPERATOR_REVIEWED", "VERIFIED"))
 
-    # Check for field-level reviews
+    # Check for field-level reviews (None = no prefetch supplied; {} = prefetched empty)
     has_partial_field_reviews = False
     field_reviews: Dict[str, Any] = {}
-    if reg_store and cid.strip():
+    if prefetched_field_reviews is not None:
+        field_reviews = _filter_prefetched_field_reviews(prefetched_field_reviews, cid)
+        has_partial_field_reviews = len(field_reviews) > 0
+    elif reg_store and cid.strip():
         try:
             field_reviews = reg_store.get_field_reviews(cid.strip())
             has_partial_field_reviews = len(field_reviews) > 0
@@ -1788,7 +1809,8 @@ def evaluate_candidate_readiness(
     approved_reg_emails = set()
     reg_email_review = None
     if prefetched_field_reviews is not None:
-        reg_email_review = prefetched_field_reviews.get("contact_email_addresses")
+        filtered_reviews = _filter_prefetched_field_reviews(prefetched_field_reviews, cid)
+        reg_email_review = filtered_reviews.get("contact_email_addresses")
     elif reg_store and cid.strip():
         try:
             reviews = reg_store.get_field_reviews(cid.strip())
@@ -7752,6 +7774,8 @@ async def leads_view(
     prefetched_manual_sent_cids = set()
     prefetched_supp_domains = set()
     prefetched_supp_emails = set()
+    prefetched_field_reviews_by_cid = {}
+    field_reviews_prefetched = False
 
     def _chk_table(conn, tbl: str) -> bool:
         r = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1", (tbl,)).fetchone()
@@ -7806,15 +7830,15 @@ async def leads_view(
                     rec = reg_store._row_to_record(rr)
                     if rec and rec.candidate_id:
                         prefetched_reg_records_by_cid[rec.candidate_id] = rec
-            # 5. Lead register field reviews batch (for contact_email_addresses single source of truth)
+            # 5. Lead register field reviews batch (all fields to prevent N+1 queries across readiness evaluators)
             all_candidate_ids = [getattr(c, "candidate_id", None) for c in cands if getattr(c, "candidate_id", None)]
-            prefetched_field_reviews_by_cid = reg_store.get_field_reviews_for_candidates(
-                all_candidate_ids, field_name="contact_email_addresses"
-            )
+            prefetched_field_reviews_by_cid = reg_store.get_field_reviews_for_candidates(all_candidate_ids)
+            field_reviews_prefetched = True
             # 6. FLOW-02 Confirmed manual sent logs batch (works across both unified and split-DB configurations)
             prefetched_manual_sent_cids.update(svcs["rev_store"].get_active_manual_outreach_candidate_ids())
     except Exception:
         prefetched_field_reviews_by_cid = {}
+        field_reviews_prefetched = False
 
     try:
         with snap_store._get_connection() as sconn:
@@ -7860,7 +7884,7 @@ async def leads_view(
         p_snap = prefetched_snapshots_by_cid.get(cid)
         p_an = prefetched_analyses_by_cid.get(cid)
         p_has_hist = cid in prefetched_history_cids
-        p_field_revs = prefetched_field_reviews_by_cid.get(cid, {}) if 'prefetched_field_reviews_by_cid' in locals() else {}
+        p_field_revs = prefetched_field_reviews_by_cid.get(cid.strip(), {}) if field_reviews_prefetched else None
 
         readiness_info = evaluate_candidate_readiness(
             c,
@@ -7884,6 +7908,7 @@ async def leads_view(
             prefetched_reg_record=p_reg,
             prefetched_snapshot=p_snap,
             prefetched_analysis=p_an,
+            prefetched_field_reviews=p_field_revs,
             has_prefetched=True,
         )
 
@@ -9598,7 +9623,7 @@ async def correct_historical_email_reconciliation_endpoint(
 # 9. WATCHLIST
 # ---------------------------------------------------------------------------
 @router.get("/watchlist", response_class=HTMLResponse)
-async def watchlist_view(request: Request):
+async def watchlist_view(request: Request, message: Optional[str] = None, error: Optional[str] = None):
     svcs = get_console_services()
     store = svcs["cand_store"]
     cands = store.list_candidates({"discovery_status": "watchlist"})
@@ -9631,7 +9656,99 @@ async def watchlist_view(request: Request):
             "active_tab": "watchlist",
             "items": items,
             "email_send_enabled": is_email_send_enabled(),
+            "message": message,
+            "error": error,
         },
+    )
+
+
+@router.post("/watchlist/{candidate_id}/remove")
+async def remove_candidate_from_watchlist_action(
+    request: Request,
+    candidate_id: str,
+    current_user: OperatorUser = Depends(require_authenticated_operator),
+    csrf: None = Depends(validate_csrf),
+):
+    """
+    Safely removes a candidate from the Watchlist within a single SQLite transaction.
+    Does not qualify, enable cold outreach, or clear suppression/exclusion/prior-contact safeguards.
+    """
+    clean_cid = (candidate_id or "").strip()
+    if not clean_cid:
+        return RedirectResponse(
+            f"/sales/watchlist?error={quote('Invalid candidate ID for watchlist removal.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    svcs = get_console_services()
+    store: CandidateStore = svcs["cand_store"]
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    with store._get_connection() as conn:
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        try:
+            cand_row = conn.execute(
+                """
+                SELECT candidate_id, company_name, discovery_status, qualification_outcome, suppressed
+                FROM candidate_companies
+                WHERE candidate_id = ?
+                """,
+                (clean_cid,),
+            ).fetchone()
+            wl_row = conn.execute(
+                "SELECT watch_status FROM watchlist WHERE candidate_id = ?",
+                (clean_cid,),
+            ).fetchone()
+
+            if not cand_row and not wl_row:
+                conn.rollback()
+                return RedirectResponse(
+                    f"/sales/watchlist?error={quote('Candidate not found on watchlist.')}",
+                    status_code=status.HTTP_303_SEE_OTHER,
+                )
+
+            disc_val = str(cand_row["discovery_status"] or "").lower() if cand_row else ""
+            qual_val = str(cand_row["qualification_outcome"] or "").lower() if cand_row else ""
+            already_removed = (wl_row is None) and (disc_val != "watchlist") and (qual_val != "watchlist")
+            cname = (cand_row["company_name"] if cand_row else None) or clean_cid
+            if already_removed:
+                conn.rollback()
+                return RedirectResponse(
+                    f"/sales/watchlist?message={quote(f'{cname} is already removed from watchlist.')}",
+                    status_code=status.HTTP_303_SEE_OTHER,
+                )
+
+            conn.execute("DELETE FROM watchlist WHERE candidate_id = ?", (clean_cid,))
+            if cand_row:
+                conn.execute(
+                    """
+                    UPDATE candidate_companies
+                    SET discovery_status = CASE
+                            WHEN discovery_status = 'watchlist' THEN (
+                                CASE WHEN COALESCE(suppressed, 0) = 1 THEN 'suppressed' ELSE 'new' END
+                            )
+                            ELSE discovery_status
+                        END,
+                        qualification_outcome = CASE
+                            WHEN qualification_outcome = 'watchlist' THEN NULL
+                            ELSE qualification_outcome
+                        END,
+                        cold_outreach_allowed = 0,
+                        last_seen_at = ?
+                    WHERE candidate_id = ?
+                    """,
+                    (now_iso, clean_cid),
+                )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+    logger.info("Removed candidate '%s' from watchlist by operator '%s'", clean_cid, current_user.username)
+    return RedirectResponse(
+        f"/sales/watchlist?message={quote(f'Removed {cname} from watchlist.')}",
+        status_code=status.HTTP_303_SEE_OTHER,
     )
 
 

@@ -9,88 +9,37 @@ Covers:
 """
 
 import os
-import sqlite3
 import pytest
 from pathlib import Path
-from starlette.testclient import TestClient
 
-from backend.sales_ui.router import router, get_console_services
 from sales_engine.candidates.candidate_store import CandidateStore, CandidateCompany
 from sales_engine.candidates.models import DiscoveryStatus
-from sales_engine.candidates.exclusion_store import ExcludedCompaniesStore, ExclusionReason, ExclusionStatus
+from sales_engine.candidates.exclusion_store import ExcludedCompaniesStore, ExclusionReason
+from sales_engine.leads.register_store import LeadRegisterStore
+from sales_engine.sending.review_store import ReviewStore
+from sales_engine.sending.suppression_store import SuppressionStore
+from tests.support.authenticated_client import open_authenticated_test_client
 
 
 @pytest.fixture
 def disposable_ui07_env(tmp_path: Path, monkeypatch):
     test_db = tmp_path / "ui07_test.db"
 
-    monkeypatch.setenv("SALES_DATABASE_PATH", str(test_db))
     monkeypatch.setenv("SALES_OUTREACH_DB", str(test_db))
+    monkeypatch.setenv("SALESAI_DB_PATH", str(test_db))
+    monkeypatch.setenv("SALESAI_CANDIDATES_DB", str(test_db))
     monkeypatch.setenv("EMAIL_SEND_ENABLED", "false")
+    monkeypatch.setenv("OUTBOUND_SEND_ENABLED", "false")
+    monkeypatch.setenv("PILOT_ALLOW_LIVE_SEND", "false")
     monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "mock_brave_key_should_be_masked")
     monkeypatch.setenv("RESEND_API_KEY", "mock_resend_key_should_be_masked")
 
     c_store = CandidateStore(db_path=str(test_db))
     excl_store = ExcludedCompaniesStore(db_path=str(test_db))
     excl_store._init_db()
-
-    conn = sqlite3.connect(str(test_db))
-    # 3. Suppression List
-    conn.execute("""
-    CREATE TABLE IF NOT EXISTS suppression_list (
-        suppression_id TEXT PRIMARY KEY,
-        email TEXT UNIQUE NOT NULL,
-        company_domain TEXT,
-        reason TEXT NOT NULL,
-        source TEXT NOT NULL,
-        created_at TEXT NOT NULL
-    );
-    """)
-
-    # 4. Watchlist Candidates
-    conn.execute("""
-    CREATE TABLE IF NOT EXISTS watchlist_candidates (
-        candidate_id TEXT PRIMARY KEY,
-        company_name TEXT NOT NULL,
-        company_domain TEXT,
-        tier TEXT,
-        fit TEXT,
-        intent TEXT,
-        watch_reason TEXT,
-        signals_to_monitor_json TEXT,
-        last_checked_at TEXT,
-        created_at TEXT NOT NULL
-    );
-    """)
-
-    # 5. Lead Register (13 Fields)
-    conn.execute("""
-    CREATE TABLE IF NOT EXISTS lead_register (
-        record_number INTEGER PRIMARY KEY AUTOINCREMENT,
-        candidate_id TEXT UNIQUE,
-        company_name TEXT NOT NULL,
-        canonical_domain TEXT,
-        company_type TEXT,
-        primary_service_offered TEXT,
-        software_used TEXT,
-        telephone_numbers TEXT,
-        hq_location TEXT,
-        key_stakeholders_names TEXT,
-        key_stakeholders_roles TEXT,
-        past_successful_projects TEXT,
-        social_media_links TEXT,
-        contact_email_addresses TEXT,
-        verification_status TEXT DEFAULT 'Unverified',
-        operator_notes TEXT,
-        verified_by TEXT,
-        verified_at TEXT,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-    );
-    """)
-
-    conn.commit()
-    conn.close()
+    rev_store = ReviewStore(db_path=str(test_db))
+    supp_store = SuppressionStore(rev_store)
+    LeadRegisterStore(db_path=str(test_db))
 
     # Candidate 1: Excluded company
     cand_excl = CandidateCompany(
@@ -119,6 +68,11 @@ def disposable_ui07_env(tmp_path: Path, monkeypatch):
         cold_outreach_allowed=False,
     )
     c_store.save_candidate(cand_watch)
+    c_store.add_to_watchlist(
+        "cand_ui07_watch",
+        reason="Waiting for active BIM coordinator job posting",
+        signals=["hiring:bim-coordinator", "project:revit"],
+    )
 
     excl_store.exclude_company(
         company_name="Vendor Solutions Ltd",
@@ -128,40 +82,24 @@ def disposable_ui07_env(tmp_path: Path, monkeypatch):
         operator_note="Commercial software vendor, not an engineering target",
     )
 
-    # DNC entry via direct SQL / suppression_list table
-    conn = sqlite3.connect(str(test_db))
-    conn.execute("""
-    INSERT INTO suppression_list (suppression_id, email, company_domain, reason, source, created_at)
-    VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP);
-    """, ("supp_ui07_1", "optout@suppressedfirm.de", "suppressedfirm.de", "opt_out", "operator"))
+    supp_store.add_suppression(
+        email="optout@suppressedfirm.de",
+        company_domain="suppressedfirm.de",
+        reason="opt_out",
+        source="operator",
+    )
 
-    # Watchlist Candidate
-    conn.execute("""
-    INSERT INTO watchlist_candidates (candidate_id, company_name, company_domain, tier, fit, intent, watch_reason, signals_to_monitor_json, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP);
-    """, (
-        "cand_ui07_watch",
-        "Future BIM Studio",
-        "futurebim.be",
-        "TIER_B",
-        "High Fit",
-        "Low Intent",
-        "Waiting for active BIM coordinator job posting",
-        '["hiring:bim-coordinator", "project:revit"]'
-    ))
-    conn.commit()
-    conn.close()
-
-    from fastapi import FastAPI
-    app = FastAPI()
-    app.include_router(router)
-    client = TestClient(app)
-
-    return {
-        "client": client,
-        "cand_store": c_store,
-        "db_path": test_db,
-    }
+    with open_authenticated_test_client(
+        test_db,
+        role="admin",
+        follow_redirects=False,
+    ) as auth_sess:
+        yield {
+            "client": auth_sess.client,
+            "session": auth_sess,
+            "cand_store": c_store,
+            "db_path": test_db,
+        }
 
 
 def test_01_admin_pages_distinction_and_links(disposable_ui07_env):
@@ -256,3 +194,192 @@ def test_03_settings_safety_invariants_and_secrets_masking(disposable_ui07_env):
     assert "Search Budget &amp; Operational Boundaries" in html or "Search Budget & Operational Boundaries" in html
     assert "Not verified / Consult configuration" in html
     assert "Fail-Closed Gate" in html
+
+
+def test_04_watchlist_remove_action_regression(disposable_ui07_env):
+    """
+    Focused Watchlist Remove regression covering A-H:
+    - Authorized removal succeeds (303) and deletes active watchlist membership cleanly.
+    - Candidate moves out of watchlist without qualifying or enabling cold outreach.
+    - Missing CSRF / unauthenticated requests are rejected without mutation.
+    - Repeated removal and unknown candidate IDs are safe without unintended mutation.
+    - Prior contact, suppression, exclusion, and unrelated candidates remain intact.
+    """
+    from urllib.parse import unquote
+    from backend.sales_ui.router import evaluate_candidate_readiness
+    from sales_engine.leads.register_store import LeadRegisterStore
+    from sales_engine.sending.review_store import ReviewStore
+    from sales_engine.sending.suppression_store import SuppressionStore
+
+    sess = disposable_ui07_env["session"]
+    client = sess.client
+    cand_store = disposable_ui07_env["cand_store"]
+    db_path = disposable_ui07_env["db_path"]
+
+    # Seed an unrelated qualified candidate to verify zero collateral mutation (H)
+    cand_store.save_candidate(CandidateCompany(
+        candidate_id="cand_ui07_unrelated",
+        company_name="Unrelated Qualified Studio",
+        company_domain="unrelated.it",
+        country="Italy",
+        discovery_status=DiscoveryStatus.qualified,
+        cold_outreach_allowed=True,
+    ))
+
+    # D. Missing CSRF and unauthenticated requests cannot mutate watchlist state
+    bad_csrf = client.post(
+        "/sales/watchlist/cand_ui07_watch/remove",
+        data={"csrf_token": "invalid_csrf"},
+        headers={"Origin": "http://testserver", "x-csrf-token": "invalid_csrf"},
+        follow_redirects=False,
+    )
+    assert bad_csrf.status_code == 403
+    assert cand_store.is_on_watchlist("cand_ui07_watch") is True
+
+    with open_authenticated_test_client(
+        db_path,
+        role="admin",
+        login=False,
+        provision_user=True,
+        follow_redirects=False,
+    ) as unauth_sess:
+        unauth_resp = unauth_sess.client.post(
+            "/sales/watchlist/cand_ui07_watch/remove",
+            data=unauth_sess.csrf_form(),
+            headers=unauth_sess.csrf_headers({"Origin": "http://testserver"}),
+            follow_redirects=False,
+        )
+        assert unauth_resp.status_code in (401, 303)
+    assert cand_store.is_on_watchlist("cand_ui07_watch") is True
+
+    # A. Verify hidden CSRF input & action in HTML, then perform authorized removal
+    page_resp = client.get("/sales/watchlist")
+    assert page_resp.status_code == 200
+    assert 'action="/sales/watchlist/cand_ui07_watch/remove"' in page_resp.text
+    assert 'name="csrf_token"' in page_resp.text
+
+    post_resp = client.post(
+        "/sales/watchlist/cand_ui07_watch/remove",
+        data=sess.csrf_form(),
+        headers=sess.csrf_headers({"Origin": "http://testserver"}),
+        follow_redirects=False,
+    )
+    assert post_resp.status_code == 303
+    assert "/sales/watchlist" in post_resp.headers["location"]
+
+    # B. Watchlist membership is no longer active & UI no longer lists it
+    assert cand_store.is_on_watchlist("cand_ui07_watch") is False
+    assert len(cand_store.get_watchlist()) == 0
+    after_page = client.get(post_resp.headers["location"])
+    assert after_page.status_code == 200
+    assert "Future BIM Studio ↗" not in after_page.text
+
+    # C. Candidate lifecycle state is consistent (never auto-qualified or outreach-enabled)
+    removed_cand = cand_store.get_candidate("cand_ui07_watch")
+    assert removed_cand is not None
+    assert removed_cand.discovery_status == DiscoveryStatus.new
+    assert removed_cand.qualification_outcome is None
+    assert removed_cand.cold_outreach_allowed is False
+
+    # E. Repeated removal and unknown IDs are safe
+    repeat_resp = client.post(
+        "/sales/watchlist/cand_ui07_watch/remove",
+        data=sess.csrf_form(),
+        headers=sess.csrf_headers({"Origin": "http://testserver"}),
+        follow_redirects=False,
+    )
+    assert repeat_resp.status_code == 303
+    unknown_resp = client.post(
+        "/sales/watchlist/cand_does_not_exist/remove",
+        data=sess.csrf_form(),
+        headers=sess.csrf_headers({"Origin": "http://testserver"}),
+        follow_redirects=False,
+    )
+    assert unknown_resp.status_code == 303
+    assert "error=" in unquote(unknown_resp.headers["location"]).lower()
+
+    # F & G. Prior contact, suppression, and exclusion protections remain intact after removal
+    cand_store.save_candidate(CandidateCompany(
+        candidate_id="cand_ui07_contacted_watch",
+        company_name="Contacted Watch Studio",
+        company_domain="contactedwatch.it",
+        country="Italy",
+        discovery_status=DiscoveryStatus.watchlist,
+        historical_contact_status="contacted",
+        previous_outreach_detected=True,
+        cold_outreach_allowed=False,
+    ))
+    cand_store.add_to_watchlist("cand_ui07_contacted_watch", reason="Follow-up monitor")
+    resp_contacted = client.post(
+        "/sales/watchlist/cand_ui07_contacted_watch/remove",
+        data=sess.csrf_form(),
+        headers=sess.csrf_headers({"Origin": "http://testserver"}),
+        follow_redirects=False,
+    )
+    assert resp_contacted.status_code == 303
+    c_contacted = cand_store.get_candidate("cand_ui07_contacted_watch")
+    assert c_contacted.historical_contact_status == "contacted"
+    assert c_contacted.previous_outreach_detected is True
+    assert c_contacted.cold_outreach_allowed is False
+    rev_store = ReviewStore(db_path=str(db_path))
+    readiness_c = evaluate_candidate_readiness(
+        c_contacted,
+        cand_store,
+        SuppressionStore(rev_store),
+        LeadRegisterStore(db_path=str(db_path)),
+        rev_store=rev_store,
+    )
+    assert readiness_c["is_previously_contacted"] is True
+    assert readiness_c["can_generate_draft"] is False
+
+    # Suppressed + watchlisted company stays suppressed
+    cand_store.save_candidate(CandidateCompany(
+        candidate_id="cand_ui07_supp_watch",
+        company_name="Suppressed Watch Corp",
+        company_domain="suppressedfirm.de",
+        country="Germany",
+        discovery_status=DiscoveryStatus.watchlist,
+        suppressed=True,
+        cold_outreach_allowed=False,
+    ))
+    cand_store.add_to_watchlist("cand_ui07_supp_watch", reason="Monitoring despite DNC")
+    resp_supp = client.post(
+        "/sales/watchlist/cand_ui07_supp_watch/remove",
+        data=sess.csrf_form(),
+        headers=sess.csrf_headers({"Origin": "http://testserver"}),
+        follow_redirects=False,
+    )
+    assert resp_supp.status_code == 303
+    c_supp = cand_store.get_candidate("cand_ui07_supp_watch")
+    assert c_supp.suppressed is True
+    assert c_supp.cold_outreach_allowed is False
+    assert c_supp.discovery_status == DiscoveryStatus.suppressed
+
+    # H. Excluded and unrelated candidate records remain untouched
+    excl_store = ExcludedCompaniesStore(db_path=str(db_path))
+    assert excl_store.is_company_excluded(candidate_id="cand_ui07_excl") is True
+    unrelated = cand_store.get_candidate("cand_ui07_unrelated")
+    assert unrelated.discovery_status == DiscoveryStatus.qualified
+    assert unrelated.cold_outreach_allowed is True
+
+
+def test_05_unauthenticated_admin_pages_denied(disposable_ui07_env):
+    """Unauthenticated GETs to excluded-companies, do-not-contact, watchlist, sources, settings fail closed."""
+    db_path = disposable_ui07_env["db_path"]
+    with open_authenticated_test_client(
+        db_path,
+        role="admin",
+        login=False,
+        provision_user=True,
+        follow_redirects=False,
+    ) as unauth_sess:
+        for path in (
+            "/sales/excluded-companies",
+            "/sales/do-not-contact",
+            "/sales/watchlist",
+            "/sales/sources",
+            "/sales/settings",
+        ):
+            resp = unauth_sess.client.get(path, follow_redirects=False)
+            assert resp.status_code == 303
+            assert "/sales/login" in resp.headers.get("location", "")
