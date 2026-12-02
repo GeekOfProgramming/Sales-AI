@@ -3,8 +3,19 @@
 # Starts SalesAI Local Operator Console with automatic trusted LAN detection.
 # ==============================================================================
 
+param(
+    [switch]$CentralizedOperational,
+    [switch]$EarlyReleaseSafe,
+    [string]$DbPath = ""
+)
+
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
+
+if ($DbPath -and -not $CentralizedOperational) {
+    Write-Host "[ERROR] -DbPath requires -CentralizedOperational." -ForegroundColor Red
+    exit 2
+}
 
 $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location -Path $RepoRoot
@@ -279,4 +290,16 @@ Write-Host ""
 Write-Host "Starting Uvicorn server on http://${bindHost}:${targetPort} (Press Ctrl+C to stop)..." -ForegroundColor Green
 Write-Host ""
 
-& $PythonExe -u start_server.py
+$serverArgs = @()
+if ($CentralizedOperational) {
+    $serverArgs += "--centralized-operational"
+}
+if ($EarlyReleaseSafe) {
+    $serverArgs += "--early-release-safe"
+}
+if ($DbPath) {
+    $serverArgs += @("--db-path", $DbPath)
+}
+
+& $PythonExe -u start_server.py @serverArgs
+exit $LASTEXITCODE

@@ -1919,3 +1919,23 @@ def create_app(
     instance.dependency_overrides[require_authenticated_operator] = _require_authenticated_operator_runtime
     return instance
 
+
+OPERATIONAL_DB_PATH_ENV_VAR = "SALESAI_OPERATIONAL_DB_PATH"
+
+
+def create_centralized_operational_app() -> FastAPI:
+    """
+    Explicit zero-argument ASGI factory for centralized operational HTTP startup.
+
+    Intended for Uvicorn ``--factory`` / ``factory=True`` launch paths
+    (``backend.main:create_centralized_operational_app``). Always activates
+    ``ResolutionPolicy.CENTRALIZED_OPERATIONAL`` with ``require_existing_db=True``
+    and never falls back to the legacy module-level ``app``.
+    """
+    explicit_db_path = os.environ.get(OPERATIONAL_DB_PATH_ENV_VAR)
+    return create_app(
+        db_path=explicit_db_path,
+        db_mode=ResolutionPolicy.CENTRALIZED_OPERATIONAL,
+        require_existing_db=True,
+    )
+
