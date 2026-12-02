@@ -2146,6 +2146,186 @@ class HistoricalImporter:
         record.import_hash = record.compute_hash()
         return record
 
+    @staticmethod
+    def _extract_evidence_urls(
+        rec: HistoricalRecord,
+        official_web_str: Optional[str],
+        job_link_str: Optional[str],
+        other_links_str: Optional[str],
+    ) -> List[str]:
+        """Extract deduplicated http(s) URLs from research fields in deterministic order."""
+        urls: List[str] = []
+        seen: Set[str] = set()
+        for raw in (official_web_str, job_link_str, other_links_str):
+            if not raw:
+                continue
+            for match in re.findall(r"https?://[^\s,;|\"'<>]+", str(raw)):
+                cleaned = match.rstrip(").,;")
+                if cleaned and cleaned not in seen:
+                    seen.add(cleaned)
+                    urls.append(cleaned)
+        for lnk in getattr(rec, "website_links", []) or []:
+            u = (lnk.get("normalized_url") or lnk.get("raw_url") or "").strip()
+            if u.startswith(("http://", "https://")) and u not in seen:
+                seen.add(u)
+                urls.append(u)
+        return urls
+
+    @staticmethod
+    def _merge_lead_register_record(
+        existing_reg: Any,
+        incoming_reg: Any,
+        rec: HistoricalRecord,
+        import_hash: str,
+        field_reviews: Dict[str, Any],
+        same_batch_created: bool,
+    ) -> Tuple[Optional[Any], Dict[str, Dict[str, Any]]]:
+        """
+        Safely merge an incoming research LeadRegisterRecord into an existing record.
+        Preserves record_number, provenance_source, verification_status, operator-approved
+        fields, and existing non-empty values; fills missing fields; deduplicates contacts,
+        links, and evidence URLs; and records scalar conflicts with source provenance.
+        Returns (merged_record_or_None_if_unchanged, conflicts_by_field).
+        """
+        from dataclasses import replace
+
+        protected_states = {"OPERATOR_APPROVED", "OPERATOR_CORRECTED"}
+        approved_fields = {
+            fname
+            for fname, rev in (field_reviews or {}).items()
+            if getattr(rev, "review_state", None) in protected_states
+        }
+
+        merged = replace(existing_reg)
+        changed = False
+        conflicts: Dict[str, Dict[str, Any]] = {}
+
+        scalar_fields = (
+            "priority_level",
+            "priority_rationale",
+            "company_name",
+            "legal_identity",
+            "geographic_location",
+            "telephone_numbers",
+            "business_activities",
+            "official_website",
+            "responsible_person",
+            "job_advertisement_links",
+        )
+        for fname in scalar_fields:
+            ex_val = getattr(existing_reg, fname, None)
+            in_val = getattr(incoming_reg, fname, None)
+            ex_str = str(ex_val).strip() if ex_val is not None else ""
+            in_str = str(in_val).strip() if in_val is not None else ""
+            if not in_str:
+                continue
+            if fname in approved_fields:
+                if in_str != ex_str:
+                    conflicts[fname] = {
+                        "existing": ex_val,
+                        "incoming": in_val,
+                        "operator_protected": True,
+                        "source_file": rec.source_file,
+                        "sheet_name": rec.sheet_name,
+                        "row_number": rec.row_number,
+                        "import_hash": import_hash,
+                    }
+                continue
+            if not ex_str:
+                setattr(merged, fname, in_val)
+                changed = True
+            elif in_str != ex_str:
+                conflicts[fname] = {
+                    "existing": ex_val,
+                    "incoming": in_val,
+                    "operator_protected": False,
+                    "source_file": rec.source_file,
+                    "sheet_name": rec.sheet_name,
+                    "row_number": rec.row_number,
+                    "import_hash": import_hash,
+                }
+
+        # Deduplicate & merge contact_email_addresses
+        if "contact_email_addresses" not in approved_fields:
+            ex_emails = [e.strip().lower() for e in (existing_reg.contact_email_addresses or "").split(",") if e.strip()]
+            in_emails = [e.strip().lower() for e in (incoming_reg.contact_email_addresses or "").split(",") if e.strip()]
+            combined_emails = list(ex_emails)
+            for em in in_emails:
+                if em not in combined_emails:
+                    combined_emails.append(em)
+            if combined_emails != ex_emails:
+                merged.contact_email_addresses = ",".join(combined_emails) if combined_emails else None
+                changed = True
+
+        # Deduplicate & merge other_links_and_references
+        if "other_links_and_references" not in approved_fields:
+            ex_lines = [ln.strip() for ln in (existing_reg.other_links_and_references or "").splitlines() if ln.strip()]
+            in_lines = [ln.strip() for ln in (incoming_reg.other_links_and_references or "").splitlines() if ln.strip()]
+            combined_lines = list(ex_lines)
+            for ln in in_lines:
+                if ln not in combined_lines:
+                    combined_lines.append(ln)
+            if combined_lines != ex_lines:
+                merged.other_links_and_references = "\n".join(combined_lines) if combined_lines else None
+                changed = True
+
+        # Deduplicate & merge evidence_urls
+        ex_ev = list(existing_reg.evidence_urls or [])
+        combined_ev = list(ex_ev)
+        for u in incoming_reg.evidence_urls or []:
+            if u and u not in combined_ev:
+                combined_ev.append(u)
+        if combined_ev != ex_ev:
+            merged.evidence_urls = combined_ev
+            changed = True
+
+        # Handle descriptions_and_notes
+        ex_notes = (existing_reg.descriptions_and_notes or "").strip()
+        in_notes = (incoming_reg.descriptions_and_notes or "").strip()
+        if "descriptions_and_notes" in approved_fields:
+            if in_notes and in_notes != ex_notes:
+                conflicts["descriptions_and_notes"] = {
+                    "existing": existing_reg.descriptions_and_notes,
+                    "incoming": incoming_reg.descriptions_and_notes,
+                    "operator_protected": True,
+                    "source_file": rec.source_file,
+                    "sheet_name": rec.sheet_name,
+                    "row_number": rec.row_number,
+                    "import_hash": import_hash,
+                }
+        elif not ex_notes and in_notes:
+            merged.descriptions_and_notes = incoming_reg.descriptions_and_notes
+            changed = True
+        elif in_notes and in_notes not in ex_notes:
+            if same_batch_created:
+                note_header = f"[Complementary Note | {rec.source_file} {rec.sheet_name} R{rec.row_number}]"
+                merged.descriptions_and_notes = f"{ex_notes}\n\n{note_header}\n{in_notes}"
+                changed = True
+            else:
+                conflicts["descriptions_and_notes"] = {
+                    "existing": existing_reg.descriptions_and_notes,
+                    "incoming": incoming_reg.descriptions_and_notes,
+                    "operator_protected": False,
+                    "source_file": rec.source_file,
+                    "sheet_name": rec.sheet_name,
+                    "row_number": rec.row_number,
+                    "import_hash": import_hash,
+                }
+
+        # Surface same-batch scalar conflicts in descriptions_and_notes for operator visibility
+        if same_batch_created and conflicts and "descriptions_and_notes" not in approved_fields:
+            conflict_summary = "; ".join(
+                f"{k}: existing={v['existing']!r} vs incoming={v['incoming']!r}"
+                for k, v in conflicts.items()
+            )
+            conflict_marker = f"[Conflict | {rec.source_file} {rec.sheet_name} R{rec.row_number}] {conflict_summary}"
+            cur_notes = (merged.descriptions_and_notes or "").strip()
+            if conflict_marker not in cur_notes:
+                merged.descriptions_and_notes = f"{cur_notes}\n\n{conflict_marker}".strip()
+                changed = True
+
+        return (merged if changed else None), conflicts
+
     def import_records(
         self,
         records: List[HistoricalRecord],
@@ -2184,6 +2364,8 @@ class HistoricalImporter:
                 s_name = str(d.get("sheet_name") or "")
                 r_num = int(d.get("row_number") or 0)
                 dec_map[(s_name, r_num)] = d
+
+        batch_created_cids: Set[str] = set()
 
         for rec in records:
             result.records_parsed += 1
@@ -2226,6 +2408,10 @@ class HistoricalImporter:
                 # Strict Research Import policy re-evaluates exclusion and identity state live before any writes
                 decision = self._evaluate_research_record_decision(rec, excl_store)
                 if decision["status"] in ("AMBIGUOUS_UNRESOLVED", "EXCLUDED"):
+                    result.duplicates_skipped += 1
+                    continue
+                if existing_hist and decision.get("company") is not None:
+                    # Exact source row already imported and candidate still exists: true no-op
                     result.duplicates_skipped += 1
                     continue
 
@@ -2286,6 +2472,7 @@ class HistoricalImporter:
                 company = CandidateCompany(**cand_kwargs)
                 if not canon_domain:
                     result.companies_unverified_website += 1
+                batch_created_cids.add(company.candidate_id)
             else:
                 if rec.country and not company.country:
                     company.country = rec.country
@@ -2321,10 +2508,12 @@ class HistoricalImporter:
                 if not (rec.contact_date or rec.reply_date or has_past_contact):
                     if not _strict_research_policy:
                         company.cold_outreach_allowed = True
+                        company.historical_contact_status = "uncontacted"
+                        company.previous_outreach_detected = False
                     elif is_new:
                         company.cold_outreach_allowed = False
-                    company.historical_contact_status = "uncontacted"
-                    company.previous_outreach_detected = False
+                        company.historical_contact_status = "uncontacted"
+                        company.previous_outreach_detected = False
             elif norm_status["historical_contact_status"] == "uncontacted":
                 # Explicit uncontacted / under initial review (e.g. بررسی اولیه)
                 # Generic historical import allows cold outreach when no contact/reply date exists;
@@ -2332,10 +2521,12 @@ class HistoricalImporter:
                 if not (rec.contact_date or rec.reply_date):
                     if not _strict_research_policy:
                         company.cold_outreach_allowed = True
+                        company.historical_contact_status = "uncontacted"
+                        company.previous_outreach_detected = False
                     elif is_new:
                         company.cold_outreach_allowed = False
-                    company.historical_contact_status = "uncontacted"
-                    company.previous_outreach_detected = False
+                        company.historical_contact_status = "uncontacted"
+                        company.previous_outreach_detected = False
                 else:
                     company.cold_outreach_allowed = False
                     company.historical_contact_status = "contacted" if not rec.reply_date else "replied"
@@ -2368,33 +2559,35 @@ class HistoricalImporter:
                 company.suppressed = True
                 company.suppression_state["historical_dnc"] = True
 
-            # Map tier hint to company_tier
+            # Map tier hint to company_tier (strict research policy preserves existing non-unknown tier)
             if rec.tier_hint:
-                company.metadata["raw_tier"] = rec.tier_hint
                 t_low = rec.tier_hint.strip().lower()
-                if "a" in t_low or "1" in t_low:
-                    company.company_tier = CompanyTier.tier_1
-                elif "b" in t_low or "2" in t_low:
-                    company.company_tier = CompanyTier.tier_2
-                elif "c" in t_low or "3" in t_low:
-                    company.company_tier = CompanyTier.tier_3
+                incoming_tier = (
+                    CompanyTier.tier_1 if ("a" in t_low or "1" in t_low)
+                    else (CompanyTier.tier_2 if ("b" in t_low or "2" in t_low)
+                          else (CompanyTier.tier_3 if ("c" in t_low or "3" in t_low) else CompanyTier.unknown))
+                )
+                if not _strict_research_policy or is_new or company.company_tier == CompanyTier.unknown:
+                    company.metadata["raw_tier"] = rec.tier_hint
+                    if incoming_tier != CompanyTier.unknown:
+                        company.company_tier = incoming_tier
+                elif incoming_tier != CompanyTier.unknown and incoming_tier != company.company_tier:
+                    tier_note = f"[Conflict {rec.source_file} {rec.sheet_name} R{rec.row_number}] incoming_tier={rec.tier_hint}"
+                    if tier_note not in company.tier_evidence:
+                        company.tier_evidence.append(tier_note)
 
-            if rec.priority_reason:
-                company.metadata["priority_reason"] = rec.priority_reason
-            if rec.follow_up_notes:
-                company.metadata["follow_up_notes"] = rec.follow_up_notes
-            if rec.sender:
-                company.metadata["sender"] = rec.sender
-            if rec.last_modified_date:
-                company.metadata["last_modified_date"] = rec.last_modified_date
-            if rec.business_topic:
-                company.metadata["business_topic"] = rec.business_topic
-            if rec.phone_numbers:
-                company.metadata["phone_numbers"] = rec.phone_numbers
-            if rec.job_link:
-                company.metadata["job_link"] = rec.job_link
-            if rec.other_links:
-                company.metadata["other_links"] = rec.other_links
+            for meta_k, meta_v in (
+                ("priority_reason", rec.priority_reason),
+                ("follow_up_notes", rec.follow_up_notes),
+                ("sender", rec.sender),
+                ("last_modified_date", rec.last_modified_date),
+                ("business_topic", rec.business_topic),
+                ("phone_numbers", rec.phone_numbers),
+                ("job_link", rec.job_link),
+                ("other_links", rec.other_links),
+            ):
+                if meta_v and (not _strict_research_policy or not company.metadata.get(meta_k)):
+                    company.metadata[meta_k] = meta_v
 
             # Observation creation (no fake jobs!)
             obs = DiscoveryObservation(
@@ -2587,11 +2780,19 @@ class HistoricalImporter:
 
             # Save contacts to candidate_contacts in CandidateStore
             if cand_id and clean_extracted_emails:
+                existing_contact_ids: Set[str] = set()
+                if _strict_research_policy and not is_wrong:
+                    existing_contact_ids = {
+                        c.contact_id for c in self.store.get_contacts_for_candidate(cand_id) if getattr(c, "contact_id", None)
+                    }
                 for em in clean_extracted_emails:
                     clean_em = em.strip().lower()
                     if clean_em and "@" in clean_em and "تأیید نشد" not in clean_em:
+                        cid_contact = f"contact:{clean_em}"
+                        if _strict_research_policy and not is_wrong and cid_contact in existing_contact_ids:
+                            continue
                         contact_data = {
-                            "contact_id": f"contact:{clean_em}",
+                            "contact_id": cid_contact,
                             "work_email": clean_em,
                             "full_name": rec.contact_name if (rec.contact_name and "تأیید نشد" not in str(rec.contact_name)) else "Research Contact",
                             "job_title": rec.contact_role or rec.business_topic or "Unverified Contact",
@@ -2600,8 +2801,9 @@ class HistoricalImporter:
                             "provider": "historical_excel",
                         }
                         self.store.save_contact(contact_data, candidate_id=cand_id)
+                        existing_contact_ids.add(cid_contact)
 
-            # Save LeadRegisterRecord without overwriting OPERATOR_REVIEWED records
+            # Save LeadRegisterRecord without overwriting OPERATOR_REVIEWED or existing research records
             if reg_store and cand_id and cand_id not in reviewed_cids:
                 phone_str = rec.phone_numbers if (rec.phone_numbers and "تأیید نشد" not in str(rec.phone_numbers)) else None
                 contact_str = rec.contact_name if (rec.contact_name and "تأیید نشد" not in str(rec.contact_name)) else None
@@ -2609,6 +2811,7 @@ class HistoricalImporter:
                 other_links_str = rec.other_links if (rec.other_links and "تأیید نشد" not in str(rec.other_links)) else None
                 emails_str = ",".join(sorted(clean_extracted_emails)) if clean_extracted_emails else None
                 official_web_str = (f"https://{canon_domain}" if canon_domain else None) or rec.source_url
+                evidence_urls = self._extract_evidence_urls(rec, official_web_str, job_link_str, other_links_str)
 
                 reg_rec = LeadRegisterRecord(
                     candidate_id=cand_id,
@@ -2626,8 +2829,42 @@ class HistoricalImporter:
                     contact_email_addresses=emails_str,
                     provenance_source="research_excel_import" if _strict_research_policy else "historical_excel_import",
                     verification_status="Unverified",
+                    evidence_urls=evidence_urls,
                 )
-                reg_store.save_record(reg_rec)
+                if _strict_research_policy:
+                    existing_reg = reg_store.get_explicit_record(cand_id)
+                    if existing_reg is None:
+                        reg_store.save_record(reg_rec)
+                    else:
+                        field_reviews = reg_store.get_field_reviews(cand_id)
+                        merged_reg, reg_conflicts = self._merge_lead_register_record(
+                            existing_reg=existing_reg,
+                            incoming_reg=reg_rec,
+                            rec=rec,
+                            import_hash=import_hash,
+                            field_reviews=field_reviews,
+                            same_batch_created=(cand_id in batch_created_cids),
+                        )
+                        if reg_conflicts:
+                            conflict_entry = json.dumps(
+                                {
+                                    "type": "research_conflict",
+                                    "source_file": rec.source_file,
+                                    "sheet_name": rec.sheet_name,
+                                    "row_number": rec.row_number,
+                                    "import_hash": import_hash,
+                                    "conflicts": reg_conflicts,
+                                },
+                                ensure_ascii=False,
+                                sort_keys=True,
+                            )
+                            if conflict_entry not in company.source_identities:
+                                company.source_identities.append(conflict_entry)
+                                self.store.save_candidate(company)
+                        if merged_reg is not None:
+                            reg_store.save_record(merged_reg)
+                else:
+                    reg_store.save_record(reg_rec)
 
             # Populate historical_outreach_events table in CandidateStore ONLY if genuine outreach evidence exists:
             # Genuine evidence: confirmed contact date, confirmed reply date, or recognized send/reply status.
