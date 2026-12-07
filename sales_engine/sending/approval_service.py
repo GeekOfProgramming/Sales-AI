@@ -358,6 +358,19 @@ class ApprovalService:
         if not draft.recipient_email or not EMAIL_REGEX.match(draft.recipient_email):
             raise ValueError(f"Draft recipient_email is invalid: '{draft.recipient_email}'")
 
+        from sales_engine.candidates.candidate_store import is_pec_domain, is_recipient_pec_in_db
+        is_pec_blocked = is_pec_domain(draft.recipient_email)
+        if not is_pec_blocked:
+            try:
+                with self.store._get_connection() as conn:
+                    is_pec_blocked = is_recipient_pec_in_db(conn, draft.recipient_email, getattr(draft, "contact_id", None))
+            except Exception:
+                pass
+        if is_pec_blocked:
+            raise ValueError(
+                f"pec_recipient_blocked: PEC address '{draft.recipient_email}' cannot be approved for commercial outreach"
+            )
+
         # Trusted sender validation
         trusted_senders = get_trusted_senders()
         if not draft.sender_email:

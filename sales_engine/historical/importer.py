@@ -28,6 +28,13 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 import unicodedata
 import urllib.parse
+
+from sales_engine.candidates.candidate_store import (
+    PEC_CONTACT_MARKER,
+    extract_explicit_pec_emails,
+    is_pec_domain,
+    merge_pec_notes,
+)
 import ipaddress
 
 try:
@@ -613,6 +620,7 @@ class HistoricalRecord:
     country: Optional[str] = None
     city: Optional[str] = None
     emails: List[str] = field(default_factory=list)
+    pec_emails: List[str] = field(default_factory=list)
     contact_date: Optional[str] = None
     follow_up_date: Optional[str] = None
     reply_date: Optional[str] = None
@@ -1937,6 +1945,10 @@ class HistoricalImporter:
             or norm_row.get(normalize_persian_text("ایمیلها"))
         )
         emails = self.normalize_emails(str(raw_email)) if raw_email else []
+        pec_emails = (
+            sorted(extract_explicit_pec_emails(str(raw_email)) | {em for em in emails if is_pec_domain(em)})
+            if raw_email else []
+        )
 
         # Outreach status: Persian 'وضعیت ارتباط'
         raw_outreach_status_val = (
@@ -2118,6 +2130,7 @@ class HistoricalImporter:
             country=country,
             city=city,
             emails=emails,
+            pec_emails=pec_emails,
             contact_date=contact_date,
             follow_up_date=follow_up_date,
             reply_date=reply_date,
@@ -2780,16 +2793,25 @@ class HistoricalImporter:
 
             # Save contacts to candidate_contacts in CandidateStore
             if cand_id and clean_extracted_emails:
-                existing_contact_ids: Set[str] = set()
+                rec_pec_set = {e.strip().lower() for e in (getattr(rec, "pec_emails", None) or []) if e}
+                existing_contacts_map: Dict[str, Any] = {}
                 if _strict_research_policy and not is_wrong:
-                    existing_contact_ids = {
-                        c.contact_id for c in self.store.get_contacts_for_candidate(cand_id) if getattr(c, "contact_id", None)
+                    existing_contacts_map = {
+                        c.contact_id: c
+                        for c in self.store.get_contacts_for_candidate(cand_id)
+                        if getattr(c, "contact_id", None)
                     }
                 for em in clean_extracted_emails:
                     clean_em = em.strip().lower()
                     if clean_em and "@" in clean_em and "تأیید نشد" not in clean_em:
                         cid_contact = f"contact:{clean_em}"
-                        if _strict_research_policy and not is_wrong and cid_contact in existing_contact_ids:
+                        is_pec_addr = (clean_em in rec_pec_set) or is_pec_domain(clean_em)
+                        if _strict_research_policy and not is_wrong and cid_contact in existing_contacts_map:
+                            ex_c = existing_contacts_map[cid_contact]
+                            if is_pec_addr and not getattr(ex_c, "is_pec", False):
+                                ex_c.is_pec = True
+                                ex_c.notes = merge_pec_notes(getattr(ex_c, "notes", None), True)
+                                self.store.save_contact(ex_c, candidate_id=cand_id)
                             continue
                         contact_data = {
                             "contact_id": cid_contact,
@@ -2799,9 +2821,11 @@ class HistoricalImporter:
                             "email_status": "invalid" if is_wrong else "unverified",
                             "email_confidence": 0 if is_wrong else 30,
                             "provider": "historical_excel",
+                            "is_pec": is_pec_addr,
+                            "notes": PEC_CONTACT_MARKER if is_pec_addr else None,
                         }
-                        self.store.save_contact(contact_data, candidate_id=cand_id)
-                        existing_contact_ids.add(cid_contact)
+                        saved_c = self.store.save_contact(contact_data, candidate_id=cand_id)
+                        existing_contacts_map[cid_contact] = saved_c
 
             # Save LeadRegisterRecord without overwriting OPERATOR_REVIEWED or existing research records
             if reg_store and cand_id and cand_id not in reviewed_cids:

@@ -65,6 +65,21 @@ class SendValidator:
         if not EMAIL_REGEX.match(recip_email):
             return False, "invalid_recipient", f"Invalid recipient email format: '{recip_email}'"
 
+        from sales_engine.candidates.candidate_store import is_pec_domain, is_recipient_pec_in_db
+        is_pec_blocked = is_pec_domain(recip_email)
+        if not is_pec_blocked and suppression_store is not None:
+            try:
+                with suppression_store.store._get_connection() as conn:
+                    is_pec_blocked = is_recipient_pec_in_db(conn, recip_email, getattr(draft, "contact_id", None))
+            except Exception:
+                pass
+        if is_pec_blocked:
+            return (
+                False,
+                "pec_recipient_blocked",
+                f"PEC address '{recip_email}' is not eligible for commercial outreach",
+            )
+
         # 5. Sender Identity Validation
         draft_sender = (draft.sender_email or "").strip().lower()
         if not draft_sender:

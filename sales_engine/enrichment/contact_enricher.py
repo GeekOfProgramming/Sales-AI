@@ -145,6 +145,12 @@ class ContactEnricher:
                         errors.append(f"Unexpected error from {provider.get_provider_name()}: {str(e)}")
                         
         # 4. Rank and Score
+        return self.rank_contacts(candidates, domain, max_contacts)
+
+    def rank_contacts(
+        self, candidates: List[ContactCandidate], domain: str, max_contacts: int = 10
+    ) -> List[ContactCandidate]:
+        """Scores and deterministically ranks contacts, keeping PEC addresses ineligible to outrank ordinary contacts."""
         for c in candidates:
             eval_res = self.ranker.evaluate(c.job_title or "")
             c.buyer_role_match = eval_res["match"]
@@ -157,8 +163,13 @@ class ContactEnricher:
                 # Wrong company penalty
                 score = 0
                 
-            # Email bonus
-            if c.work_email:
+            # Email bonus (PEC addresses must never outrank ordinary commercial contacts)
+            from sales_engine.candidates.candidate_store import is_pec_contact
+            is_pec_addr = bool(getattr(c, "is_pec", False) or is_pec_contact(c.work_email, getattr(c, "notes", None)))
+            if is_pec_addr:
+                c.is_pec = True
+                score = 0
+            elif c.work_email:
                 if c.email_status == "verified":
                     score += 30
                 elif c.email_status == "likely":
@@ -176,6 +187,7 @@ class ContactEnricher:
             
         # 5. Deterministic tie-breaking sort (P6-SCORE-001, P6-CROSS-001)
         candidates.sort(key=lambda x: (
+            0 if getattr(x, "is_pec", False) else 1,
             x.contact_score, 
             len(x.data_sources), 
             1 if x.email_status == "verified" else 0,

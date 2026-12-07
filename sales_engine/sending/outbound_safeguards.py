@@ -72,6 +72,25 @@ class OutboundSafeguardService:
 
         if not clean_list:
             raise SafeguardViolationError("No valid recipient email addresses found.")
+
+        from sales_engine.candidates.candidate_store import is_pec_contact, is_recipient_pec_in_db
+        for clean in clean_list:
+            if is_pec_contact(clean):
+                raise SafeguardViolationError(
+                    f"pec_recipient_blocked: PEC address '{clean}' is not eligible for commercial outbound sending."
+                )
+        try:
+            with self._get_connection() as conn:
+                for clean in clean_list:
+                    if is_recipient_pec_in_db(conn, clean):
+                        raise SafeguardViolationError(
+                            f"pec_recipient_blocked: PEC address '{clean}' is not eligible for commercial outbound sending."
+                        )
+        except SafeguardViolationError:
+            raise
+        except Exception:
+            pass
+
         return list(dict.fromkeys(clean_list))
 
     def check_suppression(self, recipients: List[str]) -> None:

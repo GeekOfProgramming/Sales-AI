@@ -305,6 +305,8 @@ class ContactCandidate(BaseModel):
     buyer_role_match: Optional[str] = None # exact, strong, relevant, weak, none
     contact_score: int = 0
     data_sources: List[str] = Field(default_factory=list)
+    notes: Optional[str] = None
+    is_pec: bool = False
 
 class ProviderUsageTracker(BaseModel):
     apollo_company_calls: int = 0

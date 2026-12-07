@@ -20,6 +20,121 @@ from backend.schemas import ContactCandidate
 
 logger = logging.getLogger(__name__)
 
+PEC_CONTACT_MARKER = "[contact_channel=pec]"
+
+PEC_PROVIDER_DOMAINS = frozenset({
+    "pec.it",
+    "legalmail.it",
+    "arubapec.it",
+    "postecert.it",
+    "postacert.it",
+    "telecompost.it",
+    "sicurezzapostale.it",
+    "mypec.eu",
+    "gigapec.it",
+})
+
+_PEC_DOMAIN_LABELS = frozenset({
+    "pec",
+    "legalmail",
+    "postacert",
+    "postecert",
+    "arubapec",
+})
+
+_PEC_EMAIL_RE = re.compile(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+")
+_PEC_LABEL_RE = re.compile(r"(?:\bpec\b|posta\s+elettronica\s+certificata)", re.IGNORECASE)
+_PEC_SEGMENT_SPLIT_RE = re.compile(r"[\r\n|;,]+")
+
+
+def is_pec_domain(email: Optional[str]) -> bool:
+    """
+    Returns True if the email's domain matches an established PEC provider
+    or explicit PEC domain label (never matching local-part substrings).
+    """
+    if not email or "@" not in str(email):
+        return False
+    dom = str(email).strip().lower().rsplit("@", 1)[-1].rstrip(".")
+    if not dom:
+        return False
+    if dom in PEC_PROVIDER_DOMAINS or any(dom.endswith("." + p) for p in PEC_PROVIDER_DOMAINS):
+        return True
+    labels = [lbl for lbl in dom.split(".") if lbl]
+    if any(lbl in _PEC_DOMAIN_LABELS for lbl in labels):
+        return True
+    if len(labels) >= 3 and labels[0] == "cert" and labels[-1] == "it":
+        return True
+    return False
+
+
+def extract_explicit_pec_emails(raw_text: Optional[str]) -> set:
+    """
+    Extracts emails that are explicitly labelled as PEC in source contact cells
+    without bleeding across segment delimiters onto adjacent ordinary addresses.
+    """
+    if not raw_text:
+        return set()
+    found = set()
+    for seg in _PEC_SEGMENT_SPLIT_RE.split(str(raw_text)):
+        seg_clean = seg.strip()
+        if not seg_clean:
+            continue
+        if _PEC_LABEL_RE.search(seg_clean):
+            for m in _PEC_EMAIL_RE.findall(seg_clean):
+                em = m.strip().lower().rstrip(".")
+                if em:
+                    found.add(em)
+    return found
+
+
+def has_pec_marker(notes: Optional[str]) -> bool:
+    return bool(notes and PEC_CONTACT_MARKER in str(notes))
+
+
+def merge_pec_notes(existing_notes: Optional[str], is_pec: bool) -> Optional[str]:
+    if not is_pec:
+        return existing_notes
+    if has_pec_marker(existing_notes):
+        return existing_notes
+    base = (existing_notes or "").strip()
+    return f"{base} {PEC_CONTACT_MARKER}".strip() if base else PEC_CONTACT_MARKER
+
+
+def is_pec_contact(email: Optional[str], notes: Optional[str] = None) -> bool:
+    return has_pec_marker(notes) or is_pec_domain(email)
+
+
+def is_recipient_pec_in_db(
+    conn: sqlite3.Connection,
+    email: Optional[str],
+    contact_id: Optional[str] = None,
+) -> bool:
+    """Checks both domain-based PEC patterns and persisted candidate_contacts PEC markers."""
+    clean_em = (email or "").strip().lower()
+    if clean_em and is_pec_contact(clean_em):
+        return True
+    try:
+        has_tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='candidate_contacts' LIMIT 1"
+        ).fetchone()
+        if not has_tbl:
+            return False
+        if contact_id:
+            rows = conn.execute(
+                "SELECT work_email, notes FROM candidate_contacts WHERE contact_id = ? OR LOWER(work_email) = ?",
+                (contact_id.strip(), clean_em),
+            ).fetchall()
+        elif clean_em:
+            rows = conn.execute(
+                "SELECT work_email, notes FROM candidate_contacts WHERE LOWER(work_email) = ?",
+                (clean_em,),
+            ).fetchall()
+        else:
+            return False
+        return any(is_pec_contact(r["work_email"] if isinstance(r, sqlite3.Row) else r[0], r["notes"] if isinstance(r, sqlite3.Row) else r[1]) for r in rows)
+    except Exception:
+        return False
+
 from sales_engine.candidates.models import (
     CandidateCompany,
     DiscoveryObservation,
@@ -1332,6 +1447,10 @@ class CandidateStore:
                 obj.contact_id = f"contact:{obj.work_email or uuid.uuid4().hex[:8]}"
 
         now_iso = datetime.now(timezone.utc).isoformat()
+        is_pec = bool(getattr(obj, "is_pec", False) or is_pec_contact(obj.work_email, getattr(obj, "notes", None)))
+        merged_notes = merge_pec_notes(getattr(obj, "notes", None), is_pec)
+        obj.is_pec = is_pec
+        obj.notes = merged_notes
         with self._get_connection() as conn:
             conn.execute(
                 """
@@ -1339,15 +1458,25 @@ class CandidateStore:
                     contact_id, candidate_id, first_name, last_name, full_name,
                     job_title, work_email, email_status, email_confidence,
                     seniority, department, linkedin_url, provider,
-                    provider_person_id, buyer_role_match, contact_score, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    provider_person_id, buyer_role_match, contact_score, created_at, notes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(contact_id) DO UPDATE SET
                     full_name = excluded.full_name,
                     job_title = excluded.job_title,
                     work_email = excluded.work_email,
                     email_status = excluded.email_status,
                     email_confidence = excluded.email_confidence,
-                    linkedin_url = excluded.linkedin_url
+                    linkedin_url = excluded.linkedin_url,
+                    notes = CASE
+                        WHEN excluded.notes IS NOT NULL AND excluded.notes != '' THEN
+                            CASE
+                                WHEN candidate_contacts.notes IS NOT NULL AND candidate_contacts.notes != ''
+                                     AND instr(candidate_contacts.notes, excluded.notes) = 0
+                                THEN candidate_contacts.notes || ' ' || excluded.notes
+                                ELSE COALESCE(NULLIF(candidate_contacts.notes, ''), excluded.notes)
+                            END
+                        ELSE candidate_contacts.notes
+                    END
                 """,
                 (
                     obj.contact_id,
@@ -1367,6 +1496,7 @@ class CandidateStore:
                     obj.buyer_role_match,
                     obj.contact_score or 0,
                     now_iso,
+                    merged_notes,
                 ),
             )
         return obj
@@ -1397,6 +1527,8 @@ class CandidateStore:
                         provider_person_id=r["provider_person_id"],
                         buyer_role_match=r["buyer_role_match"],
                         contact_score=r["contact_score"],
+                        notes=r["notes"],
+                        is_pec=is_pec_contact(r["work_email"], r["notes"]),
                     )
                 )
 
@@ -1452,6 +1584,8 @@ class CandidateStore:
                     provider_person_id=row["provider_person_id"],
                     buyer_role_match=row["buyer_role_match"],
                     contact_score=row["contact_score"],
+                    notes=row["notes"],
+                    is_pec=is_pec_contact(row["work_email"], row["notes"]),
                 )
 
         # Fallback to candidate metadata

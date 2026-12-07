@@ -71,7 +71,7 @@ from backend.sales_ui.view_models import (
 )
 from backend.sales_ui.dashboard_service import DashboardService
 from backend.sales_ui.timeline_service import TimelineService
-from sales_engine.candidates.candidate_store import CandidateStore, canonicalize_domain, normalize_company_name
+from sales_engine.candidates.candidate_store import CandidateStore, canonicalize_domain, is_pec_contact, normalize_company_name
 from sales_engine.leads.register_models import LeadRegisterRecord, FieldReviewRecord
 from sales_engine.leads.register_store import LeadRegisterStore, compute_field_checksum
 
@@ -1871,6 +1871,7 @@ def evaluate_candidate_readiness(
         is_reg_approved = (w_email in approved_reg_emails)
         is_verified = (st == "verified" or is_reg_approved)
         is_doc = (w_email in reg_emails)
+        is_pec = bool(getattr(cnt, "is_pec", False) or is_pec_contact(w_email, getattr(cnt, "notes", None)))
 
         provenance_label = "verified_contact"
         if is_reg_approved:
@@ -1892,13 +1893,14 @@ def evaluate_candidate_readiness(
             "is_documented": is_doc,
             "is_lead_register_approved": is_reg_approved,
             "is_suppressed": is_supp_recipient,
-            "is_eligible": is_verified and not is_supp_recipient,
+            "is_pec": is_pec,
+            "is_eligible": is_verified and not is_supp_recipient and not is_pec,
             "provenance": provenance_label,
         }
         all_workspace_recipients.append(rec_item)
 
-        # Only explicitly verified/approved and unsuppressed recipients are usable for draft readiness
-        if is_verified and not is_supp_recipient:
+        # Only explicitly verified/approved, unsuppressed, non-PEC recipients are usable for draft readiness
+        if is_verified and not is_supp_recipient and not is_pec:
             usable_recipients.append(rec_item)
 
     # Documented Lead Register emails that are not yet in candidate_contacts
@@ -1913,6 +1915,7 @@ def evaluate_candidate_readiness(
 
             is_reg_approved = (doc_email in approved_reg_emails)
             is_verified = is_reg_approved
+            is_pec_doc = is_pec_contact(doc_email)
 
             doc_item = {
                 "contact_id": f"contact:{doc_email}",
@@ -1924,11 +1927,12 @@ def evaluate_candidate_readiness(
                 "is_documented": True,
                 "is_lead_register_approved": is_reg_approved,
                 "is_suppressed": is_supp_doc,
-                "is_eligible": is_verified and not is_supp_doc,
+                "is_pec": is_pec_doc,
+                "is_eligible": is_verified and not is_supp_doc and not is_pec_doc,
                 "provenance": "lead_register_approved" if is_reg_approved else "lead_register_documented",
             }
             all_workspace_recipients.append(doc_item)
-            if is_verified and not is_supp_doc:
+            if is_verified and not is_supp_doc and not is_pec_doc:
                 usable_recipients.append(doc_item)
 
     has_usable_recipient = (len(usable_recipients) > 0)
@@ -5526,10 +5530,11 @@ async def candidate_detail_view(
     except Exception:
         pass
 
-    # Verification state summaries
-    verified_contacts = [c for c in contacts_view if c.get("email_status") == "verified"]
-    likely_contacts = [c for c in contacts_view if c.get("email_status") == "likely"]
-    unverified_contacts = [c for c in contacts_view if c.get("email_status") not in ("verified", "likely")]
+    # Verification state summaries (PEC contacts are preserved in contacts_view, excluded from ordinary outreach buckets)
+    pec_contacts = [c for c in contacts_view if c.get("is_pec")]
+    verified_contacts = [c for c in contacts_view if c.get("email_status") == "verified" and not c.get("is_pec")]
+    likely_contacts = [c for c in contacts_view if c.get("email_status") == "likely" and not c.get("is_pec")]
+    unverified_contacts = [c for c in contacts_view if c.get("email_status") not in ("verified", "likely") and not c.get("is_pec")]
 
     # Pre-generate structured intelligence, 13 fields, and AI brief copyable texts
     company_intel_text = generate_company_intelligence_text(
@@ -7285,6 +7290,12 @@ async def generate_candidate_draft_action(
             status_code=status.HTTP_303_SEE_OTHER,
         )
 
+    if getattr(resolved_contact, "is_pec", False) or is_pec_contact(clean_recip, getattr(resolved_contact, "notes", None)):
+        return RedirectResponse(
+            f"/sales/candidates/{candidate_id}?error=PEC (certified email) addresses cannot be used for commercial outreach drafts.",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
     # Status must be verified or likely (risky, unknown, not_found blocked)
     contact_status = (getattr(resolved_contact, "email_status", None) or "unknown").strip().lower()
     if contact_status not in ("verified", "likely"):
@@ -7612,6 +7623,14 @@ async def create_manual_draft_action(
         st = (matched_contact.email_status or "unknown").strip().lower()
         if st == "verified":
             is_verified_evidence = True
+
+    if (matched_contact and getattr(matched_contact, "is_pec", False)) or is_pec_contact(
+        clean_email, getattr(matched_contact, "notes", None) if matched_contact else None
+    ):
+        return RedirectResponse(
+            f"/sales/candidates/{candidate_id}?error=PEC (certified email) addresses cannot be used for manual outreach drafts.",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
 
     # Check 13-Field Lead Register approval as Single Source of Truth if not yet marked verified
     if not is_verified_evidence:
@@ -8447,6 +8466,18 @@ async def approve_draft_action(
     if fallback_cid and svcs["rev_store"].has_active_manual_outreach(candidate_id=fallback_cid):
         return RedirectResponse(
             f"/sales/drafts/{draft_id}?error={quote('Candidate has an active confirmed manual outreach log; cold draft approval is blocked.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+    matched_ct = None
+    if latest.contact_id:
+        matched_ct = svcs["cand_store"].get_contact_by_id(latest.contact_id)
+    if not matched_ct and latest.recipient_email:
+        matched_ct = svcs["cand_store"].get_contact_by_id(latest.recipient_email.strip().lower(), candidate_id=fallback_cid)
+    if (matched_ct and getattr(matched_ct, "is_pec", False)) or is_pec_contact(
+        latest.recipient_email, getattr(matched_ct, "notes", None) if matched_ct else None
+    ):
+        return RedirectResponse(
+            f"/sales/drafts/{draft_id}?error={quote('pec_recipient_blocked: PEC addresses cannot be approved for commercial outreach.')}",
             status_code=status.HTTP_303_SEE_OTHER,
         )
     try:

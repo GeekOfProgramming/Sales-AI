@@ -12,6 +12,7 @@ from sales_engine.outreach.schemas import (
     SkippedLeadRecord,
     GenerationErrorRecord,
 )
+from sales_engine.candidates.candidate_store import is_pec_contact
 from sales_engine.outreach.outreach_context_builder import OutreachContextBuilder
 from sales_engine.outreach.email_generator import EmailGenerator
 
@@ -91,6 +92,17 @@ class OutreachOrchestrator:
                         company_name=comp_name,
                         reason="no_work_email",
                         details=f"Best contact {best_contact.full_name or ''} has no work email.",
+                    )
+                )
+                continue
+
+            if getattr(best_contact, "is_pec", False) or is_pec_contact(work_email, getattr(best_contact, "notes", None)):
+                response.skipped.append(
+                    SkippedLeadRecord(
+                        lead_id=lead_id,
+                        company_name=comp_name,
+                        reason="pec_recipient_blocked",
+                        details=f"PEC address '{work_email}' is not eligible for commercial outreach.",
                     )
                 )
                 continue
