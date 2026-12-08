@@ -60,6 +60,7 @@ class OutboundQueueJob(BaseModel):
     subject: str
     body_plain_text: str
     body_html_sanitized: Optional[str] = None
+    signature_select: Optional[str] = None   # Frozen approved Composer signature mode; NULL = legacy job (sender-matched signature)
     rfc_message_id: str                      # Stable RFC 5322 Message-ID generated at queueing time
     candidate_id: Optional[str] = None
     contact_id: Optional[str] = None

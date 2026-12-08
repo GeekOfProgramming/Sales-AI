@@ -212,7 +212,8 @@ def test_unified_pybim_branding_and_signature_options(test_client, disposable_en
     assert 'pyBIM — info@pybim.it' in html
 
     # Signature dropdown options
-    assert '<option value="auto">Auto-select by Sender Account (Recommended)</option>' in html
+    assert '<option value="auto"' in html
+    assert 'Auto-select by Sender Account (Recommended)</option>' in html
     assert '<option value="info-com">pyBIM — info@pybim.com</option>' in html
     assert '<option value="info-it">pyBIM — info@pybim.it</option>' in html
     assert '<option value="none">No Signature (Omit)</option>' in html

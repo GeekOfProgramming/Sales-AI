@@ -108,6 +108,7 @@ def build_mime_message(
     account_id: Optional[str] = None,
     include_official_signature: bool = True,
     custom_headers: Optional[Dict[str, str]] = None,
+    signature_select: Optional[str] = None,
 ) -> Tuple[EmailMessage, List[str]]:
     """
     Constructs a standards-compliant RFC 5322 MIME EmailMessage and returns (msg, envelope_recipients).
@@ -140,8 +141,20 @@ def build_mime_message(
     if validation_errors:
         raise ValueError("; ".join(validation_errors))
 
+    # Resolve approved signature mode (None/auto = sender-matched legacy behavior)
+    sig_mode = (signature_select or "auto").strip().lower()
+    if sig_mode not in ("auto", "info-com", "info-it", "none"):
+        raise ValueError(f"Invalid signature selection '{signature_select}'.")
+    if sig_mode == "none":
+        include_official_signature = False
+        sig_key = account_id or sender_email
+    elif sig_mode == "auto":
+        sig_key = account_id or sender_email
+    else:
+        sig_key = sig_mode
+
     # Retrieve official signature
-    sig_data = get_default_signature(account_id or sender_email)
+    sig_data = get_default_signature(sig_key)
     sig_plain = sig_data.get("plain", "")
     sig_html = sig_data.get("html", "")
 

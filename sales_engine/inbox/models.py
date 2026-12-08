@@ -399,6 +399,7 @@ class MailboxDraftRecord(BaseModel):
     draft_id: str = Field(default_factory=lambda: f"drf_{uuid.uuid4().hex[:12]}")
     account_id: str  # acc_info_com or acc_info_it
     sender_email: str  # info@pybim.com or info@pybim.it
+    signature_select: str = "auto"  # auto, info-com, info-it, none
     to_addresses: List[str] = Field(default_factory=list)
     cc_addresses: List[str] = Field(default_factory=list)
     bcc_addresses: List[str] = Field(default_factory=list)
@@ -418,6 +419,7 @@ class MailboxDraftRecord(BaseModel):
     snapshot_plain_text: Optional[str] = None
     snapshot_html_sanitized: Optional[str] = None
     snapshot_to_addresses: Optional[List[str]] = None
+    snapshot_signature_select: Optional[str] = None  # Frozen at scheduling; NULL for legacy snapshots
     created_by: str
     updated_by: str
     version: int = 1

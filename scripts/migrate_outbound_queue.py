@@ -64,6 +64,8 @@ REQUIRED_DRAFT_COLUMNS = [
     ("snapshot_plain_text", "TEXT"),
     ("snapshot_html_sanitized", "TEXT"),
     ("snapshot_to_addresses_json", "TEXT"),
+    ("signature_select", "TEXT NOT NULL DEFAULT 'auto'"),
+    ("snapshot_signature_select", "TEXT"),
 ]
 
 REQUIRED_OUTBOUND_JOB_COLUMNS = [
@@ -76,6 +78,7 @@ REQUIRED_OUTBOUND_JOB_COLUMNS = [
     ("reconciliation_provenance", "TEXT"),
     ("reconciliation_attempts", "INTEGER NOT NULL DEFAULT 0"),
     ("reconciliation_last_error", "TEXT"),
+    ("signature_select", "TEXT"),
 ]
 
 

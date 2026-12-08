@@ -333,6 +333,7 @@ class MailboxRepository:
                     draft_id TEXT PRIMARY KEY,
                     account_id TEXT NOT NULL,
                     sender_email TEXT NOT NULL,
+                    signature_select TEXT NOT NULL DEFAULT 'auto',
                     to_addresses_json TEXT NOT NULL DEFAULT '[]',
                     cc_addresses_json TEXT NOT NULL DEFAULT '[]',
                     bcc_addresses_json TEXT NOT NULL DEFAULT '[]',
@@ -352,6 +353,7 @@ class MailboxRepository:
                     snapshot_plain_text TEXT,
                     snapshot_html_sanitized TEXT,
                     snapshot_to_addresses_json TEXT,
+                    snapshot_signature_select TEXT,
                     created_by TEXT NOT NULL,
                     updated_by TEXT NOT NULL,
                     version INTEGER NOT NULL DEFAULT 1,
@@ -373,6 +375,8 @@ class MailboxRepository:
                 ("snapshot_plain_text", "TEXT"),
                 ("snapshot_html_sanitized", "TEXT"),
                 ("snapshot_to_addresses_json", "TEXT"),
+                ("signature_select", "TEXT NOT NULL DEFAULT 'auto'"),
+                ("snapshot_signature_select", "TEXT"),
             ]
             for col_name, col_type in new_draft_cols:
                 if col_name not in existing_draft_cols:
@@ -1427,6 +1431,7 @@ class MailboxRepository:
                     UPDATE mailbox_drafts SET
                         account_id = ?,
                         sender_email = ?,
+                        signature_select = ?,
                         to_addresses_json = ?,
                         cc_addresses_json = ?,
                         bcc_addresses_json = ?,
@@ -1454,6 +1459,7 @@ class MailboxRepository:
                     (
                         draft.account_id,
                         draft.sender_email,
+                        getattr(draft, "signature_select", None) or "auto",
                         json.dumps(draft.to_addresses, ensure_ascii=False),
                         json.dumps(draft.cc_addresses, ensure_ascii=False),
                         json.dumps(draft.bcc_addresses, ensure_ascii=False),
@@ -1486,7 +1492,7 @@ class MailboxRepository:
                 conn.execute(
                     """
                     INSERT INTO mailbox_drafts (
-                        draft_id, account_id, sender_email, to_addresses_json,
+                        draft_id, account_id, sender_email, signature_select, to_addresses_json,
                         cc_addresses_json, bcc_addresses_json, subject,
                         body_plain_text, body_html_sanitized, candidate_id,
                         contact_id, draft_status, scheduled_for_utc,
@@ -1495,12 +1501,13 @@ class MailboxRepository:
                         snapshot_subject, snapshot_plain_text, snapshot_html_sanitized,
                         snapshot_to_addresses_json,
                         created_by, updated_by, version, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """,
                     (
                         draft.draft_id,
                         draft.account_id,
                         draft.sender_email,
+                        getattr(draft, "signature_select", None) or "auto",
                         json.dumps(draft.to_addresses, ensure_ascii=False),
                         json.dumps(draft.cc_addresses, ensure_ascii=False),
                         json.dumps(draft.bcc_addresses, ensure_ascii=False),
@@ -1695,6 +1702,8 @@ class MailboxRepository:
             snap_plain = existing["body_plain_text"]
             snap_html = existing["body_html_sanitized"]
             snap_to = existing["to_addresses_json"]
+            existing_keys = existing.keys()
+            snap_sig = (existing["signature_select"] if "signature_select" in existing_keys else None) or "auto"
 
             new_version = existing["version"] + 1
             try:
@@ -1712,6 +1721,7 @@ class MailboxRepository:
                         snapshot_plain_text = ?,
                         snapshot_html_sanitized = ?,
                         snapshot_to_addresses_json = ?,
+                        snapshot_signature_select = ?,
                         updated_by = ?,
                         version = ?,
                         updated_at = ?
@@ -1728,6 +1738,7 @@ class MailboxRepository:
                         snap_plain,
                         snap_html,
                         snap_to,
+                        snap_sig,
                         operator_username,
                         new_version,
                         now_iso,
@@ -1792,6 +1803,7 @@ class MailboxRepository:
                         snapshot_plain_text = NULL,
                         snapshot_html_sanitized = NULL,
                         snapshot_to_addresses_json = NULL,
+                        snapshot_signature_select = NULL,
                         updated_by = ?,
                         version = ?,
                         updated_at = ?
@@ -1855,6 +1867,7 @@ class MailboxRepository:
             draft_id=f"drf_{uuid.uuid4().hex[:12]}",
             account_id=source.account_id,
             sender_email=source.sender_email,
+            signature_select=getattr(source, "signature_select", None) or "auto",
             to_addresses=list(source.to_addresses),
             cc_addresses=list(source.cc_addresses),
             bcc_addresses=list(source.bcc_addresses),
@@ -1881,6 +1894,7 @@ class MailboxRepository:
             draft_id=row["draft_id"],
             account_id=row["account_id"],
             sender_email=row["sender_email"],
+            signature_select=(row["signature_select"] if "signature_select" in keys and row["signature_select"] else "auto"),
             to_addresses=json.loads(row["to_addresses_json"] or "[]"),
             cc_addresses=json.loads(row["cc_addresses_json"] or "[]"),
             bcc_addresses=json.loads(row["bcc_addresses_json"] or "[]"),
@@ -1900,6 +1914,7 @@ class MailboxRepository:
             snapshot_plain_text=row["snapshot_plain_text"] if "snapshot_plain_text" in keys else None,
             snapshot_html_sanitized=row["snapshot_html_sanitized"] if "snapshot_html_sanitized" in keys else None,
             snapshot_to_addresses=snap_to_list,
+            snapshot_signature_select=(row["snapshot_signature_select"] if "snapshot_signature_select" in keys else None),
             created_by=row["created_by"],
             updated_by=row["updated_by"],
             version=row["version"],

@@ -448,10 +448,10 @@
           <span style="font-size: 0.72rem; color: var(--text-muted); font-weight: normal;">Thunderbird / Webmail Verified</span>
         </div>
         <select id="signature_select" name="signature_select" class="select-input" style="max-width: 400px;" onchange="handleSignatureSelect(this.value)">
-          <option value="auto">Auto-select by Sender Account (Recommended)</option>
-          <option value="info-com">pyBIM — info@pybim.com</option>
-          <option value="info-it">pyBIM — info@pybim.it</option>
-          <option value="none">No Signature (Omit)</option>
+          <option value="auto"{% if selected_signature_select|default('auto') == 'auto' %} selected{% endif %}>Auto-select by Sender Account (Recommended)</option>
+          <option value="info-com"{% if selected_signature_select == 'info-com' %} selected{% endif %}>pyBIM — info@pybim.com</option>
+          <option value="info-it"{% if selected_signature_select == 'info-it' %} selected{% endif %}>pyBIM — info@pybim.it</option>
+          <option value="none"{% if selected_signature_select == 'none' %} selected{% endif %}>No Signature (Omit)</option>
         </select>
       </div>
 

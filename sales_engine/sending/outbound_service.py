@@ -118,6 +118,7 @@ class OutboundDispatchService:
             subject=frozen_subject,
             body_plain_text=frozen_plain,
             body_html_sanitized=frozen_html,
+            signature_select=draft.snapshot_signature_select,
             rfc_message_id=rfc_msg_id,
             candidate_id=draft.candidate_id,
             contact_id=draft.contact_id,

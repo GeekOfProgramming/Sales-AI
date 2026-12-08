@@ -11119,6 +11119,7 @@ async def compose_email_view(
     draft_record = None
     selected_account_id = "acc_info_com"
     selected_sender_email = "info@pybim.com"
+    selected_signature_select = "auto"
     to_field = ""
     cc_field = ""
     bcc_field = ""
@@ -11136,6 +11137,7 @@ async def compose_email_view(
             raise HTTPException(status_code=404, detail=f"Draft '{draft_id}' not found.")
         selected_account_id = draft_record.account_id
         selected_sender_email = draft_record.sender_email
+        selected_signature_select = getattr(draft_record, "signature_select", None) or "auto"
         to_field = ", ".join(draft_record.to_addresses)
         cc_field = ", ".join(draft_record.cc_addresses)
         bcc_field = ", ".join(draft_record.bcc_addresses)
@@ -11222,6 +11224,7 @@ async def compose_email_view(
             "authorized_senders": authorized_senders,
             "selected_account_id": selected_account_id,
             "selected_sender_email": selected_sender_email,
+            "selected_signature_select": selected_signature_select,
             "to_field": to_field,
             "cc_field": cc_field,
             "bcc_field": bcc_field,
@@ -11244,6 +11247,7 @@ async def compose_email_save_action(
     request: Request,
     draft_id: Optional[str] = Form(None),
     account_id: str = Form(...),
+    signature_select: str = Form("auto"),
     to_addresses: str = Form(""),
     cc_addresses: Optional[str] = Form(""),
     bcc_addresses: Optional[str] = Form(""),
@@ -11279,6 +11283,14 @@ async def compose_email_save_action(
             detail=f"Unauthorized sender account '{account_id}'. Sending identity is restricted strictly to info@pybim.com and info@pybim.it.",
         )
     sender_email = account_mapping[account_id]
+
+    allowed_signatures = {"auto", "info-com", "info-it", "none"}
+    clean_signature_select = (signature_select or "auto").strip().lower()
+    if clean_signature_select not in allowed_signatures:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid signature selection '{signature_select}'. Must be one of: {', '.join(sorted(allowed_signatures))}.",
+        )
 
     # 2. Parse & validate recipients
     to_list = parse_and_validate_email_list(to_addresses)
@@ -11352,6 +11364,7 @@ async def compose_email_save_action(
         draft_id=clean_draft_id,
         account_id=account_id,
         sender_email=sender_email,
+        signature_select=clean_signature_select,
         to_addresses=to_list,
         cc_addresses=cc_list,
         bcc_addresses=bcc_list,

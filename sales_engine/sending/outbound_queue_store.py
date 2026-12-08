@@ -94,6 +94,7 @@ class OutboundQueueStore:
                     reconciliation_provenance TEXT,
                     reconciliation_attempts INTEGER NOT NULL DEFAULT 0,
                     reconciliation_last_error TEXT,
+                    signature_select TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -119,6 +120,8 @@ class OutboundQueueStore:
                 conn.execute("ALTER TABLE outbound_jobs ADD COLUMN reconciliation_attempts INTEGER NOT NULL DEFAULT 0;")
             if "reconciliation_last_error" not in existing_cols:
                 conn.execute("ALTER TABLE outbound_jobs ADD COLUMN reconciliation_last_error TEXT;")
+            if "signature_select" not in existing_cols:
+                conn.execute("ALTER TABLE outbound_jobs ADD COLUMN signature_select TEXT;")
 
             conn.execute("CREATE INDEX IF NOT EXISTS idx_outbound_status ON outbound_jobs(status);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_outbound_sched_utc ON outbound_jobs(scheduled_for_utc);")
@@ -180,11 +183,11 @@ class OutboundQueueStore:
                     submitted_mime_bytes, submitted_mime_sha256,
                     reconciliation_status, reconciled_at_utc, imap_uid, imap_uidvalidity,
                     reconciliation_provenance, reconciliation_attempts, reconciliation_last_error,
-                    created_at, updated_at
+                    signature_select, created_at, updated_at
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?
+                    ?, ?, ?
                 );
             """, (
                 job.job_id, job.source_draft_id, job.account_id, job.sender_email, job.envelope_from,
@@ -198,7 +201,7 @@ class OutboundQueueStore:
                 job.submitted_mime_bytes, job.submitted_mime_sha256,
                 job.reconciliation_status, job.reconciled_at_utc, job.imap_uid, job.imap_uidvalidity,
                 job.reconciliation_provenance, job.reconciliation_attempts, job.reconciliation_last_error,
-                job.created_at, job.updated_at,
+                job.signature_select, job.created_at, job.updated_at,
             ))
             return job
 
@@ -864,6 +867,7 @@ class OutboundQueueStore:
             reconciliation_provenance=row["reconciliation_provenance"] if "reconciliation_provenance" in row.keys() else None,
             reconciliation_attempts=row["reconciliation_attempts"] if "reconciliation_attempts" in row.keys() and row["reconciliation_attempts"] is not None else 0,
             reconciliation_last_error=row["reconciliation_last_error"] if "reconciliation_last_error" in row.keys() else None,
+            signature_select=row["signature_select"] if "signature_select" in row.keys() else None,
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )

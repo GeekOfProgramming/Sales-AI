@@ -321,6 +321,7 @@ class OutboundWorker:
                     bcc_addresses=header_bcc,
                     rfc_message_id=job.rfc_message_id,
                     account_id=job.account_id,
+                    signature_select=job.signature_select,
                 )
             except Exception as e:
                 reason = f"MIME generator error: {e}"
