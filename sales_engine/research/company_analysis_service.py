@@ -16,8 +16,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -43,6 +45,39 @@ from sales_engine.research.pricing_config import (
 )
 
 logger = logging.getLogger(__name__)
+
+GEMINI_INTER_CHUNK_DELAY_ENV_VAR = "SALESAI_GEMINI_INTER_CHUNK_DELAY_SECONDS"
+DEFAULT_GEMINI_INTER_CHUNK_DELAY_SECONDS = 2.0
+MAX_GEMINI_INTER_CHUNK_DELAY_SECONDS = 300.0
+
+
+def resolve_gemini_inter_chunk_delay(inter_chunk_delay_seconds: Optional[float] = None) -> float:
+    """
+    Resolves and validates the Gemini inter-chunk pacing delay in seconds.
+    Uses explicit parameter if provided, otherwise SALESAI_GEMINI_INTER_CHUNK_DELAY_SECONDS,
+    defaulting to 2.0s. Allows 0 to disable pacing; rejects non-numeric, boolean,
+    negative, non-finite, or excessive (>300s) values.
+    """
+    raw_val: Any = inter_chunk_delay_seconds
+    if raw_val is None:
+        env_raw = os.environ.get(GEMINI_INTER_CHUNK_DELAY_ENV_VAR)
+        if env_raw is None or not str(env_raw).strip():
+            return DEFAULT_GEMINI_INTER_CHUNK_DELAY_SECONDS
+        raw_val = str(env_raw).strip()
+
+    if isinstance(raw_val, bool):
+        raise ValueError(f"Invalid {GEMINI_INTER_CHUNK_DELAY_ENV_VAR}: boolean values are not allowed.")
+    try:
+        delay = float(raw_val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid {GEMINI_INTER_CHUNK_DELAY_ENV_VAR} '{raw_val}': must be a finite number.") from exc
+
+    if not math.isfinite(delay) or delay < 0.0 or delay > MAX_GEMINI_INTER_CHUNK_DELAY_SECONDS:
+        raise ValueError(
+            f"Invalid {GEMINI_INTER_CHUNK_DELAY_ENV_VAR} '{raw_val}': "
+            f"must be finite and between 0.0 and {MAX_GEMINI_INTER_CHUNK_DELAY_SECONDS} seconds."
+        )
+    return delay
 
 # Canonical schema and prompt versions for chunk checkpoints
 SCHEMA_VERSION = "2.1.0"
@@ -834,6 +869,7 @@ def execute_company_analysis(
     require_auth: bool = False,
     max_approved_budget_usd: Optional[float] = None,
     chunk_size_chars: int = 40_000,
+    inter_chunk_delay_seconds: Optional[float] = None,
 ) -> CompanyAnalysisRecord:
     """
     Analyzes an existing immutable ResearchSnapshot using the LLM Gateway.
@@ -843,6 +879,7 @@ def execute_company_analysis(
     - Source evidence verification and field quarantining.
     - Full accounting of pages, chunks, provider calls, tokens, and costs.
     """
+    effective_inter_chunk_delay = resolve_gemini_inter_chunk_delay(inter_chunk_delay_seconds)
     store = snapshot_store or ResearchSnapshotStore()
     now_iso = datetime.now(timezone.utc).isoformat()
     analysis_id = f"an_{uuid.uuid4().hex[:12]}"
@@ -1126,6 +1163,14 @@ def execute_company_analysis(
 
         chunk_record_id = f"chk_{analysis_id}_{c['chunk_index']}"
         now_chk = datetime.now(timezone.utc).isoformat()
+        if pid == "gemini" and effective_inter_chunk_delay > 0.0 and executed_chunks_count > 0:
+            logger.info(
+                "Applying Gemini inter-chunk pacing delay of %.2fs before chunk %d/%d.",
+                effective_inter_chunk_delay,
+                c["chunk_index"],
+                len(chunks),
+            )
+            time.sleep(effective_inter_chunk_delay)
         try:
             executed_chunks_count += 1
             resp: LLMResponse = gw.generate(req)
