@@ -354,6 +354,17 @@ class MailboxRepository:
                     snapshot_html_sanitized TEXT,
                     snapshot_to_addresses_json TEXT,
                     snapshot_signature_select TEXT,
+                    delivery_ownership TEXT NOT NULL DEFAULT 'SALESAI_INTERNAL',
+                    export_status TEXT NOT NULL DEFAULT 'not_exported',
+                    exported_rfc_message_id TEXT,
+                    exported_account_id TEXT,
+                    exported_remote_folder TEXT,
+                    exported_imap_uid TEXT,
+                    exported_imap_uidvalidity INTEGER,
+                    exported_at_utc TEXT,
+                    exported_version INTEGER,
+                    exported_content_sha256 TEXT,
+                    export_last_error TEXT,
                     created_by TEXT NOT NULL,
                     updated_by TEXT NOT NULL,
                     version INTEGER NOT NULL DEFAULT 1,
@@ -377,6 +388,17 @@ class MailboxRepository:
                 ("snapshot_to_addresses_json", "TEXT"),
                 ("signature_select", "TEXT NOT NULL DEFAULT 'auto'"),
                 ("snapshot_signature_select", "TEXT"),
+                ("delivery_ownership", "TEXT NOT NULL DEFAULT 'SALESAI_INTERNAL'"),
+                ("export_status", "TEXT NOT NULL DEFAULT 'not_exported'"),
+                ("exported_rfc_message_id", "TEXT"),
+                ("exported_account_id", "TEXT"),
+                ("exported_remote_folder", "TEXT"),
+                ("exported_imap_uid", "TEXT"),
+                ("exported_imap_uidvalidity", "INTEGER"),
+                ("exported_at_utc", "TEXT"),
+                ("exported_version", "INTEGER"),
+                ("exported_content_sha256", "TEXT"),
+                ("export_last_error", "TEXT"),
             ]
             for col_name, col_type in new_draft_cols:
                 if col_name not in existing_draft_cols:
@@ -1697,12 +1719,34 @@ class MailboxRepository:
                     f"Cannot schedule draft '{draft_id}' with status '{current_status}'. Only 'ready_to_schedule' or 'scheduled' drafts can be scheduled."
                 )
 
+            existing_keys = existing.keys()
+            ownership = (existing["delivery_ownership"] if "delivery_ownership" in existing_keys and existing["delivery_ownership"] else "SALESAI_INTERNAL")
+            exp_status = (existing["export_status"] if "export_status" in existing_keys and existing["export_status"] else "not_exported")
+            if ownership == "REGISTER_IT_EXTERNAL" or exp_status in ("exporting", "exported", "export_uncertain"):
+                raise ValueError(
+                    f"Cannot schedule draft '{draft_id}' internally: delivery ownership is '{ownership}' (export_status='{exp_status}')."
+                )
+            cand_id = existing["candidate_id"] if "candidate_id" in existing_keys else None
+            if cand_id:
+                other_ext = conn.execute(
+                    """
+                    SELECT draft_id, export_status FROM mailbox_drafts
+                    WHERE candidate_id = ? AND draft_id != ? AND draft_status != 'discarded'
+                      AND (delivery_ownership = 'REGISTER_IT_EXTERNAL' OR export_status IN ('exporting', 'exported', 'export_uncertain'))
+                    LIMIT 1;
+                    """,
+                    (cand_id, draft_id),
+                ).fetchone()
+                if other_ext:
+                    raise ValueError(
+                        f"Cannot schedule draft '{draft_id}' internally: sibling draft '{other_ext['draft_id']}' for candidate '{cand_id}' is owned externally ({other_ext['export_status']})."
+                    )
+
             # Build immutable snapshot from current draft content
             snap_subj = existing["subject"]
             snap_plain = existing["body_plain_text"]
             snap_html = existing["body_html_sanitized"]
             snap_to = existing["to_addresses_json"]
-            existing_keys = existing.keys()
             snap_sig = (existing["signature_select"] if "signature_select" in existing_keys else None) or "auto"
 
             new_version = existing["version"] + 1
@@ -1915,11 +1959,173 @@ class MailboxRepository:
             snapshot_html_sanitized=row["snapshot_html_sanitized"] if "snapshot_html_sanitized" in keys else None,
             snapshot_to_addresses=snap_to_list,
             snapshot_signature_select=(row["snapshot_signature_select"] if "snapshot_signature_select" in keys else None),
+            delivery_ownership=(row["delivery_ownership"] if "delivery_ownership" in keys and row["delivery_ownership"] else "SALESAI_INTERNAL"),
+            export_status=(row["export_status"] if "export_status" in keys and row["export_status"] else "not_exported"),
+            exported_rfc_message_id=(row["exported_rfc_message_id"] if "exported_rfc_message_id" in keys else None),
+            exported_account_id=(row["exported_account_id"] if "exported_account_id" in keys else None),
+            exported_remote_folder=(row["exported_remote_folder"] if "exported_remote_folder" in keys else None),
+            exported_imap_uid=(row["exported_imap_uid"] if "exported_imap_uid" in keys else None),
+            exported_imap_uidvalidity=(row["exported_imap_uidvalidity"] if "exported_imap_uidvalidity" in keys else None),
+            exported_at_utc=(row["exported_at_utc"] if "exported_at_utc" in keys else None),
+            exported_version=(row["exported_version"] if "exported_version" in keys else None),
+            exported_content_sha256=(row["exported_content_sha256"] if "exported_content_sha256" in keys else None),
+            export_last_error=(row["export_last_error"] if "export_last_error" in keys else None),
             created_by=row["created_by"],
             updated_by=row["updated_by"],
             version=row["version"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )
+
+    def reserve_draft_export(
+        self,
+        draft_id: str,
+        expected_version: Optional[int],
+        account_id: str,
+        rfc_message_id: str,
+        content_sha256: str,
+        operator_username: str,
+    ) -> MailboxDraftRecord:
+        """
+        Atomically reserves a draft for external IMAP export before network access.
+        Transitions delivery_ownership='REGISTER_IT_EXTERNAL' and export_status='exporting'.
+        """
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock, self.get_connection() as conn:
+            existing = conn.execute(
+                "SELECT * FROM mailbox_drafts WHERE draft_id = ? LIMIT 1;",
+                (draft_id,),
+            ).fetchone()
+            if not existing:
+                raise ValueError(f"Draft '{draft_id}' not found.")
+
+            if expected_version is not None and existing["version"] != expected_version:
+                raise ValueError(
+                    f"Draft conflict: draft '{draft_id}' was modified (current version: {existing['version']}, submitted: {expected_version})."
+                )
+
+            if existing["draft_status"] not in ("draft", "ready_to_schedule"):
+                raise ValueError(
+                    f"Cannot export draft '{draft_id}' with status '{existing['draft_status']}'. Only local 'draft' or 'ready_to_schedule' drafts can be exported."
+                )
+
+            keys = existing.keys()
+            exp_status = (existing["export_status"] if "export_status" in keys and existing["export_status"] else "not_exported")
+            exp_ver = existing["exported_version"] if "exported_version" in keys else None
+            exp_hash = existing["exported_content_sha256"] if "exported_content_sha256" in keys else None
+
+            if exp_status == "exporting":
+                raise ValueError(f"Export already in progress for draft '{draft_id}'.")
+            if exp_status == "export_uncertain":
+                raise ValueError(
+                    f"Export for draft '{draft_id}' is in 'export_uncertain' state; manual mailbox verification is required before any retry."
+                )
+            if exp_status == "exported":
+                if exp_ver == existing["version"] and exp_hash == content_sha256:
+                    raise ValueError(f"Draft '{draft_id}' is already exported at version {exp_ver}.")
+                raise ValueError(
+                    f"Draft '{draft_id}' was edited after export (exported version {exp_ver}, current version {existing['version']}). Duplicate the draft to export a new message."
+                )
+
+            cand_id = existing["candidate_id"] if "candidate_id" in keys else None
+            if cand_id:
+                other_draft = conn.execute(
+                    """
+                    SELECT draft_id, draft_status, delivery_ownership, export_status FROM mailbox_drafts
+                    WHERE candidate_id = ? AND draft_id != ? AND draft_status != 'discarded'
+                      AND (
+                        delivery_ownership = 'REGISTER_IT_EXTERNAL'
+                        OR export_status IN ('exporting', 'exported', 'export_uncertain')
+                        OR draft_status IN ('scheduled', 'sending', 'sent')
+                      )
+                    LIMIT 1;
+                    """,
+                    (cand_id, draft_id),
+                ).fetchone()
+                if other_draft:
+                    raise ValueError(
+                        f"Duplicate outreach blocked: candidate '{cand_id}' already has active/external draft '{other_draft['draft_id']}' ({other_draft['delivery_ownership']}/{other_draft['export_status']})."
+                    )
+
+            cur = conn.execute(
+                """
+                UPDATE mailbox_drafts SET
+                    delivery_ownership = 'REGISTER_IT_EXTERNAL',
+                    export_status = 'exporting',
+                    exported_account_id = ?,
+                    exported_rfc_message_id = ?,
+                    exported_content_sha256 = ?,
+                    export_last_error = NULL,
+                    updated_by = ?,
+                    updated_at = ?
+                WHERE draft_id = ? AND version = ? AND COALESCE(export_status, 'not_exported') IN ('not_exported', 'export_failed');
+                """,
+                (
+                    account_id,
+                    rfc_message_id,
+                    content_sha256,
+                    operator_username,
+                    now_iso,
+                    draft_id,
+                    existing["version"],
+                ),
+            )
+            if cur.rowcount != 1:
+                raise ValueError(f"Concurrent export reservation conflict for draft '{draft_id}'.")
+
+            updated = conn.execute("SELECT * FROM mailbox_drafts WHERE draft_id = ? LIMIT 1;", (draft_id,)).fetchone()
+            return self._row_to_draft(updated)
+
+    def finalize_draft_export(
+        self,
+        draft_id: str,
+        *,
+        export_status: str,
+        operator_username: str,
+        remote_folder: Optional[str] = None,
+        imap_uid: Optional[str] = None,
+        imap_uidvalidity: Optional[int] = None,
+        exported_version: Optional[int] = None,
+        exported_at_utc: Optional[str] = None,
+        error_message: Optional[str] = None,
+        preserve_external_ownership: bool = True,
+    ) -> MailboxDraftRecord:
+        """Finalizes a reserved draft export after IMAP inspection/APPEND."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        ownership = "REGISTER_IT_EXTERNAL" if preserve_external_ownership else "SALESAI_INTERNAL"
+        with self._lock, self.get_connection() as conn:
+            conn.execute(
+                """
+                UPDATE mailbox_drafts SET
+                    delivery_ownership = ?,
+                    export_status = ?,
+                    exported_remote_folder = COALESCE(?, exported_remote_folder),
+                    exported_imap_uid = COALESCE(?, exported_imap_uid),
+                    exported_imap_uidvalidity = COALESCE(?, exported_imap_uidvalidity),
+                    exported_version = COALESCE(?, exported_version),
+                    exported_at_utc = COALESCE(?, exported_at_utc),
+                    export_last_error = ?,
+                    updated_by = ?,
+                    updated_at = ?
+                WHERE draft_id = ?;
+                """,
+                (
+                    ownership,
+                    export_status,
+                    remote_folder,
+                    imap_uid,
+                    imap_uidvalidity,
+                    exported_version,
+                    exported_at_utc,
+                    error_message,
+                    operator_username,
+                    now_iso,
+                    draft_id,
+                ),
+            )
+            row = conn.execute("SELECT * FROM mailbox_drafts WHERE draft_id = ? LIMIT 1;", (draft_id,)).fetchone()
+            if not row:
+                raise ValueError(f"Draft '{draft_id}' not found.")
+            return self._row_to_draft(row)
 
 

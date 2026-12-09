@@ -52,6 +52,15 @@ class OutboundDispatchService:
         if not draft:
             raise ValueError(f"Draft '{draft_id}' not found.")
 
+        if draft.delivery_ownership == "REGISTER_IT_EXTERNAL" or draft.export_status in (
+            "exporting",
+            "exported",
+            "export_uncertain",
+        ):
+            raise ValueError(
+                f"Cannot queue draft '{draft_id}' internally: delivery ownership is '{draft.delivery_ownership}' (export_status='{draft.export_status}')."
+            )
+
         if draft.draft_status != "scheduled":
             raise ValueError(
                 f"Only drafts with status 'scheduled' can be queued for delivery (current: '{draft.draft_status}')."

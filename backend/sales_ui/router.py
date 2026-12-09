@@ -11238,6 +11238,7 @@ async def compose_email_view(
             "contact_id": active_cont_id or "",
             "candidate_contacts": candidate_contacts,
             "version": version_field,
+            "draft_export_enabled": _is_draft_export_enabled(),
         },
     )
 
@@ -11515,6 +11516,7 @@ async def drafts_list_view(
             "current_page": page,
             "total_pages": total_pages,
             "limit": limit,
+            "draft_export_enabled": _is_draft_export_enabled(),
         },
     )
 
@@ -11592,6 +11594,97 @@ def validate_and_convert_schedule_time(
         )
 
     return aware_local, utc_dt
+
+
+def _is_draft_export_enabled() -> bool:
+    """Dedicated Register.it Draft export feature gate (disabled by default, independent of SMTP flags)."""
+    return os.getenv("REGISTER_IT_DRAFT_EXPORT_ENABLED", "false").strip().lower() in ("true", "1", "yes")
+
+
+@router.post("/mail-operations/compose/export-draft", response_class=RedirectResponse)
+async def compose_email_export_draft_action(
+    request: Request,
+    draft_id: str = Form(...),
+    version: int = Form(...),
+    confirmation: Optional[str] = Form(None),
+    csrf: None = Depends(validate_csrf),
+    user: OperatorUser = Depends(require_authenticated_operator),
+):
+    """
+    Exports an already-saved draft to Register.it IMAP Drafts (\\Draft).
+    Never submits SMTP, schedules internally, or marks a company as contacted/sent.
+    """
+    accept_header = request.headers.get("accept", "")
+    wants_json = "application/json" in accept_header
+
+    if not _is_draft_export_enabled():
+        raise HTTPException(
+            status_code=403,
+            detail="Register.it Draft export is disabled (REGISTER_IT_DRAFT_EXPORT_ENABLED=false).",
+        )
+
+    if not confirmation or confirmation.strip().lower() not in ("yes", "1", "true", "confirmed"):
+        raise HTTPException(
+            status_code=400,
+            detail="Explicit owner export confirmation is required to export draft to Register.it Drafts.",
+        )
+
+    mail_ops = _get_mail_ops_services()
+    db_path = mail_ops["db_path"]
+
+    from sales_engine.inbox.draft_export_service import (
+        DraftExportError,
+        DraftExportUncertainError,
+        RegisterItDraftExportService,
+    )
+
+    clean_draft_id = draft_id.strip()
+    svc = RegisterItDraftExportService(db_path=str(db_path))
+    try:
+        res = svc.export_draft_to_register_it(
+            draft_id=clean_draft_id,
+            operator_username=user.username,
+            expected_version=version,
+        )
+    except DraftExportUncertainError as uerr:
+        safe_uerr = RegisterItDraftExportService._sanitize_error(uerr)
+        if wants_json:
+            raise HTTPException(status_code=409, detail=safe_uerr)
+        return RedirectResponse(
+            url=f"/sales/mail-operations/compose?draft_id={clean_draft_id}&export_uncertain=true",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+    except (DraftExportError, ValueError) as derr:
+        err_msg = RegisterItDraftExportService._sanitize_error(derr)
+        if wants_json:
+            status_code = 409 if ("conflict" in err_msg.lower() or "in progress" in err_msg.lower() or "modified after export" in err_msg.lower()) else 400
+            raise HTTPException(status_code=status_code, detail=err_msg)
+        return RedirectResponse(
+            url=f"/sales/mail-operations/compose?draft_id={clean_draft_id}&export_error={quote_plus(err_msg)}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    updated = res["draft"]
+    if wants_json:
+        return JSONResponse({
+            "success": True,
+            "action": res["action"],
+            "draft_id": updated.draft_id,
+            "delivery_ownership": updated.delivery_ownership,
+            "export_status": updated.export_status,
+            "exported_account_id": updated.exported_account_id,
+            "exported_remote_folder": updated.exported_remote_folder,
+            "exported_imap_uid": updated.exported_imap_uid,
+            "exported_imap_uidvalidity": updated.exported_imap_uidvalidity,
+            "exported_version": updated.exported_version,
+            "exported_at_utc": updated.exported_at_utc,
+            "exported_rfc_message_id": updated.exported_rfc_message_id,
+        })
+
+    return RedirectResponse(
+        url=f"/sales/mail-operations/compose?draft_id={updated.draft_id}&exported=true",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
 
 
 @router.post("/mail-operations/compose/schedule", response_class=RedirectResponse)

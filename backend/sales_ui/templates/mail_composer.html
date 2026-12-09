@@ -314,8 +314,59 @@
   <div class="alert-box alert-info" id="composer-flash-msg">
     ✓ Schedule cancelled. Draft reverted to Ready to Schedule.
   </div>
+  {% elif request.query_params.get('exported') %}
+  <div class="alert-box alert-success" id="composer-flash-msg">
+    ✓ Draft exported to Register.it IMAP Drafts. Export does not send or schedule an email; open Register.it Webmail to review and schedule delivery.
+  </div>
+  {% elif request.query_params.get('export_uncertain') %}
+  <div class="alert-box alert-warning" id="composer-flash-msg" style="background: rgba(245, 158, 11, 0.15); border: 1px solid #f59e0b; color: #fde68a;">
+    ⚠️ Export outcome is uncertain (<code>export_uncertain</code>). Check Register.it Drafts manually before taking action; blind retries are blocked.
+  </div>
+  {% elif request.query_params.get('export_error') %}
+  <div class="alert-box alert-warning" id="composer-flash-msg" style="background: rgba(239, 68, 68, 0.15); border: 1px solid #ef4444; color: #fca5a5;">
+    ⚠️ Export failed: {{ request.query_params.get('export_error') }}
+  </div>
   {% else %}
   <div class="alert-box alert-success" id="composer-flash-msg" style="display: none;"></div>
+  {% endif %}
+
+  {% if draft_record %}
+  {% set eff_ownership = draft_record.delivery_ownership or 'SALESAI_INTERNAL' %}
+  {% set eff_export_status = draft_record.export_status or 'not_exported' %}
+  <div class="alert-box alert-info" id="register-it-export-status-card" style="background: rgba(15, 23, 42, 0.75); border: 1px solid {% if eff_export_status == 'exported' %}#10b981{% elif eff_export_status == 'export_uncertain' %}#f59e0b{% elif eff_export_status == 'export_failed' %}#ef4444{% else %}var(--border-color, #334155){% endif %}; color: #e2e8f0; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.75rem;">
+    <div style="font-size: 0.82rem; line-height: 1.5;">
+      <div style="font-weight: 700; font-size: 0.9rem; display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
+        <span>📤 Register.it Draft Handoff</span>
+        <span class="badge" id="composer-export-status-badge" style="font-family: monospace; font-size: 0.75rem; padding: 0.15rem 0.45rem; border-radius: 4px; background: rgba(148, 163, 184, 0.2);">{{ eff_export_status }}</span>
+        <span class="badge" id="composer-ownership-badge" style="font-family: monospace; font-size: 0.75rem; padding: 0.15rem 0.45rem; border-radius: 4px; background: {% if eff_ownership == 'REGISTER_IT_EXTERNAL' %}rgba(16, 185, 129, 0.2); color: #34d399;{% else %}rgba(148, 163, 184, 0.18); color: #cbd5e1;{% endif %}">{{ eff_ownership }}</span>
+      </div>
+      <div style="margin-top: 0.25rem; color: #cbd5e1;">
+        Mailbox: <strong>{{ draft_record.exported_account_id or selected_sender_email }}</strong>
+        {% if draft_record.exported_remote_folder %} • Folder: <code>{{ draft_record.exported_remote_folder }}</code>{% endif %}
+        {% if draft_record.exported_version %} • Exported Version: <strong>v{{ draft_record.exported_version }}</strong>{% endif %}
+        {% if draft_record.exported_at_utc %} • Exported At: <span>{{ draft_record.exported_at_utc[:19].replace('T', ' ') }} UTC</span>{% endif %}
+      </div>
+      {% if eff_ownership == 'REGISTER_IT_EXTERNAL' %}
+      <div style="font-size: 0.76rem; color: #86efac; margin-top: 0.2rem;">
+        Externally managed draft: internal Sales-AI scheduling is disabled. Edited local versions are never silently re-exported or overwritten remotely.
+      </div>
+      {% endif %}
+      {% if eff_export_status == 'exporting' %}
+      <div style="font-size: 0.76rem; color: #fde68a; margin-top: 0.2rem;">
+        Export in progress or interrupted (<code>exporting</code>). Verify Register.it Drafts before any manual action; blind retries are disabled.
+      </div>
+      {% elif draft_record.export_last_error %}
+      <div style="font-size: 0.76rem; color: #fca5a5; margin-top: 0.2rem;">
+        Review note: {{ draft_record.export_last_error }}
+      </div>
+      {% endif %}
+    </div>
+    <div style="display: flex; gap: 0.5rem; align-items: center;">
+      <a href="https://webmail.register.it/" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-sm" id="btn-open-register-webmail" style="font-size: 0.8rem; font-weight: 600;">
+        🌐 Open Register.it Webmail
+      </a>
+    </div>
+  </div>
   {% endif %}
 
   {% if draft_record and draft_record.draft_status == 'scheduled' %}
@@ -661,18 +712,20 @@
 
       <!-- Future Scheduling Safety Notice -->
       <div class="scheduling-info-box">
-        🛡️ <strong>Safety Gate:</strong> Saving a draft stores it securely in SQLite without triggering any live SMTP connections or CRM lead status changes. Delivery and automated sending remain strictly disabled in this phase.
+        🛡️ <strong>Safety Gate:</strong> Saving a draft stores it securely in SQLite without triggering any live SMTP connections or CRM lead status changes. Exporting to Register.it Drafts writes only an IMAP Draft (<code>\Draft</code>) and <strong>does not send or schedule</strong> an email.
       </div>
 
       <!-- Footer Buttons -->
+      {% set is_external_owner = draft_record and (draft_record.delivery_ownership == 'REGISTER_IT_EXTERNAL' or draft_record.export_status in ('exporting', 'exported', 'export_uncertain')) %}
       <div class="composer-actions-bar" style="margin: 0 -1.5rem -1.5rem; padding: 1.25rem 1.5rem;">
         <div>
           <a href="/sales/mail-operations/drafts" class="btn btn-secondary btn-sm">Cancel</a>
         </div>
-        <div style="display: flex; gap: 0.75rem; align-items: center;">
+        <div style="display: flex; gap: 0.75rem; align-items: center; flex-wrap: wrap;">
           <button type="submit" name="action_type" value="save" class="btn btn-secondary btn-sm" style="font-weight: 600;">
             💾 Save Draft
           </button>
+          {% if not is_external_owner %}
           <button type="submit" name="action_type" value="ready_to_schedule" class="btn btn-secondary btn-sm" style="font-weight: 600;" id="btn-ready-to-schedule">
             ✓ Mark Ready to Schedule
           </button>
@@ -681,10 +734,67 @@
             {% if draft_record.draft_status == 'scheduled' %}🔄 Reschedule Send{% else %}⏰ Schedule Send{% endif %}
           </button>
           {% endif %}
+          {% endif %}
+          {% if draft_id and not is_external_owner and (not draft_record or draft_record.draft_status in ('draft', 'ready_to_schedule')) %}
+          <button type="button" class="btn btn-primary btn-sm" style="font-weight: 600; background-color: #0d9488;" id="btn-export-register-it" onclick="submitExportDraft()" {% if not draft_export_enabled %}disabled title="Disabled by feature gate (REGISTER_IT_DRAFT_EXPORT_ENABLED=false)"{% endif %}>
+            📤 Export to Register.it Drafts{% if not draft_export_enabled %} (Disabled){% endif %}
+          </button>
+          {% endif %}
         </div>
       </div>
 
     </form>
+
+    {% if draft_id and not is_external_owner %}
+    <form id="export-register-it-form" method="POST" action="/sales/mail-operations/compose/export-draft" style="display: none;">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="draft_id" value="{{ draft_id }}">
+      <input type="hidden" name="version" value="{{ version }}">
+      <input type="hidden" name="confirmation" value="confirmed">
+    </form>
+    <script>
+      let _composerDirtyForExport = false;
+      document.addEventListener('DOMContentLoaded', function() {
+        const card = document.querySelector('.composer-card');
+        if (!card) return;
+        card.addEventListener('input', function(ev) {
+          if (ev.target && ev.target.closest('form[action="/sales/mail-operations/compose/save"]')) {
+            _composerDirtyForExport = true;
+          }
+        });
+        card.addEventListener('change', function(ev) {
+          if (ev.target && ev.target.closest('form[action="/sales/mail-operations/compose/save"]')) {
+            _composerDirtyForExport = true;
+          }
+        });
+      });
+
+      function submitExportDraft() {
+        const btn = document.getElementById('btn-export-register-it');
+        const form = document.getElementById('export-register-it-form');
+        if (!btn || !form || btn.disabled) return;
+        if (_composerDirtyForExport) {
+          const errBox = document.getElementById('composer-inline-error');
+          const errTitle = document.getElementById('composer-error-title');
+          const errDetail = document.getElementById('composer-error-detail');
+          if (errBox && errTitle && errDetail) {
+            errTitle.textContent = 'Unsaved editor changes detected:';
+            errDetail.textContent = 'Please click Save Draft before exporting to Register.it Drafts so unsaved edits are not omitted.';
+            errBox.style.display = 'block';
+            errBox.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          } else {
+            window.alert('Unsaved editor changes detected. Please click Save Draft before exporting.');
+          }
+          return;
+        }
+        const ok = window.confirm('Export saved draft {{ draft_id }} (v{{ version }}) to Register.it Drafts?\n\nThis creates an editable IMAP Draft only and does NOT send or schedule any email.');
+        if (!ok) return;
+        btn.disabled = true;
+        btn.textContent = '⏳ Exporting...';
+        form.submit();
+      }
+    </script>
+    {% endif %}
 
   </div>
 

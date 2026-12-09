@@ -66,6 +66,17 @@ REQUIRED_DRAFT_COLUMNS = [
     ("snapshot_to_addresses_json", "TEXT"),
     ("signature_select", "TEXT NOT NULL DEFAULT 'auto'"),
     ("snapshot_signature_select", "TEXT"),
+    ("delivery_ownership", "TEXT NOT NULL DEFAULT 'SALESAI_INTERNAL'"),
+    ("export_status", "TEXT NOT NULL DEFAULT 'not_exported'"),
+    ("exported_rfc_message_id", "TEXT"),
+    ("exported_account_id", "TEXT"),
+    ("exported_remote_folder", "TEXT"),
+    ("exported_imap_uid", "TEXT"),
+    ("exported_imap_uidvalidity", "INTEGER"),
+    ("exported_at_utc", "TEXT"),
+    ("exported_version", "INTEGER"),
+    ("exported_content_sha256", "TEXT"),
+    ("export_last_error", "TEXT"),
 ]
 
 REQUIRED_OUTBOUND_JOB_COLUMNS = [

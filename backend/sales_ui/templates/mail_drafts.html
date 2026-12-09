@@ -331,6 +331,16 @@
                   <span class="badge-draft-status badge-status-draft">{{ d.draft_status }}</span>
                 {% endif %}
               </div>
+              <div style="margin-top: 0.25rem; display: flex; gap: 0.25rem; flex-wrap: wrap;">
+                {% set d_exp = d.export_status or 'not_exported' %}
+                {% set d_own = d.delivery_ownership or 'SALESAI_INTERNAL' %}
+                <span style="font-family: monospace; font-size: 0.66rem; padding: 1px 4px; border-radius: 3px; background: {% if d_exp == 'exported' %}rgba(16, 185, 129, 0.18); color: #34d399;{% elif d_exp == 'export_uncertain' %}rgba(245, 158, 11, 0.18); color: #fbbf24;{% elif d_exp == 'export_failed' %}rgba(239, 68, 68, 0.18); color: #f87171;{% else %}rgba(148, 163, 184, 0.15); color: #94a3b8;{% endif %}">
+                  {{ d_exp }}
+                </span>
+                <span style="font-family: monospace; font-size: 0.66rem; padding: 1px 4px; border-radius: 3px; background: {% if d_own == 'REGISTER_IT_EXTERNAL' %}rgba(13, 148, 136, 0.2); color: #5eead4;{% else %}rgba(148, 163, 184, 0.12); color: #94a3b8;{% endif %}">
+                  {{ d_own }}
+                </span>
+              </div>
               {% if job_map and job_map.get(d.draft_id) %}
                 {% set j = job_map[d.draft_id] %}
                 <div style="margin-top: 0.35rem; font-size: 0.7rem; font-family: monospace;">
@@ -464,11 +474,12 @@
                   {% endif %}
                 {% endif %}
                 {% if d.draft_status != 'discarded' %}
-                  {% if d.draft_status == 'ready_to_schedule' %}
+                  {% set d_is_ext = (d.delivery_ownership == 'REGISTER_IT_EXTERNAL' or d.export_status in ('exporting', 'exported', 'export_uncertain')) %}
+                  {% if not d_is_ext and d.draft_status == 'ready_to_schedule' %}
                     <a href="/sales/mail-operations/compose?draft_id={{ d.draft_id }}&open_schedule=1" class="btn btn-primary btn-sm" style="font-size: 0.72rem; padding: 0.2rem 0.45rem; background-color: #2563eb;" title="Schedule Delivery">
                       ⏰ Schedule
                     </a>
-                  {% elif d.draft_status == 'scheduled' %}
+                  {% elif not d_is_ext and d.draft_status == 'scheduled' %}
                     <a href="/sales/mail-operations/compose?draft_id={{ d.draft_id }}&open_schedule=1" class="btn btn-secondary btn-sm" style="font-size: 0.72rem; padding: 0.2rem 0.45rem; color: #38bdf8;" title="Reschedule Delivery">
                       🔄 Reschedule
                     </a>

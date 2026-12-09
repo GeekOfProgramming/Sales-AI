@@ -390,6 +390,19 @@ DraftStatus = Literal[
     "discarded",
 ]
 
+DeliveryOwnership = Literal[
+    "SALESAI_INTERNAL",
+    "REGISTER_IT_EXTERNAL",
+]
+
+DraftExportStatus = Literal[
+    "not_exported",
+    "exporting",
+    "exported",
+    "export_uncertain",
+    "export_failed",
+]
+
 
 class MailboxDraftRecord(BaseModel):
     """
@@ -420,6 +433,17 @@ class MailboxDraftRecord(BaseModel):
     snapshot_html_sanitized: Optional[str] = None
     snapshot_to_addresses: Optional[List[str]] = None
     snapshot_signature_select: Optional[str] = None  # Frozen at scheduling; NULL for legacy snapshots
+    delivery_ownership: DeliveryOwnership = "SALESAI_INTERNAL"
+    export_status: DraftExportStatus = "not_exported"
+    exported_rfc_message_id: Optional[str] = None
+    exported_account_id: Optional[str] = None
+    exported_remote_folder: Optional[str] = None
+    exported_imap_uid: Optional[str] = None
+    exported_imap_uidvalidity: Optional[int] = None
+    exported_at_utc: Optional[str] = None
+    exported_version: Optional[int] = None
+    exported_content_sha256: Optional[str] = None
+    export_last_error: Optional[str] = None
     created_by: str
     updated_by: str
     version: int = 1
