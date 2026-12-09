@@ -236,8 +236,14 @@ def test_01_work_queues_and_counts(workspace_setup):
     ) as auth_sess:
         client = auth_sess.client
 
+        # Default /sales/leads shows Ready to Email only; All Qualified Leads uses ?queue=all
+        res_default = client.get("/sales/leads")
+        assert res_default.status_code == 200
+        assert "Draft Ready Consult Srl" in res_default.text
+        assert "Needs Research Architects" not in res_default.text
+
         # Check "All Qualified Leads" queue
-        res_all = client.get("/sales/leads")
+        res_all = client.get("/sales/leads?queue=all")
         assert res_all.status_code == 200
         assert "Needs Research Architects" in res_all.text
         assert "Review Required BIM Studio" in res_all.text
@@ -321,25 +327,25 @@ def test_02_filters_city_priority_and_search(workspace_setup):
         client = auth_sess.client
 
         # Search query
-        res_search = client.get("/sales/leads?q=Alpha")
+        res_search = client.get("/sales/leads?queue=all&q=Alpha")
         assert res_search.status_code == 200
         assert "Alpha Engineering" in res_search.text
         assert "Beta BIM Studio" not in res_search.text
 
         # City filter
-        res_city = client.get("/sales/leads?city=Venice")
+        res_city = client.get("/sales/leads?queue=all&city=Venice")
         assert res_city.status_code == 200
         assert "Beta BIM Studio" in res_city.text
         assert "Alpha Engineering" not in res_city.text
 
         # Priority filter: Priority A
-        res_prio_a = client.get("/sales/leads?priority=A")
+        res_prio_a = client.get("/sales/leads?queue=all&priority=A")
         assert res_prio_a.status_code == 200
         assert "Alpha Engineering" in res_prio_a.text
         assert "Beta BIM Studio" not in res_prio_a.text
 
         # Priority filter: Priority C
-        res_prio_c = client.get("/sales/leads?priority=C")
+        res_prio_c = client.get("/sales/leads?queue=all&priority=C")
         assert res_prio_c.status_code == 200
         assert "Beta BIM Studio" in res_prio_c.text
         assert "Alpha Engineering" not in res_prio_c.text
@@ -390,21 +396,21 @@ def test_03_sorting_priority_and_company_name(workspace_setup):
         client = auth_sess.client
 
         # Sort by company_name asc: Apex Modeling should appear before Zeta Drafting
-        res_name_asc = client.get("/sales/leads?sort_by=company_name&sort_order=asc")
+        res_name_asc = client.get("/sales/leads?queue=all&sort_by=company_name&sort_order=asc")
         assert res_name_asc.status_code == 200
         pos_apex = res_name_asc.text.find("Apex Modeling")
         pos_zeta = res_name_asc.text.find("Zeta Drafting")
         assert pos_apex < pos_zeta
 
         # Sort by company_name desc: Zeta Drafting should appear before Apex Modeling
-        res_name_desc = client.get("/sales/leads?sort_by=company_name&sort_order=desc")
+        res_name_desc = client.get("/sales/leads?queue=all&sort_by=company_name&sort_order=desc")
         assert res_name_desc.status_code == 200
         pos_apex_desc = res_name_desc.text.find("Apex Modeling")
         pos_zeta_desc = res_name_desc.text.find("Zeta Drafting")
         assert pos_zeta_desc < pos_apex_desc
 
         # Sort by priority asc: Priority A (Zeta) should appear before Priority C (Apex)
-        res_prio_asc = client.get("/sales/leads?sort_by=priority&sort_order=asc")
+        res_prio_asc = client.get("/sales/leads?queue=all&sort_by=priority&sort_order=asc")
         assert res_prio_asc.status_code == 200
         pos_zeta_prio = res_prio_asc.text.find("Zeta Drafting")
         pos_apex_prio = res_prio_asc.text.find("Apex Modeling")
@@ -434,7 +440,7 @@ def test_04_pagination_clamping_and_query_preservation(workspace_setup):
         client = auth_sess.client
 
         # Request page_size=10
-        res_p10 = client.get("/sales/leads?page_size=10&page=1&country=Germany")
+        res_p10 = client.get("/sales/leads?queue=all&page_size=10&page=1&country=Germany")
         assert res_p10.status_code == 200
         assert "Page <strong>1</strong> of <strong>4</strong>" in res_p10.text
         assert "country=Germany" in res_p10.text
@@ -442,7 +448,7 @@ def test_04_pagination_clamping_and_query_preservation(workspace_setup):
         assert "Next →" in res_p10.text
 
         # Request page 2
-        res_p10_page2 = client.get("/sales/leads?page_size=10&page=2&country=Germany")
+        res_p10_page2 = client.get("/sales/leads?queue=all&page_size=10&page=2&country=Germany")
         assert res_p10_page2.status_code == 200
         assert "Page <strong>2</strong> of <strong>4</strong>" in res_p10_page2.text
         assert "← Previous" in res_p10_page2.text
@@ -517,7 +523,7 @@ def test_05_ai_handoff_copy_restrictions_and_safety(workspace_setup):
         follow_redirects=False,
     ) as auth_sess:
         client = auth_sess.client
-        res = client.get("/sales/leads")
+        res = client.get("/sales/leads?queue=all")
         assert res.status_code == 200
 
         # Valid candidate has active AI Brief button
@@ -592,7 +598,7 @@ def test_07_scalability_1000_candidates(tmp_path, monkeypatch):
         follow_redirects=False,
     ) as auth_sess:
         start_time = time.time()
-        res = auth_sess.client.get("/sales/leads?page_size=50&page=1")
+        res = auth_sess.client.get("/sales/leads?queue=all&page_size=50&page=1")
         duration = time.time() - start_time
 
         assert res.status_code == 200
