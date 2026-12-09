@@ -213,11 +213,12 @@ class RegisterItDraftExportService:
         with self.repo.get_connection() as conn:
             other = conn.execute(
                 """
-                SELECT draft_id, draft_status, delivery_ownership, export_status FROM mailbox_drafts
+                SELECT draft_id, draft_status, delivery_ownership, export_status, external_sent_status FROM mailbox_drafts
                 WHERE candidate_id = ? AND draft_id != ? AND draft_status != 'discarded'
                   AND (
                     delivery_ownership = 'REGISTER_IT_EXTERNAL'
                     OR export_status IN ('exporting', 'exported', 'export_uncertain')
+                    OR external_sent_status IN ('exported', 'external_schedule_unverified', 'sent_confirmed', 'reconciliation_required')
                     OR draft_status IN ('scheduled', 'sending', 'sent')
                   )
                 LIMIT 1;
@@ -226,8 +227,20 @@ class RegisterItDraftExportService:
             ).fetchone()
             if other:
                 raise DraftExportError(
-                    f"Duplicate outreach blocked: candidate '{draft.candidate_id}' already has active/external draft '{other['draft_id']}' ({other['delivery_ownership']}/{other['export_status']})."
+                    f"Duplicate outreach blocked: candidate '{draft.candidate_id}' already has active/external draft '{other['draft_id']}' ({other['delivery_ownership']}/{other['export_status']}/{other['external_sent_status']})."
                 )
+            has_mol = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='manual_outreach_log';"
+            ).fetchone()
+            if has_mol:
+                mol_row = conn.execute(
+                    "SELECT log_id FROM manual_outreach_log WHERE candidate_id = ? AND (is_voided IS NULL OR is_voided = 0) LIMIT 1;",
+                    (draft.candidate_id,),
+                ).fetchone()
+                if mol_row:
+                    raise DraftExportError(
+                        f"Duplicate outreach blocked: candidate '{draft.candidate_id}' already has confirmed manual outreach '{mol_row['log_id']}'."
+                    )
             has_jobs = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbound_jobs';"
             ).fetchone()

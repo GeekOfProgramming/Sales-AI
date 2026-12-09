@@ -334,13 +334,33 @@
               <div style="margin-top: 0.25rem; display: flex; gap: 0.25rem; flex-wrap: wrap;">
                 {% set d_exp = d.export_status or 'not_exported' %}
                 {% set d_own = d.delivery_ownership or 'SALESAI_INTERNAL' %}
-                <span style="font-family: monospace; font-size: 0.66rem; padding: 1px 4px; border-radius: 3px; background: {% if d_exp == 'exported' %}rgba(16, 185, 129, 0.18); color: #34d399;{% elif d_exp == 'export_uncertain' %}rgba(245, 158, 11, 0.18); color: #fbbf24;{% elif d_exp == 'export_failed' %}rgba(239, 68, 68, 0.18); color: #f87171;{% else %}rgba(148, 163, 184, 0.15); color: #94a3b8;{% endif %}">
-                  {{ d_exp }}
+                {% set d_ext_sent = d.external_sent_status or 'not_applicable' %}
+                <span style="font-family: monospace; font-size: 0.66rem; padding: 1px 4px; border-radius: 3px; background: {% if d_exp == 'exported' %}rgba(14, 165, 233, 0.18); color: #38bdf8;{% elif d_exp == 'export_uncertain' %}rgba(245, 158, 11, 0.18); color: #fbbf24;{% elif d_exp == 'export_failed' %}rgba(239, 68, 68, 0.18); color: #f87171;{% else %}rgba(148, 163, 184, 0.15); color: #94a3b8;{% endif %}">
+                  exp: {{ d_exp }}
                 </span>
                 <span style="font-family: monospace; font-size: 0.66rem; padding: 1px 4px; border-radius: 3px; background: {% if d_own == 'REGISTER_IT_EXTERNAL' %}rgba(13, 148, 136, 0.2); color: #5eead4;{% else %}rgba(148, 163, 184, 0.12); color: #94a3b8;{% endif %}">
                   {{ d_own }}
                 </span>
+                {% if d_own == 'REGISTER_IT_EXTERNAL' or d_ext_sent != 'not_applicable' %}
+                <span style="font-family: monospace; font-size: 0.66rem; padding: 1px 4px; border-radius: 3px; background: {% if d_ext_sent == 'sent_confirmed' %}rgba(16, 185, 129, 0.2); color: #34d399;{% elif d_ext_sent == 'reconciliation_required' %}rgba(245, 158, 11, 0.2); color: #fbbf24;{% else %}rgba(148, 163, 184, 0.15); color: #cbd5e1;{% endif %}">
+                  sent: {{ d_ext_sent }}
+                </span>
+                {% endif %}
+                {% if d.reconciled_outreach_log_id %}
+                <span style="font-family: monospace; font-size: 0.66rem; padding: 1px 4px; border-radius: 3px; background: rgba(16, 185, 129, 0.16); color: #6ee7b7;" title="Outreach Log: {{ d.reconciled_outreach_log_id }}">
+                  CRM Synced
+                </span>
+                {% endif %}
               </div>
+              {% if d_ext_sent == 'sent_confirmed' and d.reconciled_sent_at_utc %}
+              <div style="font-size: 0.65rem; color: #94a3b8; margin-top: 0.15rem;" title="Sent Msg: {{ d.reconciled_sent_message_id }}">
+                Sent: {{ d.reconciled_sent_at_utc[:16].replace('T', ' ') }} UTC
+              </div>
+              {% elif d_ext_sent == 'reconciliation_required' %}
+              <div style="font-size: 0.65rem; color: #fbbf24; margin-top: 0.15rem;">
+                Review required (open Compose or resolve below)
+              </div>
+              {% endif %}
               {% if job_map and job_map.get(d.draft_id) %}
                 {% set j = job_map[d.draft_id] %}
                 <div style="margin-top: 0.35rem; font-size: 0.7rem; font-family: monospace;">

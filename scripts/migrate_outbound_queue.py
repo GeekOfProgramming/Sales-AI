@@ -77,6 +77,14 @@ REQUIRED_DRAFT_COLUMNS = [
     ("exported_version", "INTEGER"),
     ("exported_content_sha256", "TEXT"),
     ("export_last_error", "TEXT"),
+    ("exported_to_addresses_json", "TEXT"),
+    ("exported_subject", "TEXT"),
+    ("exported_candidate_id", "TEXT"),
+    ("exported_contact_id", "TEXT"),
+    ("external_sent_status", "TEXT NOT NULL DEFAULT 'not_applicable'"),
+    ("reconciled_sent_message_id", "TEXT"),
+    ("reconciled_sent_at_utc", "TEXT"),
+    ("reconciled_outreach_log_id", "TEXT"),
 ]
 
 REQUIRED_OUTBOUND_JOB_COLUMNS = [

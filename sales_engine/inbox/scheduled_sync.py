@@ -346,6 +346,12 @@ class ScheduledSyncRunner:
             "completed_at": None,
             "total_messages_ingested": 0,
             "total_messages_deferred": 0,
+            "external_reconciliation": {
+                "external_sent_confirmed": 0,
+                "crm_records_synchronized": 0,
+                "review_required": 0,
+                "crm_projection_pending": 0,
+            },
             "accounts": {},
             "errors": [],
         }
@@ -411,6 +417,14 @@ class ScheduledSyncRunner:
                     "error": str(e),
                 }
                 report["status"] = "partial_failure"
+
+        if not dry_run:
+            try:
+                report["external_reconciliation"] = self.orchestrator.reconciliation_service.reconcile_pending_external_drafts(
+                    account_id=target_account_id
+                )
+            except Exception as e:
+                logger.error(f"External Sent reconciliation pass failed: {e}")
 
         report["completed_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
         if len(report["errors"]) == len(accounts_to_sync) and len(accounts_to_sync) > 0:

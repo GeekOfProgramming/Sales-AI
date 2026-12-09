@@ -365,6 +365,14 @@ class MailboxRepository:
                     exported_version INTEGER,
                     exported_content_sha256 TEXT,
                     export_last_error TEXT,
+                    exported_to_addresses_json TEXT,
+                    exported_subject TEXT,
+                    exported_candidate_id TEXT,
+                    exported_contact_id TEXT,
+                    external_sent_status TEXT NOT NULL DEFAULT 'not_applicable',
+                    reconciled_sent_message_id TEXT,
+                    reconciled_sent_at_utc TEXT,
+                    reconciled_outreach_log_id TEXT,
                     created_by TEXT NOT NULL,
                     updated_by TEXT NOT NULL,
                     version INTEGER NOT NULL DEFAULT 1,
@@ -399,10 +407,28 @@ class MailboxRepository:
                 ("exported_version", "INTEGER"),
                 ("exported_content_sha256", "TEXT"),
                 ("export_last_error", "TEXT"),
+                ("exported_to_addresses_json", "TEXT"),
+                ("exported_subject", "TEXT"),
+                ("exported_candidate_id", "TEXT"),
+                ("exported_contact_id", "TEXT"),
+                ("external_sent_status", "TEXT NOT NULL DEFAULT 'not_applicable'"),
+                ("reconciled_sent_message_id", "TEXT"),
+                ("reconciled_sent_at_utc", "TEXT"),
+                ("reconciled_outreach_log_id", "TEXT"),
             ]
             for col_name, col_type in new_draft_cols:
                 if col_name not in existing_draft_cols:
                     conn.execute(f"ALTER TABLE mailbox_drafts ADD COLUMN {col_name} {col_type};")
+
+            conn.execute(
+                """
+                UPDATE mailbox_drafts
+                SET external_sent_status = 'exported'
+                WHERE delivery_ownership = 'REGISTER_IT_EXTERNAL'
+                  AND export_status = 'exported'
+                  AND COALESCE(external_sent_status, 'not_applicable') = 'not_applicable';
+                """
+            )
 
             conn.execute("CREATE INDEX IF NOT EXISTS idx_mb_drafts_acc ON mailbox_drafts(account_id);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_mb_drafts_status ON mailbox_drafts(draft_status);")
@@ -1970,6 +1996,14 @@ class MailboxRepository:
             exported_version=(row["exported_version"] if "exported_version" in keys else None),
             exported_content_sha256=(row["exported_content_sha256"] if "exported_content_sha256" in keys else None),
             export_last_error=(row["export_last_error"] if "export_last_error" in keys else None),
+            exported_to_addresses=(json.loads(row["exported_to_addresses_json"]) if "exported_to_addresses_json" in keys and row["exported_to_addresses_json"] else None),
+            exported_subject=(row["exported_subject"] if "exported_subject" in keys else None),
+            exported_candidate_id=(row["exported_candidate_id"] if "exported_candidate_id" in keys else None),
+            exported_contact_id=(row["exported_contact_id"] if "exported_contact_id" in keys else None),
+            external_sent_status=(row["external_sent_status"] if "external_sent_status" in keys and row["external_sent_status"] else "not_applicable"),
+            reconciled_sent_message_id=(row["reconciled_sent_message_id"] if "reconciled_sent_message_id" in keys else None),
+            reconciled_sent_at_utc=(row["reconciled_sent_at_utc"] if "reconciled_sent_at_utc" in keys else None),
+            reconciled_outreach_log_id=(row["reconciled_outreach_log_id"] if "reconciled_outreach_log_id" in keys else None),
             created_by=row["created_by"],
             updated_by=row["updated_by"],
             version=row["version"],
@@ -2055,6 +2089,10 @@ class MailboxRepository:
                     exported_account_id = ?,
                     exported_rfc_message_id = ?,
                     exported_content_sha256 = ?,
+                    exported_to_addresses_json = ?,
+                    exported_subject = ?,
+                    exported_candidate_id = ?,
+                    exported_contact_id = ?,
                     export_last_error = NULL,
                     updated_by = ?,
                     updated_at = ?
@@ -2064,6 +2102,10 @@ class MailboxRepository:
                     account_id,
                     rfc_message_id,
                     content_sha256,
+                    existing["to_addresses_json"],
+                    existing["subject"],
+                    existing["candidate_id"],
+                    existing["contact_id"],
                     operator_username,
                     now_iso,
                     draft_id,
@@ -2093,12 +2135,14 @@ class MailboxRepository:
         """Finalizes a reserved draft export after IMAP inspection/APPEND."""
         now_iso = datetime.now(timezone.utc).isoformat()
         ownership = "REGISTER_IT_EXTERNAL" if preserve_external_ownership else "SALESAI_INTERNAL"
+        ext_sent_status = "exported" if export_status == "exported" and preserve_external_ownership else None
         with self._lock, self.get_connection() as conn:
             conn.execute(
                 """
                 UPDATE mailbox_drafts SET
                     delivery_ownership = ?,
                     export_status = ?,
+                    external_sent_status = COALESCE(?, external_sent_status),
                     exported_remote_folder = COALESCE(?, exported_remote_folder),
                     exported_imap_uid = COALESCE(?, exported_imap_uid),
                     exported_imap_uidvalidity = COALESCE(?, exported_imap_uidvalidity),
@@ -2112,6 +2156,7 @@ class MailboxRepository:
                 (
                     ownership,
                     export_status,
+                    ext_sent_status,
                     remote_folder,
                     imap_uid,
                     imap_uidvalidity,
@@ -2127,5 +2172,39 @@ class MailboxRepository:
             if not row:
                 raise ValueError(f"Draft '{draft_id}' not found.")
             return self._row_to_draft(row)
+
+    def update_external_sent_reconciliation(
+        self,
+        draft_id: str,
+        *,
+        external_sent_status: str,
+        reconciled_sent_message_id: Optional[str] = None,
+        reconciled_sent_at_utc: Optional[str] = None,
+        reconciled_outreach_log_id: Optional[str] = None,
+    ) -> Optional[MailboxDraftRecord]:
+        """Updates external Sent reconciliation state on an externally-owned draft without altering ownership or CRM."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock, self.get_connection() as conn:
+            conn.execute(
+                """
+                UPDATE mailbox_drafts SET
+                    external_sent_status = ?,
+                    reconciled_sent_message_id = COALESCE(?, reconciled_sent_message_id),
+                    reconciled_sent_at_utc = COALESCE(?, reconciled_sent_at_utc),
+                    reconciled_outreach_log_id = COALESCE(?, reconciled_outreach_log_id),
+                    updated_at = ?
+                WHERE draft_id = ?;
+                """,
+                (
+                    external_sent_status,
+                    reconciled_sent_message_id,
+                    reconciled_sent_at_utc,
+                    reconciled_outreach_log_id,
+                    now_iso,
+                    draft_id,
+                ),
+            )
+            row = conn.execute("SELECT * FROM mailbox_drafts WHERE draft_id = ? LIMIT 1;", (draft_id,)).fetchone()
+            return self._row_to_draft(row) if row else None
 
 

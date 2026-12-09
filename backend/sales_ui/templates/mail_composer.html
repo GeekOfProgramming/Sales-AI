@@ -333,12 +333,15 @@
   {% if draft_record %}
   {% set eff_ownership = draft_record.delivery_ownership or 'SALESAI_INTERNAL' %}
   {% set eff_export_status = draft_record.export_status or 'not_exported' %}
-  <div class="alert-box alert-info" id="register-it-export-status-card" style="background: rgba(15, 23, 42, 0.75); border: 1px solid {% if eff_export_status == 'exported' %}#10b981{% elif eff_export_status == 'export_uncertain' %}#f59e0b{% elif eff_export_status == 'export_failed' %}#ef4444{% else %}var(--border-color, #334155){% endif %}; color: #e2e8f0; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.75rem;">
-    <div style="font-size: 0.82rem; line-height: 1.5;">
-      <div style="font-weight: 700; font-size: 0.9rem; display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
-        <span>📤 Register.it Draft Handoff</span>
-        <span class="badge" id="composer-export-status-badge" style="font-family: monospace; font-size: 0.75rem; padding: 0.15rem 0.45rem; border-radius: 4px; background: rgba(148, 163, 184, 0.2);">{{ eff_export_status }}</span>
-        <span class="badge" id="composer-ownership-badge" style="font-family: monospace; font-size: 0.75rem; padding: 0.15rem 0.45rem; border-radius: 4px; background: {% if eff_ownership == 'REGISTER_IT_EXTERNAL' %}rgba(16, 185, 129, 0.2); color: #34d399;{% else %}rgba(148, 163, 184, 0.18); color: #cbd5e1;{% endif %}">{{ eff_ownership }}</span>
+  {% set eff_ext_sent = draft_record.external_sent_status or 'not_applicable' %}
+  <div class="alert-box alert-info" id="register-it-export-status-card" style="background: rgba(15, 23, 42, 0.75); border: 1px solid {% if eff_ext_sent == 'sent_confirmed' %}#10b981{% elif eff_ext_sent == 'reconciliation_required' or eff_export_status == 'export_uncertain' %}#f59e0b{% elif eff_export_status == 'exported' %}#0ea5e9{% elif eff_export_status == 'export_failed' %}#ef4444{% else %}var(--border-color, #334155){% endif %}; color: #e2e8f0; display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 0.75rem;">
+    <div style="font-size: 0.82rem; line-height: 1.5; flex: 1; min-width: 280px;">
+      <div style="font-weight: 700; font-size: 0.9rem; display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap;">
+        <span>📤 Register.it Draft Handoff &amp; Sent Reconciliation</span>
+        <span class="badge" id="composer-local-status-badge" style="font-family: monospace; font-size: 0.72rem; padding: 0.15rem 0.45rem; border-radius: 4px; background: rgba(148, 163, 184, 0.18);">local: {{ draft_record.draft_status }}</span>
+        <span class="badge" id="composer-export-status-badge" style="font-family: monospace; font-size: 0.72rem; padding: 0.15rem 0.45rem; border-radius: 4px; background: rgba(148, 163, 184, 0.2);">export: {{ eff_export_status }}</span>
+        <span class="badge" id="composer-ext-sent-badge" style="font-family: monospace; font-size: 0.72rem; padding: 0.15rem 0.45rem; border-radius: 4px; background: {% if eff_ext_sent == 'sent_confirmed' %}rgba(16, 185, 129, 0.2); color: #34d399;{% elif eff_ext_sent == 'reconciliation_required' %}rgba(245, 158, 11, 0.2); color: #fbbf24;{% else %}rgba(148, 163, 184, 0.18); color: #cbd5e1;{% endif %}">ext_sent: {{ eff_ext_sent }}</span>
+        <span class="badge" id="composer-ownership-badge" style="font-family: monospace; font-size: 0.72rem; padding: 0.15rem 0.45rem; border-radius: 4px; background: {% if eff_ownership == 'REGISTER_IT_EXTERNAL' %}rgba(16, 185, 129, 0.2); color: #34d399;{% else %}rgba(148, 163, 184, 0.18); color: #cbd5e1;{% endif %}">{{ eff_ownership }}</span>
       </div>
       <div style="margin-top: 0.25rem; color: #cbd5e1;">
         Mailbox: <strong>{{ draft_record.exported_account_id or selected_sender_email }}</strong>
@@ -346,6 +349,44 @@
         {% if draft_record.exported_version %} • Exported Version: <strong>v{{ draft_record.exported_version }}</strong>{% endif %}
         {% if draft_record.exported_at_utc %} • Exported At: <span>{{ draft_record.exported_at_utc[:19].replace('T', ' ') }} UTC</span>{% endif %}
       </div>
+      {% if eff_ownership == 'REGISTER_IT_EXTERNAL' %}
+      <div style="margin-top: 0.2rem; font-size: 0.78rem; color: #cbd5e1;">
+        <strong>CRM Projection:</strong>
+        {% if draft_record.reconciled_outreach_log_id %}
+          <span style="color: #34d399;">Synchronized (<code>{{ draft_record.reconciled_outreach_log_id }}</code>)</span>
+        {% elif eff_ext_sent == 'sent_confirmed' and draft_record.exported_candidate_id %}
+          <span style="color: #fbbf24;">Pending projection (run Sync Now)</span>
+        {% elif eff_ext_sent == 'sent_confirmed' %}
+          <span style="color: #94a3b8;">Standalone message (zero CRM mutations)</span>
+        {% else %}
+          <span style="color: #94a3b8;">Not sent-confirmed (export does not imply sending)</span>
+        {% endif %}
+        {% if draft_record.reconciled_sent_at_utc %} • Confirmed Sent: <strong>{{ draft_record.reconciled_sent_at_utc }}</strong>{% endif %}
+        {% if draft_record.reconciled_sent_message_id %} • Sent Msg: <code>{{ draft_record.reconciled_sent_message_id }}</code>{% endif %}
+      </div>
+      {% endif %}
+      {% if eff_ext_sent == 'reconciliation_required' %}
+      <div style="margin-top: 0.35rem; padding: 0.5rem 0.65rem; border-radius: 5px; background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.45); color: #fde68a;">
+        <strong>Review Required:</strong> Ambiguous or unverified Sent-folder match (e.g., rewritten Message-ID, missing frozen legacy identity, or recipient conflict). Select an actual synced Sent message to confirm or reject without releasing ownership:
+        <form method="POST" action="/sales/mail-operations/drafts/review-external-sent" style="margin-top: 0.4rem; display: flex; gap: 0.45rem; flex-wrap: wrap; align-items: center;">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="draft_id" value="{{ draft_record.draft_id }}">
+          <input type="hidden" name="return_to" value="compose">
+          <input type="hidden" name="confirmation" value="confirmed">
+          {% if external_review_candidates %}
+          <select name="sent_message_id" class="input-text" style="font-size: 0.76rem; padding: 0.25rem 0.4rem; max-width: 340px;">
+            {% for cand in external_review_candidates %}
+            <option value="{{ cand.message_id }}">{{ cand.date_utc[:19] }} | {{ cand.to_addresses|join(', ') }} | {{ cand.subject[:35] }} ({{ cand.rfc_message_id[:24] }})</option>
+            {% endfor %}
+          </select>
+          <button type="submit" name="decision" value="confirm" class="btn btn-primary btn-sm" style="font-size: 0.74rem; padding: 0.25rem 0.55rem;" onclick="return confirm('Confirm this synced Sent message as sent for draft {{ draft_record.draft_id }}?');">✓ Confirm Sent Match</button>
+          {% else %}
+          <span style="font-size: 0.74rem; color: #cbd5e1;">No synced Sent candidate found yet; run Sync Now first.</span>
+          {% endif %}
+          <button type="submit" name="decision" value="reject" class="btn btn-secondary btn-sm" style="font-size: 0.74rem; padding: 0.25rem 0.55rem; color: #fca5a5;" onclick="return confirm('Reject proposed match? Ownership and duplicate-outreach guards remain intact.');">✕ Reject Match</button>
+        </form>
+      </div>
+      {% endif %}
       {% if eff_ownership == 'REGISTER_IT_EXTERNAL' %}
       <div style="font-size: 0.76rem; color: #86efac; margin-top: 0.2rem;">
         Externally managed draft: internal Sales-AI scheduling is disabled. Edited local versions are never silently re-exported or overwritten remotely.

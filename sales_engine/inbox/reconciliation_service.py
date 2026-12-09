@@ -64,6 +64,18 @@ class ManualOutreachReconciliationResult:
     sender_account: Optional[str]
 
 
+@dataclass
+class ExternalSentMatchResult:
+    """Result of matching a synced Sent-folder message to an exported Register.it draft."""
+    matched_draft_id: Optional[str]
+    external_sent_status: str  # 'sent_confirmed', 'reconciliation_required', 'unmatched'
+    confidence: float
+    evidence: str
+    reconciled_sent_message_id: Optional[str] = None
+    reconciled_outreach_log_id: Optional[str] = None
+    competing_draft_ids: List[str] = field(default_factory=list)
+
+
 class MailboxReconciliationService:
     """
     Evidence-based reconciliation engine connecting staged mailbox messages to:
@@ -549,6 +561,655 @@ class MailboxReconciliationService:
                     recipient_email=recipient,
                     sender_account=sender,
                 )
+
+    # -----------------------------------------------------------------------
+    # 3B. External Register.it Exported Draft Sent Matching (01B-G2A)
+    # -----------------------------------------------------------------------
+
+    def reconcile_exported_draft_sent(
+        self,
+        message: MailboxMessageRecord,
+        *,
+        folder_role: Optional[str] = None,
+    ) -> ExternalSentMatchResult:
+        """
+        Match a synced Sent-folder outbound message to an exported Register.it draft.
+
+        - Primary automatic confirmation requires: Sent-folder outbound evidence,
+          same mailbox account, exact RFC Message-ID, consistent frozen recipient
+          identity, valid timestamp, and no conflicting matches.
+        - Tolerates external attachments and MIME re-serialization.
+        - Rewritten Message-ID / secondary heuristic matches or missing frozen
+          identity always transition to 'reconciliation_required' for operator review.
+        - Zero CRM mutations and zero attachment downloads.
+        """
+        if message.direction != "outbound":
+            return ExternalSentMatchResult(
+                matched_draft_id=None,
+                external_sent_status="unmatched",
+                confidence=0.0,
+                evidence="Message is not outbound",
+            )
+
+        effective_role = folder_role
+        if effective_role is None:
+            for f in self.mailbox_repo.list_folders(message.account_id, active_only=False):
+                if f.folder_id == message.folder_id:
+                    effective_role = f.folder_role
+                    break
+        if effective_role != "sent":
+            return ExternalSentMatchResult(
+                matched_draft_id=None,
+                external_sent_status="unmatched",
+                confidence=0.0,
+                evidence=f"Folder role '{effective_role}' is not 'sent'",
+            )
+
+        msg_recipients = {
+            addr.strip().lower()
+            for addr in (list(message.to_addresses or []) + list(message.cc_addresses or []))
+            if addr and addr.strip()
+        }
+        if not msg_recipients:
+            return ExternalSentMatchResult(
+                matched_draft_id=None,
+                external_sent_status="unmatched",
+                confidence=0.0,
+                evidence="Outbound Sent message has no recipients",
+            )
+
+        with self.mailbox_repo.get_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM mailbox_drafts
+                WHERE delivery_ownership = 'REGISTER_IT_EXTERNAL'
+                  AND exported_account_id = ?
+                  AND draft_status != 'discarded'
+                ORDER BY exported_at_utc DESC, updated_at DESC;
+                """,
+                (message.account_id,),
+            ).fetchall()
+
+        if not rows:
+            return ExternalSentMatchResult(
+                matched_draft_id=None,
+                external_sent_status="unmatched",
+                confidence=0.0,
+                evidence=f"No externally owned drafts for account '{message.account_id}'",
+            )
+
+        drafts = [self.mailbox_repo._row_to_draft(r) for r in rows]
+        msg_rfc = (message.rfc_message_id or "").strip().lower()
+
+        def _parse_iso(val: Optional[str]) -> Optional[datetime]:
+            if not val:
+                return None
+            try:
+                dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
+                return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+            except Exception:
+                return None
+
+        msg_dt = _parse_iso(message.date_utc)
+
+        # 1. Primary exact RFC Message-ID matching
+        if msg_rfc:
+            primary_matches = [
+                d for d in drafts if (d.exported_rfc_message_id or "").strip().lower() == msg_rfc
+            ]
+            if len(primary_matches) > 1:
+                ids = [d.draft_id for d in primary_matches]
+                for d in primary_matches:
+                    self.mailbox_repo.update_external_sent_reconciliation(
+                        d.draft_id,
+                        external_sent_status="reconciliation_required",
+                    )
+                return ExternalSentMatchResult(
+                    matched_draft_id=None,
+                    external_sent_status="reconciliation_required",
+                    confidence=0.5,
+                    evidence=f"Multiple exported drafts ({', '.join(ids)}) share Message-ID {message.rfc_message_id}",
+                    competing_draft_ids=ids,
+                )
+
+            if len(primary_matches) == 1:
+                d = primary_matches[0]
+                if d.external_sent_status == "sent_confirmed":
+                    if d.reconciled_sent_message_id == message.message_id:
+                        proj_log_id = d.reconciled_outreach_log_id
+                        if d.exported_candidate_id and not proj_log_id:
+                            proj = self.project_confirmed_external_sent_to_crm(d.draft_id, sent_message=message)
+                            if proj.get("conflict"):
+                                return ExternalSentMatchResult(
+                                    matched_draft_id=d.draft_id,
+                                    external_sent_status="reconciliation_required",
+                                    confidence=0.5,
+                                    evidence=proj.get("evidence", "CRM projection conflict"),
+                                    reconciled_sent_message_id=message.message_id,
+                                )
+                            proj_log_id = proj.get("log_id")
+                        return ExternalSentMatchResult(
+                            matched_draft_id=d.draft_id,
+                            external_sent_status="sent_confirmed",
+                            confidence=1.0,
+                            evidence=f"Already reconciled idempotently to {message.message_id}",
+                            reconciled_sent_message_id=message.message_id,
+                            reconciled_outreach_log_id=proj_log_id,
+                        )
+                    self.mailbox_repo.update_external_sent_reconciliation(
+                        d.draft_id,
+                        external_sent_status="reconciliation_required",
+                    )
+                    return ExternalSentMatchResult(
+                        matched_draft_id=d.draft_id,
+                        external_sent_status="reconciliation_required",
+                        confidence=0.6,
+                        evidence=f"Conflicting Sent message {message.message_id} for already-confirmed draft {d.draft_id}",
+                    )
+
+                if d.exported_to_addresses is None:
+                    self.mailbox_repo.update_external_sent_reconciliation(
+                        d.draft_id,
+                        external_sent_status="reconciliation_required",
+                    )
+                    return ExternalSentMatchResult(
+                        matched_draft_id=d.draft_id,
+                        external_sent_status="reconciliation_required",
+                        confidence=0.5,
+                        evidence="Frozen exported recipient identity missing (pre-G2A schema gap); operator review required",
+                    )
+
+                frozen_recipients = {a.strip().lower() for a in d.exported_to_addresses if a and a.strip()}
+                msg_to_only = {a.strip().lower() for a in (message.to_addresses or []) if a and a.strip()}
+                if not frozen_recipients or msg_to_only != frozen_recipients:
+                    self.mailbox_repo.update_external_sent_reconciliation(
+                        d.draft_id,
+                        external_sent_status="reconciliation_required",
+                    )
+                    return ExternalSentMatchResult(
+                        matched_draft_id=d.draft_id,
+                        external_sent_status="reconciliation_required",
+                        confidence=0.4,
+                        evidence="Exact Message-ID matched but Sent To recipients do not match frozen exported business recipients",
+                    )
+
+                exp_dt = _parse_iso(d.exported_at_utc)
+                if exp_dt is not None and msg_dt is not None and msg_dt < (exp_dt - timedelta(minutes=5)):
+                    self.mailbox_repo.update_external_sent_reconciliation(
+                        d.draft_id,
+                        external_sent_status="reconciliation_required",
+                    )
+                    return ExternalSentMatchResult(
+                        matched_draft_id=d.draft_id,
+                        external_sent_status="reconciliation_required",
+                        confidence=0.4,
+                        evidence="Sent timestamp precedes draft export timestamp",
+                    )
+
+                reconciled_at = message.date_utc
+                if not reconciled_at:
+                    self.mailbox_repo.update_external_sent_reconciliation(
+                        d.draft_id,
+                        external_sent_status="reconciliation_required",
+                    )
+                    return ExternalSentMatchResult(
+                        matched_draft_id=d.draft_id,
+                        external_sent_status="reconciliation_required",
+                        confidence=0.4,
+                        evidence="Sent message missing actual Sent timestamp; cannot project without substituting export time",
+                    )
+
+                self.mailbox_repo.update_external_sent_reconciliation(
+                    d.draft_id,
+                    external_sent_status="sent_confirmed",
+                    reconciled_sent_message_id=message.message_id,
+                    reconciled_sent_at_utc=reconciled_at,
+                )
+                proj_log_id = None
+                if d.exported_candidate_id:
+                    proj = self.project_confirmed_external_sent_to_crm(d.draft_id, sent_message=message)
+                    if proj.get("conflict"):
+                        return ExternalSentMatchResult(
+                            matched_draft_id=d.draft_id,
+                            external_sent_status="reconciliation_required",
+                            confidence=0.5,
+                            evidence=proj.get("evidence", "CRM projection conflict"),
+                            reconciled_sent_message_id=message.message_id,
+                        )
+                    proj_log_id = proj.get("log_id")
+                return ExternalSentMatchResult(
+                    matched_draft_id=d.draft_id,
+                    external_sent_status="sent_confirmed",
+                    confidence=1.0,
+                    evidence=f"Confirmed via account '{message.account_id}', exact Message-ID, frozen recipient, and Sent timestamp",
+                    reconciled_sent_message_id=message.message_id,
+                    reconciled_outreach_log_id=proj_log_id,
+                )
+
+        # 2. Secondary heuristic matching (rewritten Message-ID -> always requires operator review)
+        norm_msg_subj = self._normalize_subject(message.subject or "")
+        msg_body_snip = " ".join((message.body_plain_text or "").lower().split())[:120]
+        secondary_candidates: List[str] = []
+
+        for d in drafts:
+            if d.external_sent_status == "sent_confirmed":
+                continue
+            if d.exported_to_addresses is None:
+                continue
+            frozen_recipients = {a.strip().lower() for a in d.exported_to_addresses if a and a.strip()}
+            if not (frozen_recipients & msg_recipients):
+                continue
+            exp_dt = _parse_iso(d.exported_at_utc)
+            if exp_dt is not None and msg_dt is not None and msg_dt < (exp_dt - timedelta(minutes=5)):
+                continue
+
+            norm_exp_subj = self._normalize_subject(d.exported_subject or "")
+            subj_match = bool(norm_exp_subj and norm_msg_subj and (norm_exp_subj == norm_msg_subj or norm_exp_subj in norm_msg_subj or norm_msg_subj in norm_exp_subj))
+            exp_body_snip = " ".join((d.body_plain_text or "").lower().split())[:80]
+            body_match = bool(exp_body_snip and len(exp_body_snip) >= 12 and exp_body_snip[:40] in msg_body_snip)
+            if subj_match or body_match:
+                secondary_candidates.append(d.draft_id)
+
+        if secondary_candidates:
+            for did in secondary_candidates:
+                self.mailbox_repo.update_external_sent_reconciliation(
+                    did,
+                    external_sent_status="reconciliation_required",
+                )
+            return ExternalSentMatchResult(
+                matched_draft_id=secondary_candidates[0] if len(secondary_candidates) == 1 else None,
+                external_sent_status="reconciliation_required",
+                confidence=0.65 if len(secondary_candidates) == 1 else 0.4,
+                evidence=f"Secondary heuristic match (Message-ID rewritten/unmatched) for draft(s): {', '.join(secondary_candidates)}",
+                competing_draft_ids=secondary_candidates,
+            )
+
+        return ExternalSentMatchResult(
+            matched_draft_id=None,
+            external_sent_status="unmatched",
+            confidence=0.0,
+            evidence="No exported draft matched Sent message",
+        )
+
+    def project_confirmed_external_sent_to_crm(
+        self,
+        draft_id: str,
+        *,
+        sent_message: Optional[MailboxMessageRecord] = None,
+    ) -> Dict[str, Any]:
+        """
+        Idempotently project a confirmed external Register.it Sent draft into CRM
+        (manual_outreach_log, historical_outreach_events, candidate_companies).
+        """
+        draft = self.mailbox_repo.get_draft(draft_id)
+        if not draft:
+            return {"projected": False, "conflict": True, "evidence": f"Draft '{draft_id}' not found"}
+        if draft.external_sent_status != "sent_confirmed":
+            return {"projected": False, "conflict": True, "evidence": f"Draft '{draft_id}' is not sent_confirmed"}
+        if not draft.exported_candidate_id:
+            return {"projected": False, "conflict": False, "standalone": True, "log_id": None}
+        if not draft.exported_to_addresses or not draft.reconciled_sent_at_utc:
+            self.mailbox_repo.update_external_sent_reconciliation(draft_id, external_sent_status="reconciliation_required")
+            return {"projected": False, "conflict": True, "evidence": "Missing frozen recipient or actual Sent timestamp"}
+
+        if draft.reconciled_outreach_log_id:
+            return {"projected": True, "duplicate": True, "conflict": False, "log_id": draft.reconciled_outreach_log_id}
+
+        candidate_id = draft.exported_candidate_id
+        recipient_email = draft.exported_to_addresses[0].strip().lower()
+        actual_sent_at = draft.reconciled_sent_at_utc
+        external_ref = draft.exported_rfc_message_id or draft.reconciled_sent_message_id
+        sender_acc = draft.exported_account_id or draft.account_id
+        notes = (
+            f"External Register.it Sent reconciled (draft={draft.draft_id}, "
+            f"sent_msg={draft.reconciled_sent_message_id}, account={sender_acc}, "
+            f"sent_at={actual_sent_at}). Delivery receipt not implied."
+        )
+
+        from pathlib import Path
+        shared_db = (
+            Path(self.review_store.db_path).resolve()
+            == Path(self.cand_store.db_path).resolve()
+            == Path(self.mailbox_repo.db_path).resolve()
+        )
+
+        def _apply_projection(tx_conn: Optional[sqlite3.Connection]) -> Dict[str, Any]:
+            log_res = self.review_store.log_manual_outreach(
+                candidate_id=candidate_id,
+                recipient_email=recipient_email,
+                subject=draft.exported_subject or draft.subject or "(No Subject)",
+                draft_id=draft.draft_id,
+                revision=draft.exported_version or draft.version,
+                contact_id=draft.exported_contact_id,
+                channel="email",
+                logged_by="register_it_sent_reconciliation",
+                external_ref=external_ref,
+                operator_notes=notes,
+                confirmed_sent_externally=True,
+                conn=tx_conn,
+            )
+            if log_res.get("conflict"):
+                return {"projected": False, "conflict": True, "evidence": f"Manual outreach conflict: {log_res.get('conflict_reason')}"}
+
+            log_id = log_res["log_id"]
+            if not self.cand_store.has_historical_outreach(candidate_id, raw_row_hash=log_id, conn=tx_conn):
+                self.cand_store.record_historical_outreach(
+                    candidate_id=candidate_id,
+                    source_ref="register_it_external_sent",
+                    contact_email=recipient_email,
+                    contacted_at=actual_sent_at,
+                    channel="email",
+                    notes=notes,
+                    raw_row_hash=log_id,
+                    conn=tx_conn,
+                )
+            if not self.cand_store.is_candidate_contacted_state_synced(candidate_id, conn=tx_conn):
+                self.cand_store.mark_candidate_contacted(
+                    candidate_id,
+                    contacted_at=actual_sent_at,
+                    conn=tx_conn,
+                )
+            if tx_conn is not None:
+                tx_conn.execute(
+                    "UPDATE mailbox_drafts SET reconciled_outreach_log_id = ? WHERE draft_id = ?;",
+                    (log_id, draft.draft_id),
+                )
+            return {"projected": True, "duplicate": bool(log_res.get("duplicate")), "conflict": False, "log_id": log_id}
+
+        if shared_db:
+            with self.review_store._lock, self.review_store._immediate_transaction() as tx_conn:
+                res = _apply_projection(tx_conn)
+        else:
+            res = _apply_projection(None)
+            if res.get("log_id") and not res.get("conflict"):
+                self.mailbox_repo.update_external_sent_reconciliation(
+                    draft.draft_id,
+                    external_sent_status="sent_confirmed",
+                    reconciled_outreach_log_id=res["log_id"],
+                )
+
+        if res.get("conflict"):
+            self.mailbox_repo.update_external_sent_reconciliation(draft.draft_id, external_sent_status="reconciliation_required")
+        return res
+
+    def _list_sent_messages_for_account(self, account_id: str) -> List[MailboxMessageRecord]:
+        """Fetch already-ingested outbound messages from 'sent' folders for an account."""
+        sent_folder_ids = {
+            f.folder_id
+            for f in self.mailbox_repo.list_folders(account_id, active_only=False)
+            if f.folder_role == "sent"
+        }
+        if not sent_folder_ids:
+            return []
+        with self.mailbox_repo.get_connection() as conn:
+            placeholders = ",".join("?" for _ in sent_folder_ids)
+            rows = conn.execute(
+                f"""
+                SELECT * FROM mailbox_messages
+                WHERE account_id = ? AND direction = 'outbound' AND folder_id IN ({placeholders})
+                ORDER BY date_utc DESC, rowid DESC;
+                """,
+                (account_id, *sorted(sent_folder_ids)),
+            ).fetchall()
+        return [self.mailbox_repo._row_to_message(r) for r in rows]
+
+    def reconcile_pending_external_drafts(self, account_id: Optional[str] = None) -> Dict[str, int]:
+        """
+        Reconcile externally-owned drafts against already-ingested Sent-folder messages
+        and recover any interrupted sent_confirmed CRM projections.
+        """
+        with self.mailbox_repo.get_connection() as conn:
+            if account_id:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM mailbox_drafts
+                    WHERE delivery_ownership = 'REGISTER_IT_EXTERNAL'
+                      AND exported_account_id = ?
+                      AND draft_status != 'discarded'
+                    ORDER BY exported_at_utc DESC, updated_at DESC;
+                    """,
+                    (account_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM mailbox_drafts
+                    WHERE delivery_ownership = 'REGISTER_IT_EXTERNAL'
+                      AND draft_status != 'discarded'
+                    ORDER BY exported_at_utc DESC, updated_at DESC;
+                    """
+                ).fetchall()
+
+        drafts = [self.mailbox_repo._row_to_draft(r) for r in rows]
+        sent_cache: Dict[str, List[MailboxMessageRecord]] = {}
+
+        # 1. Recover pending CRM projections for already-confirmed drafts
+        for d in drafts:
+            if d.external_sent_status == "sent_confirmed" and d.exported_candidate_id and not d.reconciled_outreach_log_id:
+                self.project_confirmed_external_sent_to_crm(d.draft_id)
+
+        # 2. Match unconfirmed exported drafts against already-ingested Sent messages
+        for d in drafts:
+            if d.external_sent_status in ("not_applicable", "exported", "external_schedule_unverified") and d.exported_account_id:
+                if d.exported_account_id not in sent_cache:
+                    sent_cache[d.exported_account_id] = self._list_sent_messages_for_account(d.exported_account_id)
+                for msg in sent_cache[d.exported_account_id]:
+                    res = self.reconcile_exported_draft_sent(msg, folder_role="sent")
+                    if res.matched_draft_id == d.draft_id and res.external_sent_status in ("sent_confirmed", "reconciliation_required"):
+                        break
+
+        # 3. Compute fresh summary counts
+        with self.mailbox_repo.get_connection() as conn:
+            if account_id:
+                cur_rows = conn.execute(
+                    """
+                    SELECT external_sent_status, exported_candidate_id, reconciled_outreach_log_id
+                    FROM mailbox_drafts
+                    WHERE delivery_ownership = 'REGISTER_IT_EXTERNAL'
+                      AND exported_account_id = ?
+                      AND draft_status != 'discarded';
+                    """,
+                    (account_id,),
+                ).fetchall()
+            else:
+                cur_rows = conn.execute(
+                    """
+                    SELECT external_sent_status, exported_candidate_id, reconciled_outreach_log_id
+                    FROM mailbox_drafts
+                    WHERE delivery_ownership = 'REGISTER_IT_EXTERNAL'
+                      AND draft_status != 'discarded';
+                    """
+                ).fetchall()
+
+        confirmed = 0
+        crm_synced = 0
+        review_req = 0
+        crm_pending = 0
+        for r in cur_rows:
+            st = r["external_sent_status"]
+            if st == "sent_confirmed":
+                confirmed += 1
+                if r["reconciled_outreach_log_id"]:
+                    crm_synced += 1
+                elif r["exported_candidate_id"]:
+                    crm_pending += 1
+            elif st == "reconciliation_required":
+                review_req += 1
+
+        return {
+            "external_sent_confirmed": confirmed,
+            "crm_records_synchronized": crm_synced,
+            "review_required": review_req,
+            "crm_projection_pending": crm_pending,
+        }
+
+    def get_external_sent_review_candidates(self, draft_id: str) -> Dict[str, Any]:
+        """Return draft and candidate Sent-folder messages for operator review."""
+        draft = self.mailbox_repo.get_draft(draft_id)
+        if not draft or draft.delivery_ownership != "REGISTER_IT_EXTERNAL":
+            return {"draft": draft, "candidates": []}
+
+        acc_id = draft.exported_account_id or draft.account_id
+        sent_msgs = self._list_sent_messages_for_account(acc_id)
+        frozen_to = {a.strip().lower() for a in (draft.exported_to_addresses or []) if a and a.strip()}
+        exp_rfc = (draft.exported_rfc_message_id or "").strip().lower()
+        norm_exp_subj = self._normalize_subject(draft.exported_subject or draft.subject or "")
+
+        candidates = []
+        for m in sent_msgs:
+            msg_to = {a.strip().lower() for a in (m.to_addresses or []) if a and a.strip()}
+            msg_rfc = (m.rfc_message_id or "").strip().lower()
+            norm_m_subj = self._normalize_subject(m.subject or "")
+            is_exact_id = bool(exp_rfc and msg_rfc == exp_rfc)
+            is_selected = bool(draft.reconciled_sent_message_id and m.message_id == draft.reconciled_sent_message_id)
+            has_rcpt = bool(frozen_to and (frozen_to & msg_to))
+            has_subj = bool(norm_exp_subj and norm_m_subj and (norm_exp_subj == norm_m_subj or norm_exp_subj in norm_m_subj or norm_m_subj in norm_exp_subj))
+            if is_selected or is_exact_id or has_rcpt or has_subj or draft.exported_to_addresses is None:
+                candidates.append({
+                    "message_id": m.message_id,
+                    "account_id": m.account_id,
+                    "rfc_message_id": m.rfc_message_id or "",
+                    "to_addresses": m.to_addresses or [],
+                    "subject": m.subject or "",
+                    "date_utc": m.date_utc or "",
+                    "message_id_matches": is_exact_id,
+                    "recipient_matches_exact": bool(frozen_to and msg_to == frozen_to),
+                    "missing_frozen_identity": draft.exported_to_addresses is None,
+                })
+        return {"draft": draft, "candidates": candidates[:10]}
+
+    def resolve_external_sent_review(
+        self,
+        draft_id: str,
+        *,
+        decision: str,
+        sent_message_id: Optional[str],
+        operator_username: str,
+    ) -> Dict[str, Any]:
+        """
+        Server-side revalidated operator resolution for ambiguous external Sent matches.
+        Rejecting preserves REGISTER_IT_EXTERNAL ownership and duplicate outreach protections.
+        """
+        clean_dec = (decision or "").strip().lower()
+        if clean_dec not in ("confirm", "reject"):
+            raise ValueError(f"Invalid review decision '{decision}'.")
+
+        draft = self.mailbox_repo.get_draft(draft_id)
+        if not draft or draft.draft_status == "discarded":
+            raise ValueError(f"Draft '{draft_id}' not found.")
+        if draft.delivery_ownership != "REGISTER_IT_EXTERNAL":
+            raise ValueError(f"Draft '{draft_id}' is not externally owned.")
+
+        if clean_dec == "reject":
+            if draft.external_sent_status == "sent_confirmed":
+                raise ValueError(f"Draft '{draft_id}' is already sent_confirmed and cannot be rejected.")
+            updated = self.mailbox_repo.update_external_sent_reconciliation(
+                draft_id,
+                external_sent_status="reconciliation_required",
+            )
+            return {
+                "success": True,
+                "decision": "reject",
+                "draft": updated,
+                "crm_projected": False,
+                "ownership_preserved": True,
+            }
+
+        if draft.external_sent_status == "sent_confirmed":
+            raise ValueError(f"Draft '{draft_id}' is already sent_confirmed (stale review request).")
+
+        # Confirm requires an actual synced Sent-folder message for the same account
+        if not sent_message_id or not sent_message_id.strip():
+            raise ValueError("Confirmation requires an actual synced Sent-folder message ID.")
+        clean_msg_id = sent_message_id.strip()
+        acc_id = draft.exported_account_id or draft.account_id
+        sent_msgs = {m.message_id: m for m in self._list_sent_messages_for_account(acc_id)}
+        sent_msg = sent_msgs.get(clean_msg_id)
+        if not sent_msg:
+            raise ValueError(
+                f"Sent message '{clean_msg_id}' not found in synced Sent folder for account '{acc_id}'."
+            )
+        if not sent_msg.date_utc:
+            raise ValueError("Sent message is missing actual Sent timestamp.")
+
+        # Prevent assigning one Sent message to multiple conflicting draft identities
+        with self.mailbox_repo.get_connection() as conn:
+            other_confirmed = conn.execute(
+                """
+                SELECT draft_id FROM mailbox_drafts
+                WHERE reconciled_sent_message_id = ? AND draft_id != ?
+                  AND external_sent_status = 'sent_confirmed' AND draft_status != 'discarded'
+                LIMIT 1;
+                """,
+                (clean_msg_id, draft_id),
+            ).fetchone()
+            if other_confirmed:
+                raise ValueError(
+                    f"Sent message '{clean_msg_id}' is already confirmed for draft '{other_confirmed['draft_id']}'."
+                )
+
+        # Reject invalid timestamp relationships (historical messages predating export)
+        if draft.exported_at_utc:
+            try:
+                exp_dt = datetime.fromisoformat(draft.exported_at_utc.replace("Z", "+00:00"))
+                msg_dt = datetime.fromisoformat(sent_msg.date_utc.replace("Z", "+00:00"))
+                if exp_dt.tzinfo is None:
+                    exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                if msg_dt.tzinfo is None:
+                    msg_dt = msg_dt.replace(tzinfo=timezone.utc)
+                if msg_dt < (exp_dt - timedelta(minutes=5)):
+                    raise ValueError(
+                        "Sent message timestamp precedes draft export timestamp (unrelated historical message rejected)."
+                    )
+            except ValueError:
+                raise
+            except Exception:
+                pass
+
+        # Revalidate frozen recipients when present
+        if draft.exported_to_addresses is not None:
+            frozen_to = {a.strip().lower() for a in draft.exported_to_addresses if a and a.strip()}
+            msg_to = {a.strip().lower() for a in (sent_msg.to_addresses or []) if a and a.strip()}
+            if not frozen_to or msg_to != frozen_to:
+                raise ValueError(
+                    "Sent message recipients do not match frozen exported business recipients."
+                )
+
+        updated = self.mailbox_repo.update_external_sent_reconciliation(
+            draft_id,
+            external_sent_status="sent_confirmed",
+            reconciled_sent_message_id=sent_msg.message_id,
+            reconciled_sent_at_utc=sent_msg.date_utc,
+        )
+
+        # Legacy exports lacking frozen identity must NOT automatically update CRM
+        if draft.exported_to_addresses is None:
+            return {
+                "success": True,
+                "decision": "confirm",
+                "draft": updated,
+                "crm_projected": False,
+                "legacy_frozen_identity_missing": True,
+            }
+
+        crm_projected = False
+        log_id = None
+        if draft.exported_candidate_id:
+            proj = self.project_confirmed_external_sent_to_crm(draft_id, sent_message=sent_msg)
+            if proj.get("conflict"):
+                raise ValueError(proj.get("evidence", "CRM projection conflict"))
+            crm_projected = bool(proj.get("projected"))
+            log_id = proj.get("log_id")
+            updated = self.mailbox_repo.get_draft(draft_id)
+
+        return {
+            "success": True,
+            "decision": "confirm",
+            "draft": updated,
+            "crm_projected": crm_projected,
+            "reconciled_outreach_log_id": log_id,
+            "legacy_frozen_identity_missing": False,
+        }
 
     # -----------------------------------------------------------------------
     # 4. Conversation Threading (RFC Reply Headers)

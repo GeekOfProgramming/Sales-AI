@@ -135,6 +135,14 @@ class MailboxSyncOrchestrator:
             if folder_res.get("error"):
                 results["errors"].append(f"{folder.folder_name}: {folder_res['error']}")
 
+        if auto_reconcile and not dry_run:
+            try:
+                results["external_reconciliation"] = self.reconciliation_service.reconcile_pending_external_drafts(
+                    account_id=account.account_id
+                )
+            except Exception as e:
+                logger.error(f"External draft reconciliation summary error for {account.account_id}: {e}")
+
         results["completed_at"] = datetime.now(timezone.utc).isoformat()
         return results
 
@@ -318,6 +326,10 @@ class MailboxSyncOrchestrator:
                             if m.direction == "outbound":
                                 self.reconciliation_service.reconcile_historical_sent(m)
                                 self.reconciliation_service.reconcile_manual_outreach(m)
+                                if folder.folder_role == "sent":
+                                    self.reconciliation_service.reconcile_exported_draft_sent(
+                                        m, folder_role=folder.folder_role
+                                    )
                             # 3. Thread linkage
                             self.reconciliation_service.link_thread_proposals(m)
                         except Exception as e:

@@ -11057,6 +11057,12 @@ async def mail_operations_sync_now_action(
         "folders_processed": result.get("folders_processed", 0),
         "messages_ingested": result.get("messages_ingested", 0),
         "messages_deferred": result.get("messages_deferred", 0),
+        "external_reconciliation": result.get("external_reconciliation", {
+            "external_sent_confirmed": 0,
+            "crm_records_synchronized": 0,
+            "review_required": 0,
+            "crm_projection_pending": 0,
+        }),
         "errors_count": len(result.get("errors", [])),
         "errors": result.get("errors", []),
         "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -11213,6 +11219,13 @@ async def compose_email_view(
     user_body_content = strip_signature(body_plain_field) if body_plain_field else ""
     user_html_content = strip_signature_html(body_html_field) if body_html_field else ""
 
+    external_review_candidates = []
+    if draft_record and draft_record.external_sent_status == "reconciliation_required":
+        from sales_engine.inbox.reconciliation_service import MailboxReconciliationService
+        external_review_candidates = MailboxReconciliationService(mailbox_repo=repo).get_external_sent_review_candidates(
+            draft_record.draft_id
+        ).get("candidates", [])
+
     return render_console_template(
         request=request,
         name="mail_composer.html",
@@ -11239,6 +11252,7 @@ async def compose_email_view(
             "candidate_contacts": candidate_contacts,
             "version": version_field,
             "draft_export_enabled": _is_draft_export_enabled(),
+            "external_review_candidates": external_review_candidates,
         },
     )
 
@@ -11496,10 +11510,17 @@ async def drafts_list_view(
     # Attach queued outbound job details if available (read-only; does not mutate schema)
     queue_store = mail_ops["queue_store"]
     job_map = {}
+    external_review_map = {}
+    reconcil_svc = None
     for d in raw_drafts:
         j = queue_store.get_job_by_draft_id(d.draft_id)
         if j:
             job_map[d.draft_id] = j
+        if getattr(d, "external_sent_status", None) == "reconciliation_required":
+            if reconcil_svc is None:
+                from sales_engine.inbox.reconciliation_service import MailboxReconciliationService
+                reconcil_svc = MailboxReconciliationService(mailbox_repo=repo)
+            external_review_map[d.draft_id] = reconcil_svc.get_external_sent_review_candidates(d.draft_id).get("candidates", [])
 
     return render_console_template(
         request=request,
@@ -11517,8 +11538,72 @@ async def drafts_list_view(
             "total_pages": total_pages,
             "limit": limit,
             "draft_export_enabled": _is_draft_export_enabled(),
+            "external_review_map": external_review_map,
         },
     )
+
+
+@router.post("/mail-operations/drafts/review-external-sent", response_class=RedirectResponse)
+async def review_external_sent_action(
+    request: Request,
+    draft_id: str = Form(...),
+    decision: str = Form(...),
+    sent_message_id: Optional[str] = Form(None),
+    confirmation: Optional[str] = Form(None),
+    return_to: str = Form("drafts"),
+    csrf: None = Depends(validate_csrf),
+    user: OperatorUser = Depends(require_authenticated_operator),
+):
+    """
+    Operator resolution endpoint for ambiguous external Register.it Sent matches.
+    Requires authentication, CSRF, explicit confirmation, and server-side Sent evidence revalidation.
+    """
+    accept_header = request.headers.get("accept", "")
+    wants_json = "application/json" in accept_header
+
+    if not confirmation or confirmation.strip().lower() not in ("yes", "1", "true", "confirmed"):
+        raise HTTPException(
+            status_code=400,
+            detail="Explicit operator confirmation is required to resolve external Sent review.",
+        )
+
+    mail_ops = _get_mail_ops_services()
+    repo = mail_ops["repo"]
+
+    from sales_engine.inbox.reconciliation_service import MailboxReconciliationService
+    svc = MailboxReconciliationService(mailbox_repo=repo)
+    clean_draft_id = draft_id.strip()
+    try:
+        res = svc.resolve_external_sent_review(
+            clean_draft_id,
+            decision=decision,
+            sent_message_id=sent_message_id,
+            operator_username=user.username,
+        )
+    except ValueError as ve:
+        if wants_json:
+            raise HTTPException(status_code=400, detail=str(ve))
+        target = f"/sales/mail-operations/compose?draft_id={clean_draft_id}&export_error={quote_plus(str(ve))}" if return_to == "compose" else f"/sales/mail-operations/drafts?reconcile_error={quote_plus(str(ve))}"
+        return RedirectResponse(url=target, status_code=status.HTTP_303_SEE_OTHER)
+
+    updated = res["draft"]
+    if wants_json:
+        return JSONResponse({
+            "success": True,
+            "decision": res["decision"],
+            "draft_id": updated.draft_id,
+            "external_sent_status": updated.external_sent_status,
+            "delivery_ownership": updated.delivery_ownership,
+            "reconciled_sent_message_id": updated.reconciled_sent_message_id,
+            "reconciled_sent_at_utc": updated.reconciled_sent_at_utc,
+            "reconciled_outreach_log_id": updated.reconciled_outreach_log_id,
+            "crm_projected": res.get("crm_projected", False),
+            "legacy_frozen_identity_missing": res.get("legacy_frozen_identity_missing", False),
+        })
+
+    msg = f"External Sent review ({res['decision']}) recorded for {updated.draft_id}."
+    target = f"/sales/mail-operations/compose?draft_id={clean_draft_id}" if return_to == "compose" else f"/sales/mail-operations/drafts?reconcile_success={quote_plus(msg)}"
+    return RedirectResponse(url=target, status_code=status.HTTP_303_SEE_OTHER)
 
 
 def validate_and_convert_schedule_time(

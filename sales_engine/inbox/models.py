@@ -403,6 +403,14 @@ DraftExportStatus = Literal[
     "export_failed",
 ]
 
+ExternalSentStatus = Literal[
+    "not_applicable",
+    "exported",
+    "external_schedule_unverified",
+    "sent_confirmed",
+    "reconciliation_required",
+]
+
 
 class MailboxDraftRecord(BaseModel):
     """
@@ -444,6 +452,14 @@ class MailboxDraftRecord(BaseModel):
     exported_version: Optional[int] = None
     exported_content_sha256: Optional[str] = None
     export_last_error: Optional[str] = None
+    exported_to_addresses: Optional[List[str]] = None
+    exported_subject: Optional[str] = None
+    exported_candidate_id: Optional[str] = None
+    exported_contact_id: Optional[str] = None
+    external_sent_status: ExternalSentStatus = "not_applicable"
+    reconciled_sent_message_id: Optional[str] = None
+    reconciled_sent_at_utc: Optional[str] = None
+    reconciled_outreach_log_id: Optional[str] = None
     created_by: str
     updated_by: str
     version: int = 1
