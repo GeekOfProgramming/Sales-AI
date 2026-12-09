@@ -1678,6 +1678,90 @@ def get_europe_rome_now() -> datetime:
     return datetime.now(timezone(timedelta(hours=1)))
 
 
+def _draft_field(draft: Any, key: str, default: Any = None) -> Any:
+    if isinstance(draft, dict):
+        return draft.get(key, default)
+    return getattr(draft, key, default)
+
+
+def derive_mailbox_draft_outreach_state(drafts: Optional[Sequence[Any]]) -> Dict[str, Any]:
+    """
+    Derive unified outreach readiness state from Integrated Email Composer drafts (`mailbox_drafts`).
+    Precedence across multiple linked drafts:
+      1. sent_confirmed (external Sent reconciliation or draft_status=='sent')
+      2. external_export_review_required (export_uncertain / exporting / reconciliation_required; preserved even if discarded)
+      3. external_schedule_unverified (external_schedule_unverified; preserved even if discarded)
+      4. exported_to_register_it (REGISTER_IT_EXTERNAL / export_status=='exported'; discarding does NOT release external ownership)
+      5. draft_created (active non-discarded local Composer draft)
+      6. None (no active local draft and no external ownership; discarded local-only drafts return None)
+    """
+    if not drafts:
+        return {
+            "state": None,
+            "primary_draft": None,
+            "active_draft_id": None,
+            "active_draft_active": False,
+            "draft_status": None,
+            "delivery_ownership": None,
+            "export_status": None,
+            "external_sent_status": None,
+        }
+
+    best_by_rank: Optional[Tuple[int, Any, str]] = None
+    for d in drafts:
+        d_status = (_draft_field(d, "draft_status", "") or "").strip().lower()
+        ownership = (_draft_field(d, "delivery_ownership", "") or "").strip().upper()
+        exp_status = (_draft_field(d, "export_status", "") or "").strip().lower()
+        ext_sent = (_draft_field(d, "external_sent_status", "") or "").strip().lower()
+
+        rank = None
+        state = None
+        if ext_sent == "sent_confirmed" or d_status == "sent":
+            rank = 1
+            state = "sent_confirmed"
+        elif exp_status in ("export_uncertain", "exporting") or ext_sent == "reconciliation_required":
+            rank = 2
+            state = "external_export_review_required"
+        elif ext_sent == "external_schedule_unverified":
+            rank = 3
+            state = "external_schedule_unverified"
+        elif ownership == "REGISTER_IT_EXTERNAL" or exp_status == "exported" or ext_sent == "exported":
+            rank = 4
+            state = "exported_to_register_it"
+        elif d_status != "discarded":
+            rank = 5
+            state = "draft_created"
+
+        if rank is not None:
+            if best_by_rank is None or rank < best_by_rank[0]:
+                best_by_rank = (rank, d, state)
+
+    if best_by_rank is None:
+        return {
+            "state": None,
+            "primary_draft": None,
+            "active_draft_id": None,
+            "active_draft_active": False,
+            "draft_status": None,
+            "delivery_ownership": None,
+            "export_status": None,
+            "external_sent_status": None,
+        }
+
+    _, primary, state = best_by_rank
+    p_status = (_draft_field(primary, "draft_status", "") or "").strip().lower()
+    return {
+        "state": state,
+        "primary_draft": primary,
+        "active_draft_id": _draft_field(primary, "draft_id"),
+        "active_draft_active": p_status != "discarded",
+        "draft_status": p_status or None,
+        "delivery_ownership": (_draft_field(primary, "delivery_ownership", None) or None),
+        "export_status": (_draft_field(primary, "export_status", None) or None),
+        "external_sent_status": (_draft_field(primary, "external_sent_status", None) or None),
+    }
+
+
 def evaluate_candidate_readiness(
     cand: Any,
     cand_store: Any,
@@ -1691,6 +1775,7 @@ def evaluate_candidate_readiness(
     prefetched_suppressed_domains: Optional[Set[str]] = None,
     prefetched_suppressed_emails: Optional[Set[str]] = None,
     prefetched_field_reviews: Optional[Dict[str, Any]] = None,
+    prefetched_mailbox_drafts: Optional[List[Any]] = None,
     has_prefetched: bool = False,
 ) -> Dict[str, Any]:
     """
@@ -1771,6 +1856,33 @@ def evaluate_candidate_readiness(
                             is_contacted = True
             except Exception:
                 confirmation_read_error = True
+
+    # 2b. Authoritative Integrated Email Composer drafts (`mailbox_drafts`, read-only)
+    mailbox_drafts_list: List[Any] = []
+    if prefetched_mailbox_drafts is not None:
+        mailbox_drafts_list = list(prefetched_mailbox_drafts)
+    elif cid.strip() and cand_store is not None and callable(getattr(cand_store, "_get_connection", None)):
+        try:
+            with cand_store._get_connection() as _dconn:
+                has_mb_tbl = _dconn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='mailbox_drafts' LIMIT 1"
+                ).fetchone()
+                if has_mb_tbl:
+                    d_rows = _dconn.execute(
+                        """
+                        SELECT draft_id, candidate_id, draft_status, delivery_ownership,
+                               export_status, external_sent_status, updated_at
+                        FROM mailbox_drafts
+                        WHERE candidate_id = ?
+                        ORDER BY updated_at DESC;
+                        """,
+                        (cid,),
+                    ).fetchall()
+                    mailbox_drafts_list = [dict(r) for r in d_rows]
+        except Exception:
+            pass
+    mailbox_state = derive_mailbox_draft_outreach_state(mailbox_drafts_list)
+    mb_state_name = mailbox_state["state"]
 
     # 3. Base qualification & policy outreach eligibility (fail closed on confirmation read error)
     base_eligible = is_candidate_outreach_eligible(
@@ -2014,11 +2126,32 @@ def evaluate_candidate_readiness(
         readiness_label = "Suppressed"
         readiness_badge = "badge-danger"
         readiness_title = "Domain or candidate is suppressed (Do Not Contact)"
+    elif mb_state_name == "sent_confirmed":
+        is_contacted = True
+        effective_readiness = "sent_confirmed"
+        readiness_label = "Sent Confirmed"
+        readiness_badge = "badge-info"
+        readiness_title = "External Sent message confirmed via Register.it Sent reconciliation"
     elif is_contacted:
         effective_readiness = "prior_contact"
         readiness_label = "Prior Contact"
         readiness_badge = "badge-warning"
         readiness_title = "Previous outreach history or active conversation detected"
+    elif mb_state_name == "external_export_review_required":
+        effective_readiness = "external_export_review_required"
+        readiness_label = "Export Review Required"
+        readiness_badge = "badge-warning"
+        readiness_title = "Register.it draft export or Sent reconciliation requires operator review; duplicate outreach blocked"
+    elif mb_state_name == "external_schedule_unverified":
+        effective_readiness = "external_schedule_unverified"
+        readiness_label = "Externally Scheduled (Unverified)"
+        readiness_badge = "badge-info"
+        readiness_title = "External schedule reported in Register.it; awaiting Sent confirmation"
+    elif mb_state_name == "exported_to_register_it":
+        effective_readiness = "exported_to_register_it"
+        readiness_label = "Exported to Register.it"
+        readiness_badge = "badge-info"
+        readiness_title = "Draft exported to Register.it Drafts; external delivery ownership active (not sent)"
     elif not base_eligible:
         effective_readiness = "not_eligible"
         readiness_label = "Ineligible"
@@ -2039,11 +2172,16 @@ def evaluate_candidate_readiness(
         readiness_label = "Contact Verification Required"
         readiness_badge = "badge-warning"
         readiness_title = "Company is approved and research is finalized, but verified recipient is required"
+    elif mb_state_name == "draft_created":
+        effective_readiness = "draft_created"
+        readiness_label = "Draft Created"
+        readiness_badge = "badge-info"
+        readiness_title = "Active local draft exists in Integrated Email Composer (not sent)"
     else:
         effective_readiness = "draft_ready"
         readiness_label = "Ready to Email"
         readiness_badge = "badge-success"
-        readiness_title = "Ready to Email — Eligible for Manual Draft with verified recipient"
+        readiness_title = "Ready to Email — Eligible for Integrated Email Composer with verified recipient"
 
     can_generate_draft = (effective_readiness == "draft_ready")
 
@@ -2061,6 +2199,12 @@ def evaluate_candidate_readiness(
         "verified_recipient_email": (usable_recipients[0].get("work_email") or usable_recipients[0].get("email")) if usable_recipients else None,
         "all_workspace_recipients": all_workspace_recipients,
         "recipient_readiness": recipient_readiness,
+        "active_draft_id": mailbox_state["active_draft_id"],
+        "active_draft_active": mailbox_state["active_draft_active"],
+        "active_draft_status": mailbox_state["draft_status"],
+        "active_delivery_ownership": mailbox_state["delivery_ownership"],
+        "active_export_status": mailbox_state["export_status"],
+        "active_external_sent_status": mailbox_state["external_sent_status"],
     }
 
 
@@ -2069,13 +2213,18 @@ def derive_company_outreach_status(
     drafts: Optional[List[Any]] = None,
     manual_logs: Optional[List[Any]] = None,
     historical_sent_emails: Optional[List[Any]] = None,
+    mailbox_drafts: Optional[List[Any]] = None,
 ) -> str:
     """
     Derives the authoritative company-level outreach status from existing operational records:
       - REPLY_RECEIVED: Explicit reply recorded in candidate fields or conversation.
       - HISTORICAL_CONTACT_REVIEW: Ambiguous / proposed historical match or pending relationship review.
-      - SENT_MANUALLY_CONFIRMED: Confirmed manual outreach logged or historical sent message matched.
-      - DRAFT_READY: Active outreach draft composed and ready in the review queue.
+      - SENT_MANUALLY_CONFIRMED: Confirmed manual outreach logged, external Sent confirmed, or historical sent message matched.
+      - EXTERNAL_EXPORT_REVIEW_REQUIRED: Uncertain Register.it export or Sent reconciliation requiring review.
+      - EXTERNAL_SCHEDULE_UNVERIFIED: External Register.it schedule reported, awaiting Sent confirmation.
+      - EXPORTED_TO_REGISTER_IT: Exported to Register.it Drafts (external delivery ownership).
+      - DRAFT_CREATED: Active local Integrated Email Composer draft.
+      - DRAFT_READY: Legacy active outreach draft composed and ready in the review queue.
       - NOT_SENT: No outreach sent or draft in progress.
     """
     if not cand:
@@ -2100,7 +2249,12 @@ def derive_company_outreach_status(
     if str(q_outcome) == "reengagement_review" or str(disc_status) == "historical_pending":
         return "HISTORICAL_CONTACT_REVIEW"
 
-    # 3. Sent Manually Confirmed (active non-voided manual logs only)
+    mb_state = derive_mailbox_draft_outreach_state(mailbox_drafts)
+    mb_status_name = mb_state["state"]
+
+    # 3. Sent Manually Confirmed (active non-voided manual logs or external Sent confirmed)
+    if mb_status_name == "sent_confirmed":
+        return "SENT_MANUALLY_CONFIRMED"
     if manual_logs and any(not (isinstance(m, dict) and m.get("is_voided")) for m in manual_logs):
         return "SENT_MANUALLY_CONFIRMED"
     if historical_sent_emails and len(historical_sent_emails) > 0:
@@ -2108,14 +2262,24 @@ def derive_company_outreach_status(
     if hist_status in ("contacted", "converted") or bool(getattr(cand, "previous_outreach_detected", False)):
         return "SENT_MANUALLY_CONFIRMED"
 
-    # 4. Draft Ready
+    # 4. Integrated Email Composer / Register.it external draft states
+    if mb_status_name == "external_export_review_required":
+        return "EXTERNAL_EXPORT_REVIEW_REQUIRED"
+    if mb_status_name == "external_schedule_unverified":
+        return "EXTERNAL_SCHEDULE_UNVERIFIED"
+    if mb_status_name == "exported_to_register_it":
+        return "EXPORTED_TO_REGISTER_IT"
+    if mb_status_name == "draft_created":
+        return "DRAFT_CREATED"
+
+    # 5. Legacy Draft Ready
     if drafts and len(drafts) > 0:
         # Check if there is an active (non-rejected) draft
         has_active_draft = any(getattr(d, "approval_status", "") != "rejected" for d in drafts)
         if has_active_draft:
             return "DRAFT_READY"
 
-    # 5. Not Sent (default)
+    # 6. Not Sent (default)
     return "NOT_SENT"
 
 
@@ -5179,6 +5343,31 @@ async def candidates_list_view(
     end_idx = start_idx + page_size
     page_items = filtered[start_idx:end_idx]
 
+    prefetched_mb_drafts_by_cid: Dict[str, List[Dict[str, Any]]] = {}
+    try:
+        page_cids = [getattr(c, "candidate_id", "") or "" for c, _ in page_items if getattr(c, "candidate_id", "")]
+        if page_cids:
+            with svcs["cand_store"]._get_connection() as _mbconn:
+                has_mb = _mbconn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='mailbox_drafts' LIMIT 1"
+                ).fetchone()
+                if has_mb:
+                    ph = ",".join("?" for _ in page_cids)
+                    mb_rows = _mbconn.execute(
+                        f"""
+                        SELECT draft_id, candidate_id, draft_status, delivery_ownership,
+                               export_status, external_sent_status, updated_at
+                        FROM mailbox_drafts
+                        WHERE candidate_id IN ({ph})
+                        ORDER BY updated_at DESC;
+                        """,
+                        page_cids,
+                    ).fetchall()
+                    for mr in mb_rows:
+                        prefetched_mb_drafts_by_cid.setdefault(mr["candidate_id"], []).append(dict(mr))
+    except Exception:
+        pass
+
     candidates: List[CandidateListItem] = []
     for c, state in page_items:
         cid = getattr(c, "candidate_id", "") or ""
@@ -5202,7 +5391,10 @@ async def candidates_list_view(
         cand_verif_status = lr_map.get(cid)
         subq_val = state.active_subqueue.value if (state.active_subqueue and hasattr(state.active_subqueue, "value")) else (str(state.active_subqueue) if state.active_subqueue else None)
 
-        c_outreach_status = derive_company_outreach_status(cand=c)
+        c_outreach_status = derive_company_outreach_status(
+            cand=c,
+            mailbox_drafts=prefetched_mb_drafts_by_cid.get(cid, []),
+        )
 
         candidates.append(
             CandidateListItem(
@@ -5479,6 +5671,30 @@ async def candidate_detail_view(
     company_lead_record = reg_store.get_explicit_record(candidate_id)
     field_reviews = reg_store.get_field_reviews(candidate_id)
 
+    # Read-only fetch of Integrated Email Composer drafts (`mailbox_drafts`) for this candidate
+    candidate_mailbox_drafts: List[Dict[str, Any]] = []
+    try:
+        with svcs["cand_store"]._get_connection() as _mbconn:
+            has_mb = _mbconn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='mailbox_drafts' LIMIT 1"
+            ).fetchone()
+            if has_mb:
+                mb_rows = _mbconn.execute(
+                    """
+                    SELECT draft_id, account_id, sender_email, subject, to_addresses_json,
+                           draft_status, delivery_ownership, export_status,
+                           external_sent_status, exported_at_utc, reconciled_sent_at_utc,
+                           candidate_id, contact_id, version, updated_at
+                    FROM mailbox_drafts
+                    WHERE candidate_id = ?
+                    ORDER BY updated_at DESC;
+                    """,
+                    (candidate_id,),
+                ).fetchall()
+                candidate_mailbox_drafts = [dict(r) for r in mb_rows]
+    except Exception:
+        pass
+
     # Use unified authoritative evaluate_candidate_readiness evaluator
     readiness_info = evaluate_candidate_readiness(
         cand,
@@ -5487,6 +5703,7 @@ async def candidate_detail_view(
         reg_store=reg_store,
         rev_store=svcs["rev_store"],
         prefetched_field_reviews=field_reviews,
+        prefetched_mailbox_drafts=candidate_mailbox_drafts,
     )
 
     company_outreach_eligible = readiness_info["base_eligible"] and not readiness_info["is_suppressed"] and not readiness_info["is_previously_contacted"] and not is_excluded
@@ -5551,8 +5768,11 @@ async def candidate_detail_view(
         drafts=company_drafts,
         manual_logs=candidate_manual_logs,
         historical_sent_emails=hist_sent_emails,
+        mailbox_drafts=candidate_mailbox_drafts,
     )
     candidate_item.company_outreach_status = company_outreach_status
+    mb_derived_state = derive_mailbox_draft_outreach_state(candidate_mailbox_drafts)
+    primary_mailbox_draft = mb_derived_state.get("primary_draft")
 
     clean_display_title = format_company_display_name(cand.company_name, cand.company_domain)
     trusted_senders = get_trusted_senders()
@@ -5577,6 +5797,9 @@ async def candidate_detail_view(
             "latest_snapshot": latest_snapshot,
             "historical_snapshots": historical_snapshots,
             "company_drafts": company_drafts,
+            "mailbox_drafts": candidate_mailbox_drafts,
+            "primary_mailbox_draft": primary_mailbox_draft,
+            "readiness_info": readiness_info,
             "manual_logs": candidate_manual_logs,
             "hist_sent_emails": hist_sent_emails,
             "hist_meetings": hist_meetings,
@@ -7794,7 +8017,9 @@ async def leads_view(
     prefetched_supp_domains = set()
     prefetched_supp_emails = set()
     prefetched_field_reviews_by_cid = {}
+    prefetched_mailbox_drafts_by_cid: Dict[str, List[Dict[str, Any]]] = {}
     field_reviews_prefetched = False
+    mailbox_drafts_prefetched = False
 
     def _chk_table(conn, tbl: str) -> bool:
         r = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1", (tbl,)).fetchone()
@@ -7855,6 +8080,22 @@ async def leads_view(
             field_reviews_prefetched = True
             # 6. FLOW-02 Confirmed manual sent logs batch (works across both unified and split-DB configurations)
             prefetched_manual_sent_cids.update(svcs["rev_store"].get_active_manual_outreach_candidate_ids())
+            # 7. Integrated Email Composer drafts (`mailbox_drafts`) batch (single read-only query, no N+1)
+            if _chk_table(conn, "mailbox_drafts"):
+                mb_rows = conn.execute(
+                    """
+                    SELECT draft_id, candidate_id, draft_status, delivery_ownership,
+                           export_status, external_sent_status, updated_at
+                    FROM mailbox_drafts
+                    WHERE candidate_id IS NOT NULL AND TRIM(candidate_id) != ''
+                    ORDER BY updated_at DESC;
+                    """
+                ).fetchall()
+                for mr in mb_rows:
+                    cid_m = str(mr["candidate_id"]).strip()
+                    if cid_m:
+                        prefetched_mailbox_drafts_by_cid.setdefault(cid_m, []).append(dict(mr))
+            mailbox_drafts_prefetched = True
     except Exception:
         prefetched_field_reviews_by_cid = {}
         field_reviews_prefetched = False
@@ -7917,6 +8158,9 @@ async def leads_view(
             prefetched_suppressed_domains=prefetched_supp_domains,
             prefetched_suppressed_emails=prefetched_supp_emails,
             prefetched_field_reviews=p_field_revs,
+            prefetched_mailbox_drafts=(
+                prefetched_mailbox_drafts_by_cid.get(cid, []) if mailbox_drafts_prefetched else None
+            ),
             has_prefetched=True,
         )
 
@@ -8038,6 +8282,12 @@ async def leads_view(
             "has_verified_recipient": readiness_info["has_verified_recipient"],
             "verified_recipient_email": verified_recip_email,
             "has_manual_sent": has_manual_sent,
+            "active_draft_id": readiness_info.get("active_draft_id"),
+            "active_draft_active": readiness_info.get("active_draft_active", False),
+            "active_draft_status": readiness_info.get("active_draft_status"),
+            "active_delivery_ownership": readiness_info.get("active_delivery_ownership"),
+            "active_export_status": readiness_info.get("active_export_status"),
+            "active_external_sent_status": readiness_info.get("active_external_sent_status"),
             "is_invalid_id": is_invalid_id,
             "candidate_id": c.candidate_id or "",
             "can_generate_cold_brief": can_generate_cold_brief,
@@ -8060,9 +8310,15 @@ async def leads_view(
     count_research_ready = sum(1 for l in evaluated_leads if l["research_status"] == "research_ready")
     count_ready_to_email = sum(1 for l in evaluated_leads if l["effective_readiness"] in ("draft_ready", "ready_to_email") and not l["is_invalid_id"])
     count_draft_ready = count_ready_to_email
-    count_sent_manually = sum(1 for l in evaluated_leads if l.get("has_manual_sent"))
+    count_draft_created = sum(1 for l in evaluated_leads if l["effective_readiness"] == "draft_created" and not l["is_invalid_id"])
+    count_exported = sum(
+        1 for l in evaluated_leads
+        if l["effective_readiness"] in ("exported_to_register_it", "external_export_review_required", "external_schedule_unverified")
+        and not l["is_invalid_id"]
+    )
+    count_sent_manually = sum(1 for l in evaluated_leads if l.get("has_manual_sent") or l["effective_readiness"] == "sent_confirmed")
     count_verification_required = sum(1 for l in evaluated_leads if l["effective_readiness"] == "verification_required")
-    count_previously_contacted = sum(1 for l in evaluated_leads if l["effective_readiness"] == "prior_contact")
+    count_previously_contacted = sum(1 for l in evaluated_leads if l["effective_readiness"] in ("prior_contact", "sent_confirmed"))
     count_suppressed_or_ineligible = sum(1 for l in evaluated_leads if l["effective_readiness"] in ("suppressed", "not_eligible"))
 
     # Apply Work Queue Filter first
@@ -8077,12 +8333,20 @@ async def leads_view(
         filtered_leads = [l for l in filtered_leads if l["research_status"] == "research_ready"]
     elif target_queue in ("ready_to_email", "draft_ready"):
         filtered_leads = [l for l in filtered_leads if l["effective_readiness"] in ("draft_ready", "ready_to_email") and not l["is_invalid_id"]]
+    elif target_queue == "draft_created":
+        filtered_leads = [l for l in filtered_leads if l["effective_readiness"] == "draft_created" and not l["is_invalid_id"]]
+    elif target_queue in ("exported", "exported_to_register_it"):
+        filtered_leads = [
+            l for l in filtered_leads
+            if l["effective_readiness"] in ("exported_to_register_it", "external_export_review_required", "external_schedule_unverified")
+            and not l["is_invalid_id"]
+        ]
     elif target_queue == "sent_manually":
-        filtered_leads = [l for l in filtered_leads if l.get("has_manual_sent")]
+        filtered_leads = [l for l in filtered_leads if l.get("has_manual_sent") or l["effective_readiness"] == "sent_confirmed"]
     elif target_queue == "verification_required":
         filtered_leads = [l for l in filtered_leads if l["effective_readiness"] == "verification_required"]
     elif target_queue == "previously_contacted":
-        filtered_leads = [l for l in filtered_leads if l["effective_readiness"] == "prior_contact"]
+        filtered_leads = [l for l in filtered_leads if l["effective_readiness"] in ("prior_contact", "sent_confirmed")]
     elif target_queue in ("restricted_dnc", "suppressed_or_ineligible"):
         filtered_leads = [l for l in filtered_leads if l["effective_readiness"] in ("suppressed", "not_eligible")]
 
@@ -8154,10 +8418,15 @@ async def leads_view(
 
     readiness_sort_order = {
         "draft_ready": 0,
-        "verification_required": 1,
-        "prior_contact": 2,
-        "not_eligible": 3,
-        "suppressed": 4,
+        "draft_created": 1,
+        "exported_to_register_it": 2,
+        "external_schedule_unverified": 3,
+        "external_export_review_required": 4,
+        "verification_required": 5,
+        "sent_confirmed": 6,
+        "prior_contact": 7,
+        "not_eligible": 8,
+        "suppressed": 9,
     }
     priority_sort_order = {"A": 0, "B": 1, "C": 2, "UNKNOWN": 3}
 
@@ -8235,6 +8504,8 @@ async def leads_view(
             "count_research_ready": count_research_ready,
             "count_ready_to_email": count_ready_to_email,
             "count_draft_ready": count_draft_ready,
+            "count_draft_created": count_draft_created,
+            "count_exported": count_exported,
             "count_sent_manually": count_sent_manually,
             "count_verification_required": count_verification_required,
             "count_prior_contact": count_previously_contacted,

@@ -47,7 +47,13 @@
   </div>
   <div style="display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap;">
     <a href="/sales/candidates?queue={{ return_params.queue if return_params else 'active' }}&q={{ return_params.q if return_params else '' }}&status={{ return_params.status if return_params else '' }}&tier={{ return_params.tier if return_params else '' }}&country={{ return_params.country if return_params else '' }}&city={{ return_params.city if return_params else '' }}&source={{ return_params.source if return_params else '' }}&outreach={{ return_params.outreach if return_params else '' }}&page={{ return_params.page if return_params else 1 }}" class="btn btn-secondary">← Back to Candidates</a>
-    <a href="/sales/mail-operations/compose?candidate_id={{ detail.candidate.candidate_id }}" class="btn btn-secondary" title="Compose persistent email draft for this candidate">✉️ Compose Email</a>
+    {% if readiness_info.effective_readiness == 'draft_created' and primary_mailbox_draft and primary_mailbox_draft.draft_status != 'discarded' %}
+      <a href="/sales/mail-operations/compose?draft_id={{ primary_mailbox_draft.draft_id }}" class="btn btn-primary" title="Open existing Integrated Email Composer draft">📝 Open Existing Draft</a>
+    {% elif readiness_info.effective_readiness in ('exported_to_register_it', 'external_export_review_required', 'external_schedule_unverified') %}
+      <a href="{% if primary_mailbox_draft and primary_mailbox_draft.draft_status != 'discarded' %}/sales/mail-operations/compose?draft_id={{ primary_mailbox_draft.draft_id }}{% else %}/sales/mail-operations/drafts?candidate_id={{ detail.candidate.candidate_id }}{% endif %}" class="btn btn-secondary" title="View exported Register.it draft">📤 View Exported Draft</a>
+    {% elif can_generate_draft %}
+      <a href="/sales/mail-operations/compose?candidate_id={{ detail.candidate.candidate_id }}" class="btn btn-secondary" title="Compose persistent email draft in Integrated Email Composer">✉️ Compose Email</a>
+    {% endif %}
     <a href="/sales/candidates/{{ detail.candidate.candidate_id }}/research" class="btn btn-primary" title="Review researched 13-field proposals or run explicit crawler">🔬 Research Review</a>
     <form method="POST" action="/sales/candidates/{{ detail.candidate.candidate_id }}/research" style="display:inline;">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -133,6 +139,14 @@
           <span class="badge" style="background-color: #2563eb; color: #fff;">📤 SENT_MANUALLY_CONFIRMED</span>
         {% elif company_outreach_status == 'HISTORICAL_CONTACT_REVIEW' %}
           <span class="badge" style="background-color: #7c3aed; color: #fff;">📬 HISTORICAL_CONTACT_REVIEW</span>
+        {% elif company_outreach_status == 'EXTERNAL_EXPORT_REVIEW_REQUIRED' %}
+          <span class="badge badge-warning" style="background-color: #d97706; color: #fff;">⚠️ Export Review Required</span>
+        {% elif company_outreach_status == 'EXTERNAL_SCHEDULE_UNVERIFIED' %}
+          <span class="badge badge-info" style="background-color: #0284c7; color: #fff;">🕒 Externally Scheduled (Unverified)</span>
+        {% elif company_outreach_status == 'EXPORTED_TO_REGISTER_IT' %}
+          <span class="badge badge-info" style="background-color: #0284c7; color: #fff;">📤 Exported to Register.it</span>
+        {% elif company_outreach_status == 'DRAFT_CREATED' %}
+          <span class="badge badge-info" style="background-color: #0ea5e9; color: #fff;">📝 Draft Created</span>
         {% elif company_outreach_status == 'DRAFT_READY' %}
           {% set ns = namespace(has_approved=false) %}
           {% for d in company_drafts %}
@@ -1000,9 +1014,19 @@
             <td>
               <div style="display: inline-flex; gap: 0.35rem; align-items: center; flex-wrap: wrap;">
                 {% if c.is_verified %}
-                  <a href="/sales/mail-operations/compose?candidate_id={{ detail.candidate.candidate_id }}&contact_id={{ c.contact_id }}" class="btn btn-primary btn-sm" style="font-size: 0.75rem; padding: 0.2rem 0.5rem;" title="Compose Email Draft for this contact">
-                    ✉️ Compose
-                  </a>
+                  {% if readiness_info.effective_readiness == 'draft_created' and primary_mailbox_draft and primary_mailbox_draft.draft_status != 'discarded' %}
+                    <a href="/sales/mail-operations/compose?draft_id={{ primary_mailbox_draft.draft_id }}" class="btn btn-primary btn-sm" style="font-size: 0.75rem; padding: 0.2rem 0.5rem;" title="Open existing draft in Integrated Email Composer">
+                      📝 Open Existing Draft
+                    </a>
+                  {% elif readiness_info.effective_readiness in ('exported_to_register_it', 'external_export_review_required', 'external_schedule_unverified') %}
+                    <a href="{% if primary_mailbox_draft and primary_mailbox_draft.draft_status != 'discarded' %}/sales/mail-operations/compose?draft_id={{ primary_mailbox_draft.draft_id }}{% else %}/sales/mail-operations/drafts?candidate_id={{ detail.candidate.candidate_id }}{% endif %}" class="btn btn-secondary btn-sm" style="font-size: 0.75rem; padding: 0.2rem 0.5rem;" title="View exported Register.it draft">
+                      📤 View Exported Draft
+                    </a>
+                  {% elif can_generate_draft %}
+                    <a href="/sales/mail-operations/compose?candidate_id={{ detail.candidate.candidate_id }}&contact_id={{ c.contact_id }}" class="btn btn-primary btn-sm" style="font-size: 0.75rem; padding: 0.2rem 0.5rem;" title="Compose Email Draft in Integrated Email Composer">
+                      ✉️ Compose Email
+                    </a>
+                  {% endif %}
                   {% if field_reviews and field_reviews.get('contact_email_addresses') and field_reviews.get('contact_email_addresses').evidence_url %}
                     <a href="{{ field_reviews.get('contact_email_addresses').evidence_url }}" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-sm" style="font-size: 0.75rem; padding: 0.2rem 0.5rem;">
                       🔗 Source
@@ -1327,15 +1351,15 @@
     {% endif %}
   </div>
 
-  <!-- FLOW-02: Mark as Sent (Thunderbird Manual Send) Form -->
+  <!-- FLOW-02: Record External Manual Send Form -->
   {% if can_generate_draft or (not is_previously_contacted and not is_suppressed and not is_excluded) %}
   <div id="mark-sent-card" class="card" style="border: 2px solid #059669; background: rgba(5, 150, 105, 0.04); margin-bottom: 1.5rem;">
     <div class="card-title" style="display: flex; justify-content: space-between; align-items: center;">
-      <span style="color: #059669; font-weight: 700;">✉️ Mark as Sent (Thunderbird Manual Send)</span>
-      <span class="badge badge-success">No Draft Required</span>
+      <span style="color: #059669; font-weight: 700;">✉️ Record External Manual Send</span>
+      <span class="badge badge-success">Explicit Confirmation Required</span>
     </div>
     <p style="font-size: 0.82rem; color: var(--text-secondary); margin-bottom: 1rem;">
-      Record an operator-confirmed manual email sent through Thunderbird. This directly updates the company to <strong>Sent Manually</strong> without requiring a draft or SMTP configuration.
+      Record an operator-confirmed manual email actually sent externally (e.g., via Register.it Webmail or Thunderbird). Never record an unsent or merely exported draft as sent.
     </p>
     <form method="POST" action="/sales/candidates/{{ detail.candidate.candidate_id }}/mark-sent" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0.75rem; align-items: flex-end;">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -1368,16 +1392,16 @@
       
       <div style="grid-column: 1 / -1;">
         <label class="form-label" style="font-size: 0.78rem;">Operator Notes / Context (Optional)</label>
-        <input type="text" name="operator_notes" class="form-control" placeholder="Notes on outreach conversation, context or Thunderbird transmission..." style="font-size: 0.85rem;">
+        <input type="text" name="operator_notes" class="form-control" placeholder="Notes on outreach conversation, context or external transmission..." style="font-size: 0.85rem;">
       </div>
       
       <div style="grid-column: 1 / -1; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.75rem; border-top: 1px solid var(--border-color); padding-top: 0.75rem; margin-top: 0.25rem;">
         <label style="font-size: 0.82rem; font-weight: 600; color: var(--text-primary); display: flex; align-items: center; gap: 0.4rem; cursor: pointer;">
           <input type="checkbox" name="confirm_thunderbird_sent" value="1" required style="width: 16px; height: 16px;">
-          <span>I explicitly confirm that I have sent this email to the recipient using the Thunderbird client.</span>
+          <span>I explicitly confirm that I have actually sent this email externally (Register.it Webmail or Thunderbird).</span>
         </label>
         <button type="submit" class="btn btn-success" style="font-size: 0.85rem; padding: 0.45rem 1.1rem; background-color: #059669; border: none; font-weight: 700;">
-          Confirm Mark as Sent
+          Confirm External Send
         </button>
       </div>
     </form>
@@ -1443,102 +1467,44 @@
     {% endif %}
   </div>
 
-  <!-- Manual Draft Staging Box (Safe & Offline) -->
-  {% if can_generate_draft %}
+  <!-- Integrated Email Composer Handoff Box (Replaces Legacy Review Queue Form) -->
+  {% if readiness_info.effective_readiness == 'draft_created' and primary_mailbox_draft and primary_mailbox_draft.draft_status != 'discarded' %}
+  <div id="manual-draft" class="card" style="border: 1px solid #0ea5e9; background: rgba(14, 165, 233, 0.04);">
+    <div class="card-title" style="display: flex; justify-content: space-between; align-items: center;">
+      <span>Integrated Email Composer — Active Draft</span>
+      <span class="badge badge-info">Draft Created</span>
+    </div>
+    <p style="font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 0.75rem;">
+      An active local draft (<code>{{ primary_mailbox_draft.draft_id }}</code>) already exists for this company. Open it in Integrated Email Composer to continue editing or export to Register.it Drafts.
+    </p>
+    <a href="/sales/mail-operations/compose?draft_id={{ primary_mailbox_draft.draft_id }}" class="btn btn-primary">📝 Open Existing Draft</a>
+  </div>
+  {% elif readiness_info.effective_readiness in ('exported_to_register_it', 'external_export_review_required', 'external_schedule_unverified') %}
+  <div id="manual-draft" class="card" style="border: 1px solid #0284c7; background: rgba(2, 132, 199, 0.04);">
+    <div class="card-title" style="display: flex; justify-content: space-between; align-items: center;">
+      <span>Register.it External Delivery Ownership</span>
+      <span class="badge badge-info">{{ readiness_info.readiness_label }}</span>
+    </div>
+    <p style="font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 0.75rem;">
+      {{ readiness_info.readiness_title }}. New duplicate cold drafts are blocked while external delivery ownership is active.
+    </p>
+    <a href="{% if primary_mailbox_draft and primary_mailbox_draft.draft_status != 'discarded' %}/sales/mail-operations/compose?draft_id={{ primary_mailbox_draft.draft_id }}{% else %}/sales/mail-operations/drafts?candidate_id={{ detail.candidate.candidate_id }}{% endif %}" class="btn btn-secondary">📤 View Exported Draft</a>
+  </div>
+  {% elif can_generate_draft %}
   <div id="manual-draft" class="card" style="border: 1px dashed var(--border-color);">
     <div class="card-title" style="display: flex; justify-content: space-between; align-items: center;">
-      <span>Stage Manual Draft to Review Queue</span>
+      <span>Compose Email in Integrated Email Composer</span>
       <div style="display: flex; gap: 0.5rem; align-items: center;">
         <button type="button" class="btn btn-secondary btn-sm" onclick="switchWorkspaceTab('ai-handoff')" title="Review factual context and generated AI brief">
           🤖 View AI Handoff &amp; Brief
         </button>
-        <span class="badge badge-secondary">Safe Offline Composer</span>
+        <span class="badge badge-success">Primary Composer</span>
       </div>
     </div>
-    {% if not trusted_senders %}
-    <div class="alert alert-warning" style="margin-bottom: 1rem; border-left: 4px solid var(--warning-color, #f59e0b); padding: 0.75rem 1rem;">
-      <strong>⚠️ No Authorized Sender Configured:</strong> Outbound drafting is locked because neither <code>SMTP_FROM_EMAIL</code> nor <code>SMTP_ALLOWED_SENDERS</code> has been configured on the server. Please define an authorized company sender before composing drafts.
-    </div>
-    {% endif %}
-    <form method="POST" action="/sales/candidates/{{ detail.candidate.candidate_id }}/create-manual-draft">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      
-      <!-- Sender Identity Section -->
-      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; margin-bottom: 0.75rem;">
-        <div>
-          <label class="form-label" style="font-size: 0.8rem;">Sender Email (Authorized Identity) *</label>
-          <select name="sender_email" class="form-control" required {% if not trusted_senders %}disabled{% endif %}>
-            {% if not trusted_senders %}
-              <option value="" disabled selected>-- No authorized senders configured --</option>
-            {% else %}
-              {% for s_email in trusted_senders %}
-                <option value="{{ s_email }}">{{ s_email }}</option>
-              {% endfor %}
-            {% endif %}
-          </select>
-          <div style="font-size: 0.7rem; color: var(--text-muted); margin-top: 0.2rem;">
-            🔒 Restricted to configured company identities (SMTP_FROM_EMAIL / SMTP_ALLOWED_SENDERS).
-          </div>
-        </div>
-        <div>
-          <label class="form-label" style="font-size: 0.8rem;">Sender Name</label>
-          <input type="text" name="sender_name" class="form-control" value="{{ default_sender_name }}" placeholder="e.g. pyBIM Team" {% if not trusted_senders %}disabled{% endif %}>
-          <div style="font-size: 0.7rem; color: var(--text-muted); margin-top: 0.2rem;">
-            Display name shown to the recipient.
-          </div>
-        </div>
-      </div>
-
-    <div style="margin-bottom: 0.75rem;">
-      <label class="form-label" style="font-size: 0.8rem;">Select Verified Recipient *</label>
-      <select id="draft-recipient-select" name="contact_id" class="form-control" onchange="syncManualRecipient(this)" required>
-        <option value="" disabled selected>-- Select verified recipient --</option>
-        {% for c in contacts %}
-          <option value="{{ c.contact_id }}" data-email="{{ c.work_email }}" data-name="{{ c.full_name }}" {% if not c.is_eligible %}disabled{% endif %}>
-            {{ c.full_name }} &lt;{{ c.work_email }}&gt;
-            {% if c.provenance == 'lead_register_approved' or c.is_lead_register_approved %}
-              [Approved in Lead Register]
-            {% elif c.is_verified %}
-              [Verified]
-            {% elif c.is_documented %}
-              [Documented in Lead Register - Verification Required]
-            {% else %}
-              [{{ c.email_status }} - Verification Required]
-            {% endif %}
-          </option>
-        {% endfor %}
-      </select>
-      <div style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.25rem;">
-        🛡️ Only contacts with explicit verified evidence (email_status == 'verified') are eligible for draft creation. Documented contacts from the Lead Register require operator verification before drafting.
-      </div>
-    </div>
-      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; margin-bottom: 0.75rem;">
-        <div>
-          <label class="form-label" style="font-size: 0.8rem;">Recipient Email *</label>
-          <input type="email" id="manual-recipient-email" name="recipient_email" required class="form-control" placeholder="verified@company.it">
-        </div>
-        <div>
-          <label class="form-label" style="font-size: 0.8rem;">Recipient Name</label>
-          <input type="text" id="manual-recipient-name" name="recipient_name" class="form-control" placeholder="e.g. Andrea Berro">
-        </div>
-      </div>
-      <div style="margin-bottom: 0.75rem;">
-        <label class="form-label" style="font-size: 0.8rem;">Subject Line *</label>
-        <input type="text" name="subject" required class="form-control" placeholder="e.g. BIM Coordination &amp; Engineering Partnership">
-      </div>
-      <div style="margin-bottom: 0.75rem;">
-        <label class="form-label" style="font-size: 0.8rem;">Email Body *</label>
-        <textarea name="body" required rows="5" class="form-control" placeholder="Compose draft message..."></textarea>
-      </div>
-      <div style="display: flex; justify-content: space-between; align-items: center;">
-        <span style="font-size: 0.75rem; color: var(--text-muted);">
-          🛡️ Safe &amp; Offline: Stages draft directly into Pending Review. Zero external LLM calls.
-        </span>
-        <button type="submit" class="btn btn-secondary" {% if not trusted_senders %}disabled{% endif %}>
-          💾 Save Manual Draft to Review Queue
-        </button>
-      </div>
-    </form>
+    <p style="font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 0.75rem;">
+      Prepare your HTML/plain-text outreach with official pyBIM signatures and export directly to Register.it Drafts using the Integrated Email Composer.
+    </p>
+    <a href="/sales/mail-operations/compose?candidate_id={{ detail.candidate.candidate_id }}" class="btn btn-primary">✉️ Compose Email</a>
   </div>
   {% else %}
   <div id="manual-draft-disabled" class="card" style="border: 1px dashed var(--border-color); opacity: 0.85;">
