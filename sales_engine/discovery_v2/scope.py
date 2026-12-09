@@ -247,6 +247,8 @@ class DiscoveryRun:
     companies_created: int = 0
     companies_updated: int = 0
     errors: List[str] = field(default_factory=list)
+    strategy_id: Optional[str] = None
+    strategy_version: Optional[int] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -257,6 +259,7 @@ class DiscoveryRun:
             "run_id", "scope_id", "scope_name", "started_at", "finished_at", "status",
             "markets", "discovery_modes", "sources_requested", "sources_executed",
             "skipped_sources", "results_found", "companies_created", "companies_updated", "errors",
+            "strategy_id", "strategy_version",
         }
         filtered = {k: v for k, v in data.items() if k in known_keys}
         return cls(**filtered)
@@ -332,6 +335,14 @@ class DiscoveryScopeStore:
                 pass
             try:
                 conn.execute("ALTER TABLE scope_discovery_runs ADD COLUMN skipped_sources_json TEXT DEFAULT '[]'")
+            except Exception:
+                pass
+            try:
+                conn.execute("ALTER TABLE scope_discovery_runs ADD COLUMN strategy_id TEXT")
+            except Exception:
+                pass
+            try:
+                conn.execute("ALTER TABLE scope_discovery_runs ADD COLUMN strategy_version INTEGER")
             except Exception:
                 pass
 
@@ -448,8 +459,8 @@ class DiscoveryScopeStore:
                     run_id, scope_id, scope_name, started_at, finished_at, status,
                     markets_json, discovery_modes_json, sources_requested_json,
                     sources_executed_json, skipped_sources_json, results_found, companies_created,
-                    companies_updated, errors_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    companies_updated, errors_json, strategy_id, strategy_version
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run.run_id,
@@ -467,6 +478,8 @@ class DiscoveryScopeStore:
                     run.companies_created,
                     run.companies_updated,
                     json.dumps(run.errors),
+                    run.strategy_id,
+                    run.strategy_version,
                 ),
             )
             return run
@@ -533,12 +546,17 @@ class DiscoveryScopeStore:
             companies_created=int(r["companies_created"]),
             companies_updated=int(r["companies_updated"]),
             errors=json.loads(r["errors_json"]),
+            strategy_id=r["strategy_id"] if "strategy_id" in keys else None,
+            strategy_version=r["strategy_version"] if "strategy_version" in keys else None,
         )
 
 
 def preview_discovery_plan(
     scope: DiscoveryScope,
     registry: Optional[SourceRegistry] = None,
+    *,
+    strategy: Optional[Any] = None,
+    max_queries_budget: int = 5,
 ) -> Dict[str, Any]:
     """
     Calculates an execution plan preview without making any network calls,
@@ -641,6 +659,21 @@ def preview_discovery_plan(
     executable_sources.sort(key=lambda x: x["priority"])
     effective_total = min(scope.max_results, sum(s["effective_budget"] for s in executable_sources)) if executable_sources else 0
 
+    from sales_engine.discovery.strategy_query_builder import build_strategy_query_plan
+    from sales_engine.discovery_v2.strategy_profile import DiscoveryStrategyProfile
+
+    effective_strategy = strategy or DiscoveryStrategyProfile()
+    query_plan = build_strategy_query_plan(
+        strategy=effective_strategy,
+        markets=scope.markets,
+        languages=scope.languages,
+        excluded_keywords=scope.excluded_keywords,
+        company_name_keywords=scope.company_name_keywords,
+        max_queries=max_queries_budget,
+        scope_id=scope.scope_id,
+        dry_run=True,
+    )
+
     return {
         "scope_id": scope.scope_id,
         "scope_name": scope.scope_name,
@@ -654,6 +687,13 @@ def preview_discovery_plan(
         "executable_count": len(executable_sources),
         "skipped_count": len(skipped_sources),
         "effective_total_budget": effective_total,
+        "strategy_query_plan": {
+            "strategy_id": effective_strategy.strategy_id,
+            "strategy_version": effective_strategy.version,
+            "query_count": len(query_plan.queries),
+            "queries": [q.query for q in query_plan.queries],
+            "intent_groups": [q.intent_group for q in query_plan.queries],
+        },
     }
 
 
@@ -803,15 +843,39 @@ class DiscoveryRunner:
         scope_id: str,
         fetcher_funcs: Optional[Dict[str, Callable[[str], List[Dict[str, Any]]]]] = None,
         query_override: Optional[str] = None,
+        *,
+        strategy_id: Optional[str] = None,
+        strategy_version: Optional[int] = None,
+        dry_run: bool = False,
+        max_queries_budget: int = 5,
     ) -> DiscoveryRun:
         """
-        Executes discovery bounded by scope_id.
+        Executes discovery bounded by scope_id and frozen DiscoveryStrategyProfile version.
         """
+        from sales_engine.discovery.strategy_query_builder import build_strategy_query_plan
+        from sales_engine.discovery_v2.strategic_scorer import (
+            StrategicEvidenceStore,
+            StrategicObservation,
+            score_candidate_strategically,
+        )
+        from sales_engine.discovery_v2.strategy_profile import DiscoveryStrategyStore
+
         scope = self.scope_store.get_scope(scope_id)
         if not scope:
             raise ValueError(f"DiscoveryScope '{scope_id}' does not exist")
         if not scope.enabled:
             raise ValueError(f"DiscoveryScope '{scope.scope_name}' is disabled")
+
+        # Freeze selected strategy version for the entire run
+        strat_store = DiscoveryStrategyStore(db_path=self.scope_store.db_path)
+        if strategy_id and strategy_version is not None:
+            frozen_strategy = strat_store.get_version(strategy_id, strategy_version)
+            if not frozen_strategy:
+                raise ValueError(f"DiscoveryStrategyProfile '{strategy_id}' v{strategy_version} not found")
+        else:
+            frozen_strategy = strat_store.get_active_strategy(strategy_id) or strat_store.ensure_default_profile(
+                scope_id=scope.scope_id
+            )
 
         run_id = f"run_{scope.scope_id}_{uuid.uuid4().hex[:8]}"
         run = DiscoveryRun(
@@ -829,8 +893,34 @@ class DiscoveryRunner:
             companies_updated=0,
             errors=[],
             status="running",
+            strategy_id=frozen_strategy.strategy_id,
+            strategy_version=frozen_strategy.version,
         )
         self.scope_store.save_run(run)
+
+        query_plan = build_strategy_query_plan(
+            strategy=frozen_strategy,
+            markets=scope.markets,
+            languages=scope.languages,
+            excluded_keywords=scope.excluded_keywords,
+            company_name_keywords=scope.company_name_keywords,
+            max_queries=max_queries_budget,
+            scope_id=scope.scope_id,
+            dry_run=dry_run,
+        )
+        self.last_query_plan = query_plan
+        self.last_strategic_evaluations: Dict[str, Any] = {}
+        obs_by_candidate: Dict[str, List[StrategicObservation]] = {}
+        meta_by_candidate: Dict[str, Tuple[str, str]] = {}
+        queries_by_candidate: Dict[str, List[str]] = {}
+        intents_by_candidate: Dict[str, List[str]] = {}
+        seen_obs_keys_by_candidate: Dict[str, set] = {}
+
+        if dry_run:
+            run.status = "completed"
+            run.finished_at = datetime.now(timezone.utc).isoformat()
+            self.scope_store.save_run(run)
+            return run
 
         fetcher_funcs = fetcher_funcs or {}
         max_allowed = max(1, scope.max_results)
@@ -900,8 +990,12 @@ class DiscoveryRunner:
             sources_to_run.append(src_id)
 
 
-        # Query to pass
-        query = query_override or (" ".join(scope.company_name_keywords) if scope.company_name_keywords else "BIM")
+        # Queries to execute (strictly bounded by query_plan budget when query_override is omitted)
+        queries_to_execute: List[Tuple[str, str]] = (
+            [(query_override, "manual_override")]
+            if query_override
+            else [(q.query, q.intent_group) for q in query_plan.queries]
+        )
 
         try:
             for src_id in sources_to_run:
@@ -922,20 +1016,26 @@ class DiscoveryRunner:
 
                 run.sources_executed.append(src_id)
 
+                raw_items: List[Tuple[str, str, Dict[str, Any]]] = []
                 try:
-                    raw_items = fetcher(query)
+                    for q_str, q_intent in queries_to_execute[:max(1, int(max_queries_budget))]:
+                        if collected_count + len(raw_items) >= max_allowed:
+                            break
+                        batch_items = fetcher(q_str)
+                        if batch_items:
+                            for b_item in batch_items:
+                                raw_items.append((q_str, q_intent, b_item))
                 except Exception as e:
                     err_msg = f"Fetcher for source '{src_id}' raised error: {e}"
                     logger.error(err_msg)
                     run.errors.append(err_msg)
-                    continue
 
                 # Enforce per-source max_results limit (PRD-SOURCE-008)
                 source_max = getattr(cfg, "max_results_per_run", 50) if cfg else 50
                 source_budget = min(source_max, max_allowed - collected_count)
                 source_collected = 0
 
-                for item in raw_items:
+                for q_str, q_intent, item in raw_items:
                     if collected_count >= max_allowed or source_collected >= source_budget:
                         break
 
@@ -999,6 +1099,32 @@ class DiscoveryRunner:
                     source_collected += 1
                     run.results_found += 1
 
+                    obs_url = str(item.get("evidence_url") or item.get("url") or (f"https://{canon_domain}" if canon_domain else ""))
+                    obs_title = str(item.get("raw_title") or item.get("title") or c_name)
+                    obs_snippet = str(item.get("raw_snippet") or item.get("description") or item.get("snippet") or "")
+                    obs_key = (obs_url.strip().lower(), obs_title.strip(), obs_snippet.strip())
+                    seen_keys = seen_obs_keys_by_candidate.setdefault(comp.candidate_id, set())
+                    if obs_key not in seen_keys:
+                        seen_keys.add(obs_key)
+                        obs_by_candidate.setdefault(comp.candidate_id, []).append(
+                            StrategicObservation(
+                                url=obs_url,
+                                title=obs_title,
+                                snippet=obs_snippet,
+                                domain=canon_domain or str(c_domain or ""),
+                                country=item_country or None,
+                                city=item.get("city"),
+                                is_official_site=bool(canon_domain),
+                            )
+                        )
+                    q_list = queries_by_candidate.setdefault(comp.candidate_id, [])
+                    if q_str not in q_list:
+                        q_list.append(q_str)
+                    i_list = intents_by_candidate.setdefault(comp.candidate_id, [])
+                    if q_intent not in i_list:
+                        i_list.append(q_intent)
+                    meta_by_candidate[comp.candidate_id] = (comp.company_name, comp.company_domain or canon_domain or "")
+
                     if existing:
                         run.companies_updated += 1
                     else:
@@ -1010,6 +1136,38 @@ class DiscoveryRunner:
             run.errors.append(str(e))
             logger.exception(f"Discovery run {run_id} failed: {e}")
         finally:
+            if obs_by_candidate:
+                evidence_store = StrategicEvidenceStore(db_path=self.scope_store.db_path)
+                now_iso = datetime.now(timezone.utc).isoformat()
+                for cid_key, obs_list in obs_by_candidate.items():
+                    cname, cdom = meta_by_candidate[cid_key]
+                    ev_record = score_candidate_strategically(
+                        candidate_id=cid_key,
+                        company_name=cname,
+                        domain=cdom,
+                        observations=obs_list,
+                        strategy=frozen_strategy,
+                        target_markets=scope.markets,
+                    )
+                    ev_record.run_id = run_id
+                    ev_record.canonical_domain = cdom
+                    ev_record.query_texts = list(queries_by_candidate.get(cid_key, []))
+                    ev_record.intent_groups = list(intents_by_candidate.get(cid_key, []))
+                    ev_record.observations_payload = [
+                        {
+                            "url": o.url,
+                            "title": o.title,
+                            "snippet": o.snippet,
+                            "domain": o.domain,
+                            "country": o.country,
+                            "city": o.city,
+                            "is_official_site": o.is_official_site,
+                        }
+                        for o in obs_list
+                    ]
+                    ev_record.evaluated_at = now_iso
+                    saved_ev = evidence_store.save_evaluation(ev_record)
+                    self.last_strategic_evaluations[cid_key] = saved_ev
             run.finished_at = datetime.now(timezone.utc).isoformat()
             self.scope_store.save_run(run)
 
