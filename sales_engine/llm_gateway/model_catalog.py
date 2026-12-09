@@ -34,6 +34,7 @@ TASK_ALIASES: Dict[str, str] = {
     "q01_website_pass_b": "website_extraction",
     "website_analysis": "website_extraction",
     "website_analyzer": "website_extraction",
+    "company_research_13_field_extraction": "website_extraction",
     "llm-site-02": "job_analysis",
     "q02_job_posting": "job_analysis",
     "job_posting_analysis": "job_analysis",

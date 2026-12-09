@@ -141,6 +141,11 @@ class OpenAIProvider(BaseLLMProvider):
         model_capabilities: Optional[Dict[str, Dict[str, Any]]] = None,
         max_response_bytes: int = 1_000_000,
         extra_headers: Optional[Dict[str, str]] = None,
+        retry_policy: Optional[Any] = None,
+        cooldown_registry: Optional[Any] = None,
+        monotonic_fn: Optional[Any] = None,
+        sleep_fn: Optional[Any] = None,
+        rng_fn: Optional[Any] = None,
     ):
         self._provider_id = provider_id
         self._api_key = api_key
@@ -157,6 +162,11 @@ class OpenAIProvider(BaseLLMProvider):
         self._injected_async_client = async_client
         self._transport = transport
         self._async_transport = async_transport
+        self._retry_policy = retry_policy
+        self._cooldown_registry = cooldown_registry
+        self._monotonic = monotonic_fn or (lambda: time.monotonic())
+        self._sleep = sleep_fn or (lambda s: time.sleep(s))
+        self._rng = rng_fn or (lambda a, b: random.uniform(a, b))
 
     @property
     def provider_id(self) -> str:
@@ -510,28 +520,20 @@ class OpenAIProvider(BaseLLMProvider):
             headers["HTTP-Referer"] = "https://pybim.it/salesai"
             headers["X-Title"] = "SalesAI"
 
-        timeout = httpx.Timeout(
-            timeout=request.timeout_seconds,
-            connect=10.0,
-            read=request.timeout_seconds,
-            write=10.0,
-        )
-
-        client_kwargs = {
-            "timeout": timeout,
-            "follow_redirects": False,  # Security: never follow redirects
-        }
-        if self._transport:
-            client_kwargs["transport"] = self._transport
-
-        # Bounded retry policy for transient 503 (GEM-03):
-        # Initial attempt + at most 2 retries (max_attempts = 3)
-        max_attempts = 3 if self._provider_id == "gemini" else 1
-        overall_deadline = time.time() + (request.timeout_seconds * max_attempts)
-        resp = None
-        latency_ms = 0.0
-
-        for attempt in range(1, max_attempts + 1):
+        # Non-Gemini providers keep existing single-attempt behavior unchanged.
+        if self._provider_id != "gemini":
+            timeout = httpx.Timeout(
+                timeout=request.timeout_seconds,
+                connect=10.0,
+                read=request.timeout_seconds,
+                write=10.0,
+            )
+            client_kwargs = {
+                "timeout": timeout,
+                "follow_redirects": False,
+            }
+            if self._transport:
+                client_kwargs["transport"] = self._transport
             t0 = time.perf_counter()
             try:
                 if self._injected_client:
@@ -542,15 +544,6 @@ class OpenAIProvider(BaseLLMProvider):
                 t1 = time.perf_counter()
             except httpx.TimeoutException as e:
                 cat = classify_httpx_timeout(e)
-                logger.warning(
-                    "LLM provider request timeout (provider=%s, task=%s, attempt=%d/%d, category=%s, elapsed=%.2fs)",
-                    self._provider_id,
-                    sanitize_log_str(request.task_id, 32),
-                    attempt,
-                    max_attempts,
-                    cat,
-                    request.timeout_seconds,
-                )
                 raise LLMTimeoutError(
                     message=f"Request timed out after {request.timeout_seconds}s ({cat}).",
                     provider=self._provider_id,
@@ -558,84 +551,450 @@ class OpenAIProvider(BaseLLMProvider):
                     timeout_category=cat,
                 ) from e
             except httpx.NetworkError as e:
-                logger.warning(
-                    "LLM provider network error (provider=%s, task=%s, attempt=%d/%d)",
-                    self._provider_id,
-                    sanitize_log_str(request.task_id, 32),
-                    attempt,
-                    max_attempts,
-                )
                 raise LLMProviderUnavailableError(
                     message="Network connectivity error connecting to OpenAI API.",
                     provider=self._provider_id,
                     task_id=request.task_id,
                 ) from e
-
             latency_ms = (t1 - t0) * 1000.0
-
             if resp.status_code == 200:
-                logger.info(
-                    "LLM provider request succeeded (provider=%s, status=%d, category=SUCCESS, attempt=%d/%d, elapsed_ms=%.1f)",
-                    self._provider_id,
-                    resp.status_code,
-                    attempt,
-                    max_attempts,
-                    latency_ms,
-                )
                 return self._parse_response_body(resp, request, model, latency_ms)
-
-            # Check if this is a transient HTTP 503 eligible for bounded retry
-            if resp.status_code == 503 and attempt < max_attempts:
-                # Parse Retry-After if supplied, clamped to upper bound of 10.0s
-                retry_after_hdr = resp.headers.get("Retry-After")
-                delay = None
-                if retry_after_hdr:
-                    try:
-                        delay = min(10.0, max(0.5, float(retry_after_hdr)))
-                    except ValueError:
-                        delay = None
-
-                if delay is None:
-                    # Exponential backoff with jitter: 2.0s, 5.0s (+/- 20% jitter)
-                    base_delay = 2.0 if attempt == 1 else 5.0
-                    jitter = base_delay * random.uniform(-0.2, 0.2)
-                    delay = max(0.5, base_delay + jitter)
-
-                logger.warning(
-                    "LLM provider HTTP 503 detected; backing off (provider=%s, status=%d, category=TRANSIENT_OVERLOAD, attempt=%d/%d, retry_after=%.2fs, elapsed_ms=%.1f)",
-                    self._provider_id,
-                    resp.status_code,
-                    attempt,
-                    max_attempts,
-                    delay,
-                    latency_ms,
-                )
-
-                if time.time() + delay > overall_deadline:
-                    logger.warning("Retry delay exceeds execution deadline; terminating retries.")
-                    break
-
-                time.sleep(delay)
-                continue
-            else:
-                # Permanent error or retry limit exhausted
-                resp_cat = "TRANSIENT_OVERLOAD_EXHAUSTED" if resp.status_code == 503 else "PERMANENT_ERROR"
-                logger.error(
-                    "LLM provider request failed (provider=%s, status=%d, category=%s, attempt=%d/%d, elapsed_ms=%.1f)",
-                    self._provider_id,
-                    resp.status_code,
-                    resp_cat,
-                    attempt,
-                    max_attempts,
-                    latency_ms,
-                )
-                raise self._parse_http_error(resp, request.task_id)
-
-        # Fallback if loop finishes unexpectedly
-        if resp is not None:
             raise self._parse_http_error(resp, request.task_id)
+
+        # Centralized bounded Gemini retry, Retry-After, deadline, budget & cooldown policy (PHASE-02R-02A)
+        from sales_engine.llm_gateway.gemini_reliability import (
+            GLOBAL_GEMINI_COOLDOWN,
+            build_cooldown_scope_key,
+            classify_gemini_http_failure,
+            classify_gemini_transport_exception,
+            resolve_gemini_retry_policy,
+        )
+
+        policy = self._retry_policy or resolve_gemini_retry_policy()
+        cooldown_reg = self._cooldown_registry or GLOBAL_GEMINI_COOLDOWN
+        scope_key = build_cooldown_scope_key(self._provider_id, model, api_key)
+
+        allowed, next_retry_utc, cd_reason = cooldown_reg.acquire(scope_key)
+        if not allowed:
+            err = LLMProviderUnavailableError(
+                message=f"Gemini provider cooldown active ({cd_reason}). Next eligible retry: {next_retry_utc or 'pending'}.",
+                provider=self._provider_id,
+                task_id=request.task_id,
+            )
+            err.reliability_diagnostics = {
+                "provider": self._provider_id,
+                "model": model,
+                "error_classification": "PROVIDER_COOLDOWN_ACTIVE",
+                "attempts_made": 0,
+                "max_attempts": policy.max_attempts,
+                "retry_exhaustion_reason": cd_reason,
+                "cooldown_active": True,
+                "next_eligible_retry_utc": next_retry_utc,
+                "usage_certainty": "confirmed",
+                "uncertain_execution": False,
+            }
+            raise err
+
+        req_meta = request.metadata or {}
+        retry_budget_check = req_meta.get("retry_budget_check")
+        attempt_reserve_fn = req_meta.get("attempt_reserve_fn")
+        attempt_settle_fn = req_meta.get("attempt_settle_fn")
+        single_attempt_only = bool(req_meta.get("_single_attempt_only", False))
+        # Gate C: Only an enforceable per-attempt reservation contract (attempt_reserve_fn)
+        # can authorize paid retries beyond attempt 1. A bare retry_budget_check callback
+        # is never treated as standalone financial proof.
+        has_retry_coverage = callable(attempt_reserve_fn) and not single_attempt_only
+        start_mono = self._monotonic()
+        overall_deadline = start_mono + policy.total_deadline_seconds
+        max_attempts = policy.max_attempts
+        resp = None
+        latency_ms = 0.0
+        potential_usage_seen = False
+
+        def _attach_diag(
+            exc_obj: Exception,
+            *,
+            category: str,
+            attempts_made: int,
+            exhaustion_reason: str,
+            cooldown_active: bool,
+            next_eligible: Optional[str],
+            uncertain: bool,
+        ) -> Exception:
+            exc_obj.reliability_diagnostics = {
+                "provider": self._provider_id,
+                "model": model,
+                "error_classification": category,
+                "attempts_made": attempts_made,
+                "max_attempts": max_attempts,
+                "retry_exhaustion_reason": exhaustion_reason,
+                "cooldown_active": cooldown_active,
+                "next_eligible_retry_utc": next_eligible,
+                "usage_certainty": "unknown" if uncertain else ("estimated_potential" if potential_usage_seen else "confirmed"),
+                "uncertain_execution": uncertain,
+            }
+            return exc_obj
+
+        probe_settled = False
+        try:
+            for attempt in range(1, max_attempts + 1):
+                remaining_sec = overall_deadline - self._monotonic()
+                if remaining_sec <= 0.0:
+                    next_utc = cooldown_reg.record_cooldown(scope_key, policy.cooldown_seconds, "TIME_BUDGET_EXHAUSTED")
+                    raise _attach_diag(
+                        LLMProviderUnavailableError(
+                            message="Gemini total retry deadline exhausted before next attempt.",
+                            provider=self._provider_id,
+                            task_id=request.task_id,
+                        ),
+                        category="TIME_BUDGET_EXHAUSTED",
+                        attempts_made=attempt - 1,
+                        exhaustion_reason="TIME_BUDGET_EXHAUSTED",
+                        cooldown_active=bool(next_utc),
+                        next_eligible=next_utc,
+                        uncertain=False,
+                    )
+
+                per_attempt_timeout = min(
+                    float(request.timeout_seconds),
+                    float(policy.request_timeout_ceiling_seconds),
+                    max(0.1, float(remaining_sec)),
+                )
+                timeout = httpx.Timeout(
+                    timeout=per_attempt_timeout,
+                    connect=min(10.0, per_attempt_timeout),
+                    read=per_attempt_timeout,
+                    write=min(10.0, per_attempt_timeout),
+                )
+                client_kwargs = {
+                    "timeout": timeout,
+                    "follow_redirects": False,
+                }
+                if self._transport:
+                    client_kwargs["transport"] = self._transport
+
+                active_res_id: Optional[str] = None
+                if callable(attempt_reserve_fn):
+                    res_ok, active_res_id, res_status = attempt_reserve_fn(attempt)
+                    if not res_ok:
+                        cooldown_reg.release_probe_without_cooldown(scope_key)
+                        probe_settled = True
+                        exh_code = (
+                            res_status.get("budget_exhaustion_reason")
+                            if isinstance(res_status, dict) and res_status.get("budget_exhaustion_reason")
+                            else "RESEARCH_BUDGET_EXHAUSTED"
+                        )
+                        err = LLMProviderUnavailableError(
+                            message=f"Gemini attempt {attempt} blocked before dispatch: {exh_code}.",
+                            provider=self._provider_id,
+                            task_id=request.task_id,
+                        )
+                        _attach_diag(
+                            err,
+                            category="FINANCIAL_BUDGET_EXHAUSTED",
+                            attempts_made=attempt - 1,
+                            exhaustion_reason=exh_code,
+                            cooldown_active=False,
+                            next_eligible=None,
+                            uncertain=False,
+                        )
+                        if isinstance(res_status, dict):
+                            err.reliability_diagnostics["budget_status"] = res_status
+                        raise err
+
+                t0 = self._monotonic()
+                try:
+                    if self._injected_client:
+                        resp = self._injected_client.post(endpoint, json=payload, headers=headers)
+                    else:
+                        with httpx.Client(**client_kwargs) as client:
+                            resp = client.post(endpoint, json=payload, headers=headers)
+                    t1 = self._monotonic()
+                except (httpx.TimeoutException, httpx.NetworkError) as e:
+                    cls = classify_gemini_transport_exception(e)
+                    if active_res_id and callable(attempt_settle_fn):
+                        if cls.potential_usage_incurred or cls.uncertain_execution:
+                            attempt_settle_fn(active_res_id, "UNCERTAIN_USAGE", {"reason": cls.category})
+                        else:
+                            attempt_settle_fn(active_res_id, "RELEASED", {"reason": cls.category})
+                    if cls.potential_usage_incurred:
+                        potential_usage_seen = True
+                    if cls.retryable and attempt < max_attempts:
+                        if not has_retry_coverage:
+                            cooldown_reg.release_probe_without_cooldown(scope_key)
+                            probe_settled = True
+                            raise _attach_diag(
+                                LLMProviderUnavailableError(
+                                    message="Gemini retry denied: missing multi-attempt financial budget authorization.",
+                                    provider=self._provider_id,
+                                    task_id=request.task_id,
+                                ),
+                                category="FINANCIAL_BUDGET_EXHAUSTED",
+                                attempts_made=attempt,
+                                exhaustion_reason="MISSING_RETRY_BUDGET_AUTHORIZATION",
+                                cooldown_active=False,
+                                next_eligible=None,
+                                uncertain=False,
+                            ) from e
+                        delay = policy.compute_backoff(attempt, rng=self._rng)
+                        rem_after = overall_deadline - self._monotonic()
+                        if delay >= rem_after:
+                            next_utc = cooldown_reg.record_cooldown(scope_key, policy.cooldown_seconds, "TIME_BUDGET_EXHAUSTED")
+                            raise _attach_diag(
+                                LLMProviderUnavailableError(
+                                    message=f"Gemini {cls.reason}; retry delay exceeds remaining deadline.",
+                                    provider=self._provider_id,
+                                    task_id=request.task_id,
+                                ),
+                                category=cls.category,
+                                attempts_made=attempt,
+                                exhaustion_reason="TIME_BUDGET_EXHAUSTED",
+                                cooldown_active=bool(next_utc),
+                                next_eligible=next_utc,
+                                uncertain=False,
+                            ) from e
+                        if callable(retry_budget_check) and not retry_budget_check(attempt + 1):
+                            cooldown_reg.release_probe_without_cooldown(scope_key)
+                            raise _attach_diag(
+                                LLMProviderUnavailableError(
+                                    message="Gemini retry halted: remaining authorized financial budget insufficient.",
+                                    provider=self._provider_id,
+                                    task_id=request.task_id,
+                                ),
+                                category="FINANCIAL_BUDGET_EXHAUSTED",
+                                attempts_made=attempt,
+                                exhaustion_reason="FINANCIAL_BUDGET_EXHAUSTED",
+                                cooldown_active=False,
+                                next_eligible=None,
+                                uncertain=False,
+                            ) from e
+                        logger.warning(
+                            "Gemini transient transport failure (%s); backing off %.2fs (attempt=%d/%d)",
+                            cls.category,
+                            delay,
+                            attempt,
+                            max_attempts,
+                        )
+                        self._sleep(delay)
+                        continue
+
+                    if cls.retryable:
+                        next_utc = cooldown_reg.record_cooldown(scope_key, policy.cooldown_seconds, cls.category)
+                        cd_active = bool(next_utc)
+                        exh = "MAX_ATTEMPTS_EXHAUSTED"
+                    else:
+                        cooldown_reg.release_probe_without_cooldown(scope_key)
+                        next_utc = None
+                        cd_active = False
+                        exh = "NON_RETRYABLE_UNCERTAIN" if cls.uncertain_execution else "NON_RETRYABLE"
+
+                    if isinstance(e, httpx.TimeoutException):
+                        cat = classify_httpx_timeout(e)
+                        raise _attach_diag(
+                            LLMTimeoutError(
+                                message=f"Request timed out after {per_attempt_timeout:.1f}s ({cat}).",
+                                provider=self._provider_id,
+                                task_id=request.task_id,
+                                timeout_category=cat,
+                            ),
+                            category=cls.category,
+                            attempts_made=attempt,
+                            exhaustion_reason=exh,
+                            cooldown_active=cd_active,
+                            next_eligible=next_utc,
+                            uncertain=cls.uncertain_execution,
+                        ) from e
+                    raise _attach_diag(
+                        LLMProviderUnavailableError(
+                            message=f"Gemini transport failure ({cls.category}): {cls.reason}.",
+                            provider=self._provider_id,
+                            task_id=request.task_id,
+                        ),
+                        category=cls.category,
+                        attempts_made=attempt,
+                        exhaustion_reason=exh,
+                        cooldown_active=cd_active,
+                        next_eligible=next_utc,
+                        uncertain=cls.uncertain_execution,
+                    ) from e
+
+                except Exception:
+                    if active_res_id and callable(attempt_settle_fn):
+                        attempt_settle_fn(
+                            active_res_id,
+                            "UNCERTAIN_USAGE",
+                            {"reason": "UNEXPECTED_DISPATCH_EXCEPTION"},
+                        )
+                    raise
+
+                latency_ms = max(0.0, (t1 - t0) * 1000.0)
+
+                if resp.status_code == 200:
+                    try:
+                        parsed = self._parse_response_body(resp, request, model, latency_ms)
+                    except Exception:
+                        if active_res_id and callable(attempt_settle_fn):
+                            attempt_settle_fn(active_res_id, "UNCERTAIN_USAGE", {"reason": "HTTP_200_PARSE_FAILED"})
+                        raise
+                    usage_missing = parsed.input_tokens is None or parsed.output_tokens is None
+                    if active_res_id and callable(attempt_settle_fn):
+                        if usage_missing:
+                            # Never fabricate $0 confirmed cost when provider omits usage
+                            attempt_settle_fn(
+                                active_res_id,
+                                "UNCERTAIN_USAGE",
+                                {"reason": "HTTP_200_USAGE_MISSING"},
+                            )
+                        else:
+                            attempt_settle_fn(
+                                active_res_id,
+                                "CONFIRMED",
+                                {
+                                    "input_tokens": parsed.input_tokens,
+                                    "output_tokens": parsed.output_tokens,
+                                    "reason": "HTTP_200_CONFIRMED",
+                                },
+                            )
+                    cooldown_reg.record_success(scope_key)
+                    probe_settled = True
+                    diag_ok = {
+                        "provider": self._provider_id,
+                        "model": model,
+                        "error_classification": "SUCCESS",
+                        "attempts_made": attempt,
+                        "max_attempts": max_attempts,
+                        "retry_exhaustion_reason": None,
+                        "cooldown_active": False,
+                        "next_eligible_retry_utc": None,
+                        "usage_certainty": "unknown" if usage_missing else "confirmed",
+                        "uncertain_execution": False,
+                    }
+                    self.last_reliability_diagnostics = diag_ok
+                    if hasattr(parsed, "raw_metadata"):
+                        if parsed.raw_metadata is None:
+                            parsed.raw_metadata = {}
+                        if isinstance(parsed.raw_metadata, dict):
+                            parsed.raw_metadata["reliability_diagnostics"] = diag_ok
+                    logger.info(
+                        "LLM provider request succeeded (provider=%s, status=200, attempt=%d/%d, elapsed_ms=%.1f)",
+                        self._provider_id,
+                        attempt,
+                        max_attempts,
+                        latency_ms,
+                    )
+                    return parsed
+
+                cls = classify_gemini_http_failure(resp)
+                if active_res_id and callable(attempt_settle_fn):
+                    if cls.potential_usage_incurred or cls.uncertain_execution:
+                        attempt_settle_fn(active_res_id, "UNCERTAIN_USAGE", {"reason": cls.category})
+                    else:
+                        attempt_settle_fn(active_res_id, "RELEASED", {"reason": cls.category})
+                if cls.potential_usage_incurred:
+                    potential_usage_seen = True
+
+                if cls.retryable and attempt < max_attempts:
+                    if not has_retry_coverage:
+                        cooldown_reg.release_probe_without_cooldown(scope_key)
+                        probe_settled = True
+                        err = self._parse_http_error(resp, request.task_id)
+                        raise _attach_diag(
+                            err,
+                            category="FINANCIAL_BUDGET_EXHAUSTED",
+                            attempts_made=attempt,
+                            exhaustion_reason="MISSING_RETRY_BUDGET_AUTHORIZATION",
+                            cooldown_active=False,
+                            next_eligible=None,
+                            uncertain=cls.uncertain_execution,
+                        )
+                    if cls.retry_after_seconds is not None:
+                        delay = cls.retry_after_seconds
+                    else:
+                        delay = policy.compute_backoff(attempt, rng=self._rng)
+
+                    rem_after = overall_deadline - self._monotonic()
+                    if delay >= rem_after:
+                        eff_cd = max(policy.cooldown_seconds, cls.retry_after_seconds or 0.0)
+                        exh_reason = (
+                            "RETRY_AFTER_EXCEEDS_DEADLINE"
+                            if cls.retry_after_seconds is not None
+                            else "TIME_BUDGET_EXHAUSTED"
+                        )
+                        next_utc = cooldown_reg.record_cooldown(scope_key, eff_cd, exh_reason)
+                        err = self._parse_http_error(resp, request.task_id)
+                        raise _attach_diag(
+                            err,
+                            category=cls.category,
+                            attempts_made=attempt,
+                            exhaustion_reason=exh_reason,
+                            cooldown_active=bool(next_utc),
+                            next_eligible=next_utc,
+                            uncertain=cls.uncertain_execution,
+                        )
+
+                    if callable(retry_budget_check) and not retry_budget_check(attempt + 1):
+                        cooldown_reg.release_probe_without_cooldown(scope_key)
+                        err = self._parse_http_error(resp, request.task_id)
+                        raise _attach_diag(
+                            err,
+                            category="FINANCIAL_BUDGET_EXHAUSTED",
+                            attempts_made=attempt,
+                            exhaustion_reason="FINANCIAL_BUDGET_EXHAUSTED",
+                            cooldown_active=False,
+                            next_eligible=None,
+                            uncertain=cls.uncertain_execution,
+                        )
+
+                    logger.warning(
+                        "Gemini transient HTTP %d (%s); backing off %.2fs (attempt=%d/%d, elapsed_ms=%.1f)",
+                        resp.status_code,
+                        cls.category,
+                        delay,
+                        attempt,
+                        max_attempts,
+                        latency_ms,
+                    )
+                    self._sleep(delay)
+                    continue
+
+                # Non-retryable error or retries exhausted
+                if cls.retryable:
+                    eff_cd = max(policy.cooldown_seconds, cls.retry_after_seconds or 0.0)
+                    next_utc = cooldown_reg.record_cooldown(scope_key, eff_cd, cls.category)
+                    cd_active = bool(next_utc)
+                    exh_reason = "MAX_ATTEMPTS_EXHAUSTED"
+                else:
+                    cooldown_reg.release_probe_without_cooldown(scope_key)
+                    next_utc = None
+                    cd_active = False
+                    exh_reason = "NON_RETRYABLE_UNCERTAIN" if cls.uncertain_execution else "NON_RETRYABLE"
+
+                logger.error(
+                    "Gemini request failed (status=%d, category=%s, exhaustion=%s, attempt=%d/%d, elapsed_ms=%.1f)",
+                    resp.status_code,
+                    cls.category,
+                    exh_reason,
+                    attempt,
+                    max_attempts,
+                    latency_ms,
+                )
+                probe_settled = True
+                err = self._parse_http_error(resp, request.task_id)
+                raise _attach_diag(
+                    err,
+                    category=cls.category,
+                    attempts_made=attempt,
+                    exhaustion_reason=exh_reason,
+                    cooldown_active=cd_active,
+                    next_eligible=next_utc,
+                    uncertain=cls.uncertain_execution,
+                )
+        finally:
+            if not probe_settled:
+                cooldown_reg.release_probe_without_cooldown(scope_key)
+
         raise LLMProviderUnavailableError(
-            message=f"{self._provider_id.capitalize()} service temporarily unavailable (retries exhausted)",
+            message="Gemini service temporarily unavailable (retries exhausted)",
             provider=self._provider_id,
             task_id=request.task_id,
         )

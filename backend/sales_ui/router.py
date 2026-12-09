@@ -5820,40 +5820,64 @@ async def candidate_research_view(
     # 1. Check in-memory session cache first
     research_res = _RESEARCH_SESSION_CACHE.get(candidate_id)
 
-    # 2. If not in memory, check persistent ResearchSnapshotStore (zero external network calls!)
-    snap_store = ResearchSnapshotStore()
+    # 2. If not in memory, check persistent ResearchSnapshotStore (zero external network calls, zero DDL on GET!)
+    snap_store = ResearchSnapshotStore(init_db=False)
     latest_snapshot = None
-    if not research_res:
-        latest_snapshot = snap_store.get_latest_snapshot(candidate_id)
-        if latest_snapshot:
-            research_res = load_research_from_snapshot(latest_snapshot, use_llm=False)
-            _RESEARCH_SESSION_CACHE[candidate_id] = research_res
-    else:
-        if research_res.snapshot_id:
-            latest_snapshot = snap_store.get_snapshot_by_id(research_res.snapshot_id)
+    has_snap_db = snap_store.db_path.exists()
+    if has_snap_db:
+        try:
+            if not research_res:
+                latest_snapshot = snap_store.get_latest_snapshot(candidate_id)
+                if latest_snapshot:
+                    research_res = load_research_from_snapshot(latest_snapshot, use_llm=False)
+                    _RESEARCH_SESSION_CACHE[candidate_id] = research_res
+            else:
+                if research_res.snapshot_id:
+                    latest_snapshot = snap_store.get_snapshot_by_id(research_res.snapshot_id)
+        except Exception:
+            latest_snapshot = None
 
     # 3. If still no snapshot exists, do NOT crawl implicitly! Show explicit action view.
     proposed_rec = None
     if research_res:
         proposed_rec = convert_research_to_lead_record(research_res, existing_record=current_reg)
 
-    historical_snapshots = snap_store.list_snapshots_for_candidate(candidate_id)
+    historical_snapshots = []
+    if has_snap_db:
+        try:
+            historical_snapshots = snap_store.list_snapshots_for_candidate(candidate_id)
+        except Exception:
+            historical_snapshots = []
 
     # V2.1: Retrieve latest durable LLM analysis record bound strictly to active snapshot_id (P1-A)
     latest_analysis = None
     latest_successful_analysis = None
-    if latest_snapshot:
-        latest_analysis = snap_store.get_latest_analysis(candidate_id, snapshot_id=latest_snapshot.snapshot_id)
-        latest_successful_analysis = snap_store.get_latest_successful_analysis(candidate_id, snapshot_id=latest_snapshot.snapshot_id)
+    if latest_snapshot and has_snap_db:
+        try:
+            latest_analysis = snap_store.get_latest_analysis(candidate_id, snapshot_id=latest_snapshot.snapshot_id)
+            latest_successful_analysis = snap_store.get_latest_successful_analysis(candidate_id, snapshot_id=latest_snapshot.snapshot_id)
+        except Exception:
+            latest_analysis = None
+            latest_successful_analysis = None
 
     # Preflight estimation and server-side operator authorization token for next LLM analysis (P1-B)
     analysis_preflight = None
     analysis_auth_token = None
+    est_next_attempt_micro = 0
     if latest_snapshot and latest_snapshot.pages_succeeded > 0:
         try:
             from sales_engine.research.company_analysis_service import estimate_analysis_preflight
             from sales_engine.research.pricing_config import generate_analysis_auth_token
+            from sales_engine.research.research_budget import calculate_cost_micro_usd
             analysis_preflight = estimate_analysis_preflight(latest_snapshot, provider_id="gemini", model="gemini-3.5-flash-lite")
+            chunks_planned = max(1, int(analysis_preflight.get("chunks_count", 1) or 1))
+            avg_chunk_chars = int(analysis_preflight.get("total_context_chars", 0) or 0) // chunks_planned
+            est_next_attempt_micro = calculate_cost_micro_usd(
+                input_tokens=int(avg_chunk_chars / 4.0) + 500,
+                output_tokens=1500,
+                provider="gemini",
+                model="gemini-3.5-flash-lite",
+            )
             # Generate cryptographic authorization token for operator's confirmation
             analysis_auth_token = generate_analysis_auth_token(
                 candidate_id=candidate_id,
@@ -5864,6 +5888,68 @@ async def candidate_research_view(
             )
         except Exception:
             pass
+
+    # Read-only durable research budget, cooldown, legacy & uncertain replay view (zero mutations on GET)
+    budget_view = None
+    try:
+        from sales_engine.research.research_budget import (
+            BUDGET_LEVELS_MICRO_USD,
+            DEFAULT_BUDGET_LEVEL,
+            micro_to_usd,
+            next_eligible_budget_level,
+        )
+        if has_snap_db:
+            bstore_ro = snap_store.get_budget_store(apply_migrations=False)
+            budget_view = bstore_ro.get_operator_budget_view(
+                candidate_id,
+                snapshot_id=latest_snapshot.snapshot_id if latest_snapshot else None,
+                provider="gemini",
+                model="gemini-3.5-flash-lite",
+                api_key=os.environ.get("GEMINI_API_KEY", ""),
+                estimated_next_attempt_micro_usd=est_next_attempt_micro,
+            )
+        else:
+            from sales_engine.llm_gateway.gemini_reliability import GLOBAL_GEMINI_COOLDOWN, build_cooldown_scope_key
+            cd_st = {"cooldown_active": False, "next_eligible_retry_utc": None, "reason": ""}
+            g_key = os.environ.get("GEMINI_API_KEY", "")
+            if g_key:
+                cd_st = GLOBAL_GEMINI_COOLDOWN.get_status(
+                    build_cooldown_scope_key("gemini", "gemini-3.5-flash-lite", g_key)
+                )
+            cap_m = BUDGET_LEVELS_MICRO_USD[DEFAULT_BUDGET_LEVEL]
+            budget_view = {
+                "cycle_id": None,
+                "candidate_id": candidate_id,
+                "budget_level": DEFAULT_BUDGET_LEVEL,
+                "authorized_cap_micro_usd": cap_m,
+                "authorized_cap_usd": micro_to_usd(cap_m),
+                "confirmed_cost_micro_usd": 0,
+                "confirmed_cost_usd": 0.0,
+                "unsettled_potential_micro_usd": 0,
+                "unsettled_potential_usd": 0.0,
+                "available_budget_micro_usd": cap_m,
+                "available_budget_usd": micro_to_usd(cap_m),
+                "estimated_next_attempt_micro_usd": est_next_attempt_micro,
+                "estimated_next_attempt_usd": micro_to_usd(est_next_attempt_micro),
+                "next_eligible_budget_tier": next_eligible_budget_level(DEFAULT_BUDGET_LEVEL),
+                "budget_exhaustion_reason": (
+                    "RESEARCH_BUDGET_EXHAUSTED" if est_next_attempt_micro > cap_m else None
+                ),
+                "cooldown_active": bool(cd_st["cooldown_active"]),
+                "next_eligible_retry_utc": cd_st["next_eligible_retry_utc"],
+                "cooldown_reason": cd_st["reason"] or None,
+                "legacy_adopted": False,
+                "legacy_has_unbounded_exposure": False,
+                "legacy_exposure_block_reason": None,
+                "legacy_unbounded_attempts": [],
+                "uncertain_replay_state": {
+                    "blocked": False,
+                    "pending_uncertain_reservations": [],
+                    "active_approvals": [],
+                },
+            }
+    except Exception:
+        budget_view = None
 
     # If an analysis record exists and has valid proposed fields, overlay them onto proposed_rec
     # Preserve latest successful analysis proposals if later attempt failed
@@ -5934,6 +6020,8 @@ async def candidate_research_view(
                 pipeline_status = "Provider Not Configured"
             elif latest_analysis.status == "SCHEMA_INVALID":
                 pipeline_status = "Analysis Failed (Schema Invalid)"
+            elif latest_analysis.status == "RESEARCH_BUDGET_EXHAUSTED":
+                pipeline_status = "Analysis Paused (Budget Exhausted)"
             elif latest_analysis.status == "TIMEOUT":
                 pipeline_status = "Analysis Incomplete (Timeout)"
             elif latest_analysis.status in ("INCOMPLETE", "PARTIAL"):
@@ -6004,6 +6092,7 @@ async def candidate_research_view(
             "finalization_checks": finalization_checks,
             "analysis_preflight": analysis_preflight,
             "analysis_auth_token": analysis_auth_token,
+            "budget_view": budget_view,
             "pipeline_status": pipeline_status,
             "chunk_stats": chunk_stats,
             "is_malformed_contact_email": is_malformed_contact_email(current_reg.contact_email_addresses if current_reg else None),
@@ -6096,6 +6185,36 @@ async def crawl_candidate_website_action(
     )
 
 
+def _check_research_governance_block(svcs: Dict[str, Any], cand: Any) -> Optional[RedirectResponse]:
+    """
+    Combined governance guard for research analysis & budget endpoints:
+    Prevents archived, suppressed/DNC, or excluded companies from executing paid
+    Gemini analysis or modifying research budget/replay authorization.
+    """
+    cid = cand.candidate_id
+    if getattr(cand, "archived_at", None):
+        err_msg = "Cannot perform research or budget action: Candidate is archived."
+        return RedirectResponse(
+            f"/sales/candidates/{cid}?error={quote(err_msg)}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+    if getattr(cand, "suppressed", False):
+        err_msg = "Cannot perform research or budget action: Candidate is suppressed / DNC."
+        return RedirectResponse(
+            f"/sales/candidates/{cid}?error={quote(err_msg)}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+    cdom = getattr(cand, "company_domain", None) or getattr(cand, "domain", None)
+    cname = getattr(cand, "company_name", None) or getattr(cand, "name", "")
+    if svcs["exclusion_store"].is_company_excluded(candidate_id=cid, company_domain=cdom, company_name=cname):
+        err_msg = "Cannot perform research or budget action: Company is in the Excluded Companies Registry."
+        return RedirectResponse(
+            f"/sales/candidates/{cid}?error={quote(err_msg)}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+    return None
+
+
 @router.post("/candidates/{candidate_id}/analyze")
 async def analyze_candidate_snapshot_action(
     candidate_id: str,
@@ -6104,7 +6223,10 @@ async def analyze_candidate_snapshot_action(
     snapshot_id: Optional[str] = Form(None),
     auth_token: Optional[str] = Form(None),
     operator_confirmed: Optional[str] = Form(None),
-    csrf: None = Depends(validate_csrf)
+    replay_approval_id: Optional[str] = Form(None),
+    replay_approval_nonce: Optional[str] = Form(None),
+    operator: OperatorUser = Depends(require_authenticated_operator),
+    csrf: None = Depends(validate_csrf),
 ):
     """
     Stage 2: Analyze Saved Snapshot with LLM.
@@ -6120,6 +6242,9 @@ async def analyze_candidate_snapshot_action(
     cand = svcs["cand_store"].get_by_id(candidate_id)
     if not cand:
         raise HTTPException(status_code=404, detail="Candidate not found")
+    gov_block = _check_research_governance_block(svcs, cand)
+    if gov_block is not None:
+        return gov_block
 
     snap_store = ResearchSnapshotStore()
     # Resolve snapshot: if snapshot_id provided, bind to it explicitly, else latest
@@ -6186,6 +6311,14 @@ async def analyze_candidate_snapshot_action(
                 status_code=status.HTTP_303_SEE_OTHER,
             )
 
+        replay_approval_payload = None
+        if replay_approval_id and replay_approval_id.strip() and replay_approval_nonce and replay_approval_nonce.strip():
+            replay_approval_payload = {
+                "approval_id": replay_approval_id.strip(),
+                "nonce": replay_approval_nonce.strip(),
+                "operator_id": operator.username,
+            }
+
         # Offload blocking HTTP I/O from FastAPI event loop using asyncio.to_thread
         rec = await asyncio.to_thread(
             execute_company_analysis,
@@ -6197,6 +6330,8 @@ async def analyze_candidate_snapshot_action(
             auth_token=auth_token,
             require_auth=True,
             max_approved_budget_usd=max_budget,
+            operator_id=operator.username,
+            uncertain_replay_approval=replay_approval_payload,
         )
     finally:
         _ANALYSIS_SUBMISSION_LOCKS.discard(lock_key)
@@ -6219,6 +6354,252 @@ async def analyze_candidate_snapshot_action(
         del _RESEARCH_SESSION_CACHE[candidate_id]
 
     msg = f"LLM analysis completed successfully ({rec.provider}/{rec.model}). Review proposed 13 fields below."
+    return RedirectResponse(
+        f"/sales/candidates/{candidate_id}/research?message={quote(msg)}",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+@router.post("/candidates/{candidate_id}/research/budget-upgrade")
+async def upgrade_research_budget_action(
+    candidate_id: str,
+    target_level: str = Form(...),
+    expected_cycle_id: Optional[str] = Form(None),
+    expected_level: Optional[str] = Form(None),
+    reason: str = Form(...),
+    confirm_upgrade: str = Form(...),
+    operator: OperatorUser = Depends(require_authenticated_operator),
+    csrf: None = Depends(validate_csrf),
+):
+    """
+    PHASE-02R-02G: Authenticated, CSRF-protected adaptive research budget upgrade.
+    Allows only approved cumulative tiers (EXTENDED=$0.025, DEEP=$0.050 max).
+    Never dispatches Gemini, crawls, or replays uncertain attempts.
+    """
+    from sales_engine.research.research_store import ResearchSnapshotStore
+    from sales_engine.research.research_budget import micro_to_usd
+
+    svcs = get_console_services()
+    cand = svcs["cand_store"].get_by_id(candidate_id)
+    if not cand:
+        raise HTTPException(status_code=404, detail="Candidate not found")
+    gov_block = _check_research_governance_block(svcs, cand)
+    if gov_block is not None:
+        return gov_block
+
+    if (confirm_upgrade or "").strip() != "CONFIRM":
+        return RedirectResponse(
+            f"/sales/candidates/{candidate_id}/research?error={quote('Budget upgrade rejected: explicit confirmation is required.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    tgt = (target_level or "").strip().upper()
+    if tgt not in ("EXTENDED", "DEEP"):
+        return RedirectResponse(
+            f"/sales/candidates/{candidate_id}/research?error={quote('Budget upgrade rejected: only approved tiers EXTENDED ($0.025) and DEEP ($0.050 max) are permitted.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    clean_reason = (reason or "").strip()
+    if not clean_reason:
+        return RedirectResponse(
+            f"/sales/candidates/{candidate_id}/research?error={quote('Budget upgrade rejected: auditable operator reason is required.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    snap_store = ResearchSnapshotStore()
+    bstore = snap_store.get_budget_store()
+    cycle = bstore.get_or_create_active_cycle(candidate_id, operator_id=operator.username)
+
+    if expected_cycle_id and expected_cycle_id.strip() and cycle.cycle_id != expected_cycle_id.strip():
+        return RedirectResponse(
+            f"/sales/candidates/{candidate_id}/research?error={quote('Budget upgrade rejected: stale or mismatched research cycle identity.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+    if expected_level and expected_level.strip() and cycle.budget_level != expected_level.strip().upper():
+        return RedirectResponse(
+            f"/sales/candidates/{candidate_id}/research?error={quote('Budget upgrade rejected: stale budget tier (already updated). Please review current status.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    try:
+        updated = bstore.upgrade_cycle_budget(
+            cycle.cycle_id,
+            new_level=tgt,
+            operator_id=operator.username,
+            reason=clean_reason,
+        )
+    except ValueError as exc:
+        return RedirectResponse(
+            f"/sales/candidates/{candidate_id}/research?error={quote(f'Budget upgrade rejected: {exc}')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    msg = (
+        f"Research budget ceiling updated to {updated.budget_level} "
+        f"(${micro_to_usd(updated.authorized_cap_micro_usd):.3f} cumulative) for cycle {updated.cycle_id}. "
+        f"No provider request was dispatched."
+    )
+    return RedirectResponse(
+        f"/sales/candidates/{candidate_id}/research?message={quote(msg)}",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+@router.post("/candidates/{candidate_id}/research/approve-uncertain-replay")
+async def approve_uncertain_replay_action(
+    candidate_id: str,
+    uncertain_reservation_id: str = Form(...),
+    expected_cycle_id: str = Form(...),
+    reason: str = Form(...),
+    confirm_replay: str = Form(...),
+    operator: OperatorUser = Depends(require_authenticated_operator),
+    csrf: None = Depends(validate_csrf),
+):
+    """
+    PHASE-02R-02G: Authenticated, CSRF-protected single-use uncertain replay approval.
+    Binds approval to the exact uncertain attempt, active cycle, operator, and cost disclosure.
+    Never dispatches Gemini automatically.
+    """
+    from sales_engine.research.research_store import ResearchSnapshotStore
+
+    svcs = get_console_services()
+    cand = svcs["cand_store"].get_by_id(candidate_id)
+    if not cand:
+        raise HTTPException(status_code=404, detail="Candidate not found")
+    gov_block = _check_research_governance_block(svcs, cand)
+    if gov_block is not None:
+        return gov_block
+
+    if (confirm_replay or "").strip() != "CONFIRM":
+        return RedirectResponse(
+            f"/sales/candidates/{candidate_id}/research?error={quote('Uncertain replay approval rejected: explicit confirmation is required.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    clean_reason = (reason or "").strip()
+    if not clean_reason:
+        return RedirectResponse(
+            f"/sales/candidates/{candidate_id}/research?error={quote('Uncertain replay approval rejected: explicit operator reason is required.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    snap_store = ResearchSnapshotStore()
+    bstore = snap_store.get_budget_store()
+    view = bstore.get_operator_budget_view(candidate_id)
+    active_cycle_id = view.get("cycle_id")
+    if not active_cycle_id or active_cycle_id != (expected_cycle_id or "").strip():
+        return RedirectResponse(
+            f"/sales/candidates/{candidate_id}/research?error={quote('Uncertain replay approval rejected: stale or cross-candidate research cycle.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    try:
+        appr = bstore.create_uncertain_replay_approval(
+            cycle_id=active_cycle_id,
+            candidate_id=candidate_id,
+            uncertain_reservation_id=(uncertain_reservation_id or "").strip(),
+            operator_id=operator.username,
+            reason=clean_reason,
+        )
+    except ValueError as exc:
+        return RedirectResponse(
+            f"/sales/candidates/{candidate_id}/research?error={quote(f'Uncertain replay approval rejected: {exc}')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    msg = (
+        f"Single-use uncertain replay approval {appr['approval_id']} created for attempt "
+        f"{appr['uncertain_reservation_id']} (disclosed exposure ${appr['disclosed_exposure_usd']:.6f}). "
+        f"Click Analyze/Resume to execute; no provider call was dispatched."
+    )
+    return RedirectResponse(
+        f"/sales/candidates/{candidate_id}/research?message={quote(msg)}",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+@router.post("/candidates/{candidate_id}/research/reconcile-legacy")
+async def reconcile_legacy_exposure_action(
+    candidate_id: str,
+    expected_cycle_id: Optional[str] = Form(None),
+    reconciled_additional_usd: str = Form(...),
+    evidence_ref: Optional[str] = Form(None),
+    reason: str = Form(...),
+    confirm_reconcile: str = Form(...),
+    operator: OperatorUser = Depends(require_authenticated_operator),
+    csrf: None = Depends(validate_csrf),
+):
+    """
+    PHASE-02R-02G: Authenticated, CSRF-protected legacy unbounded exposure reconciliation.
+    Enforces auditable positive conservative bound or structured billing evidence_ref.
+    Never exposes a generic reset or arbitrary zero-cost bypass.
+    """
+    from decimal import Decimal, InvalidOperation
+    from sales_engine.research.research_store import ResearchSnapshotStore
+    from sales_engine.research.research_budget import usd_to_micro_ceil, micro_to_usd
+
+    svcs = get_console_services()
+    cand = svcs["cand_store"].get_by_id(candidate_id)
+    if not cand:
+        raise HTTPException(status_code=404, detail="Candidate not found")
+    gov_block = _check_research_governance_block(svcs, cand)
+    if gov_block is not None:
+        return gov_block
+
+    if (confirm_reconcile or "").strip() != "CONFIRM":
+        return RedirectResponse(
+            f"/sales/candidates/{candidate_id}/research?error={quote('Legacy reconciliation rejected: explicit confirmation is required.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    clean_reason = (reason or "").strip()
+    if not clean_reason:
+        return RedirectResponse(
+            f"/sales/candidates/{candidate_id}/research?error={quote('Legacy reconciliation rejected: auditable operator reason is required.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    try:
+        dec_val = Decimal((reconciled_additional_usd or "").strip())
+        if not dec_val.is_finite() or dec_val < Decimal("0"):
+            raise ValueError("Amount must be a finite non-negative USD value.")
+    except (InvalidOperation, ValueError) as exc:
+        return RedirectResponse(
+            f"/sales/candidates/{candidate_id}/research?error={quote(f'Legacy reconciliation rejected: invalid USD amount ({exc}).')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    add_micro = usd_to_micro_ceil(dec_val)
+    snap_store = ResearchSnapshotStore()
+    bstore = snap_store.get_budget_store()
+    cycle = bstore.get_or_create_active_cycle(candidate_id, operator_id=operator.username)
+
+    if expected_cycle_id and expected_cycle_id.strip() and cycle.cycle_id != expected_cycle_id.strip():
+        return RedirectResponse(
+            f"/sales/candidates/{candidate_id}/research?error={quote('Legacy reconciliation rejected: stale or cross-candidate research cycle.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    try:
+        updated = bstore.reconcile_legacy_exposure(
+            cycle.cycle_id,
+            operator_id=operator.username,
+            reconciled_additional_micro_usd=add_micro,
+            reason=clean_reason,
+            evidence_ref=(evidence_ref or "").strip() or None,
+        )
+    except ValueError as exc:
+        return RedirectResponse(
+            f"/sales/candidates/{candidate_id}/research?error={quote(f'Legacy reconciliation rejected: {exc}')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    msg = (
+        f"Legacy exposure reconciled (+${micro_to_usd(add_micro):.6f} recorded; "
+        f"total legacy confirmed ${micro_to_usd(updated.legacy_confirmed_micro_usd):.6f}). "
+        f"No provider call was dispatched."
+    )
     return RedirectResponse(
         f"/sales/candidates/{candidate_id}/research?message={quote(msg)}",
         status_code=status.HTTP_303_SEE_OTHER,
