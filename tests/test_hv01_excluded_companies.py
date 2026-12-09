@@ -126,8 +126,8 @@ def test_02_exclude_already_qualified_candidate(isolated_hv01_env):
     )
     cand_store.save_candidate(c)
 
-    # Pre-exclusion: Qualified
-    state_before = project_candidate_lifecycle(c)
+    # Pre-exclusion: Qualified (with finalized Research)
+    state_before = project_candidate_lifecycle(c, has_snapshot=True, lead_register_status="OPERATOR_REVIEWED")
     assert state_before.is_qualified_lead is True
     assert state_before.primary_queue == CandidateQueueType.QUALIFIED
 

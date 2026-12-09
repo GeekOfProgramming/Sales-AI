@@ -447,6 +447,8 @@ def is_candidate_qualified_lead(cand: Any) -> bool:
     - OR discovery_status in ('qualified', 'qualified_for_enrichment')
     AND is not explicitly rejected or suppressed in qualification outcome.
     """
+    if getattr(cand, "archived_at", None):
+        return False
     outcome = getattr(cand, "qualification_outcome", None)
     if hasattr(outcome, "value"):
         outcome = outcome.value
@@ -2300,6 +2302,8 @@ def is_candidate_outreach_eligible(
     - not watchlist
     - non-qualified outcomes (watchlist, known_company, reengagement_review, suppressed, reject, research_more) strictly ineligible
     """
+    if getattr(cand, "archived_at", None):
+        return False
     outcome = getattr(cand, "qualification_outcome", None)
     if hasattr(outcome, "value"):
         outcome = outcome.value
@@ -5149,120 +5153,21 @@ async def candidates_list_view(
     store = svcs["cand_store"]
     lifecycle_svc = CandidateLifecycleService(store)
 
-    # 1. Authoritative queue counts across entire database without arbitrary truncation
-    queue_counts = lifecycle_svc.compute_queue_counts()
+    # 1. Authoritative single-pass lifecycle projection & queue counts (zero N+1 queries)
+    projected_items, lc_ctx, queue_counts = lifecycle_svc.project_all_candidates()
+    snapshot_map = lc_ctx["snapshot_map"]
+    lr_map = lc_ctx["lr_map"]
+    contact_map = lc_ctx["contact_map"]
+    supp_domains = lc_ctx["supp_domains"]
+    excl_cids = lc_ctx["excl_cids"]
+    excl_domains = lc_ctx["excl_domains"]
+    excl_names = lc_ctx["excl_names"]
 
-    # 2. Retrieve all candidates
-    all_cands = store.list_candidates()
-
-    # Pre-collect snapshot IDs, lead register statuses, and suppression domains in bulk
-    snap_cids = set()
-    snapshot_map = {}
-    lr_map = {}
-    contact_map = {}
-    supp_domains = set()
-
-    try:
-        with store._get_connection() as conn:
-            # Check research_snapshots table
-            try:
-                snap_rows = conn.execute("SELECT candidate_id, snapshot_id FROM research_snapshots").fetchall()
-                for r in snap_rows:
-                    snap_cids.add(r[0])
-                    if r[0] not in snapshot_map:
-                        snapshot_map[r[0]] = r[1]
-            except Exception:
-                pass
-
-            # Check lead_register_records table
-            try:
-                lr_rows = conn.execute("SELECT candidate_id, verification_status FROM lead_register_records").fetchall()
-                for r in lr_rows:
-                    lr_map[r[0]] = r[1]
-            except Exception:
-                pass
-
-            # Check candidate_contacts table
-            try:
-                cur = conn.cursor()
-                cur.execute("SELECT candidate_id, COUNT(*), SUM(CASE WHEN email_status = 'verified' THEN 1 ELSE 0 END) FROM candidate_contacts GROUP BY candidate_id")
-                for cr in cur.fetchall():
-                    contact_map[cr[0]] = (cr[1] or 0, cr[2] or 0)
-            except Exception:
-                pass
-
-            # Check suppression_list table
-            try:
-                cur = conn.cursor()
-                cur.execute("SELECT company_domain FROM suppression_list WHERE company_domain IS NOT NULL")
-                for sr in cur.fetchall():
-                    if sr[0]:
-                        supp_domains.add(sr[0].strip().lower())
-            except Exception:
-                pass
-    except Exception:
-        pass
-
-    # Query active exclusions
-    excl_cids = {}
-    excl_domains = {}
-    try:
-        with store._get_connection() as conn:
-            r_has = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='excluded_companies' LIMIT 1").fetchone()
-            if r_has:
-                for r in conn.execute("SELECT candidate_id, canonical_domain, exclusion_reason FROM excluded_companies WHERE exclusion_status = 'ACTIVE'").fetchall():
-                    if r[0]:
-                        excl_cids[r[0]] = r[2]
-                    if r[1]:
-                        excl_domains[r[1].lower()] = r[2]
-    except Exception:
-        pass
-
-    # Also check external research cache if available
-    res_cache_path = Path("data/research_snapshots/research_cache.sqlite3")
-    if res_cache_path.exists():
-        try:
-            import sqlite3 as sq3
-            c_conn = sq3.connect(str(res_cache_path), timeout=5.0)
-            c_cur = c_conn.cursor()
-            c_cur.execute("SELECT candidate_id, snapshot_id FROM research_snapshots")
-            for cr in c_cur.fetchall():
-                snap_cids.add(cr[0])
-                if cr[0] not in snapshot_map:
-                    snapshot_map[cr[0]] = cr[1]
-            c_conn.close()
-        except Exception:
-            pass
-
-    # 3. Project each candidate and filter by lifecycle queue
+    # 2. Filter by lifecycle queue using identical projection
     active_queue = (queue or "active").strip().lower()
 
     matched_candidates = []
-    for c in all_cands:
-        cid = getattr(c, "candidate_id", "") or ""
-        dom = (getattr(c, "company_domain", "") or "").strip().lower()
-        is_supp = dom in supp_domains if dom else False
-        has_snap = cid in snap_cids
-        lr_stat = lr_map.get(cid)
-
-        is_excl = False
-        excl_reason = None
-        if cid in excl_cids:
-            is_excl = True
-            excl_reason = excl_cids[cid]
-        elif dom and dom in excl_domains:
-            is_excl = True
-            excl_reason = excl_domains[dom]
-
-        state = project_candidate_lifecycle(
-            cand=c,
-            has_snapshot=has_snap,
-            lead_register_status=lr_stat,
-            is_suppressed_domain=is_supp,
-            is_excluded=is_excl,
-            exclusion_reason=excl_reason,
-        )
-
+    for c, state in projected_items:
         # Queue membership filter
         include_in_queue = False
         if active_queue == "active":
@@ -5277,6 +5182,10 @@ async def candidates_list_view(
             include_in_queue = state.is_active_work and state.active_subqueue == CandidateQueueType.NEEDS_CORRECTION
         elif active_queue in ("historical_pending", "historical"):
             include_in_queue = state.primary_queue == CandidateQueueType.HISTORICAL_PENDING
+        elif active_queue == "historical_confirmed":
+            include_in_queue = state.primary_queue == CandidateQueueType.ARCHIVED_HISTORICAL
+        elif active_queue == "archived":
+            include_in_queue = state.primary_queue == CandidateQueueType.ARCHIVED
         elif active_queue in ("all", "all_companies", "archive"):
             include_in_queue = True
         else:
@@ -5288,18 +5197,24 @@ async def candidates_list_view(
 
         matched_candidates.append((c, state))
 
-    # 4. Secondary filters (q, status, tier, country, city)
+    # 3. Secondary filters (q, status, tier, country, city) — compute per-item fields cleanly
     filtered = []
     for c, state in matched_candidates:
+        cid = (getattr(c, "candidate_id", "") or "").strip()
+        dom = (getattr(c, "company_domain", "") or "").strip().lower()
+        c_name = getattr(c, "company_name", None) or getattr(c, "name", "") or ""
+        cname_norm = c_name.strip().lower()
         c_country = getattr(c, "country", None) or ""
         c_city = getattr(c, "city", None) or ""
         raw_tier = getattr(c, "company_tier", None)
         c_tier = raw_tier.value.lower() if hasattr(raw_tier, "value") else str(raw_tier or "").lower()
         raw_status = getattr(c, "discovery_status", None)
         c_status = raw_status.value.lower() if hasattr(raw_status, "value") else str(raw_status or "").lower()
-        c_name = getattr(c, "company_name", None) or getattr(c, "name", "") or ""
-        c_domain = getattr(c, "company_domain", None) or getattr(c, "domain", "") or ""
 
+        if q:
+            q_low = q.strip().lower()
+            if q_low not in c_name.lower() and q_low not in dom and q_low not in cid.lower():
+                continue
         if country and c_country.lower() != country.strip().lower():
             continue
         if city and c_city.lower() != city.strip().lower():
@@ -5309,13 +5224,19 @@ async def candidates_list_view(
         if status and c_status != status.strip().lower():
             continue
         disc_sources = getattr(c, "source_refs", []) or []
-        primary_src = disc_sources[0] if disc_sources else None
 
-        # Excluded check
-        cand_is_excl = cid in excl_cids or (dom and dom in excl_domains)
-        cand_excl_reason = excl_cids.get(cid) or (excl_domains.get(dom) if dom else None)
-        cand_cold_allowed = bool(getattr(c, "cold_outreach_allowed", True))
-        cand_verif_status = lr_map.get(cid)
+        is_supp = (dom in supp_domains if dom else False) or bool(getattr(c, "suppressed", False))
+        cand_is_excl = bool((cid and cid in excl_cids) or (dom and dom in excl_domains) or (cname_norm and cname_norm in excl_names))
+        is_prev_contacted = c.historical_contact_status in ("contacted", "replied", "converted", "dnc") or getattr(c, "previous_outreach_detected", False)
+        cand_cold_allowed = (
+            bool(getattr(c, "cold_outreach_allowed", True))
+            and not cand_is_excl
+            and not is_supp
+            and not state.is_suppressed_or_rejected
+            and not state.is_archived
+            and not is_prev_contacted
+            and bool(cid)
+        )
 
         # Filters: source, outreach
         if source:
@@ -5333,7 +5254,7 @@ async def candidates_list_view(
                 continue
             elif o_low == "suppressed" and not is_supp:
                 continue
-            elif o_low == "contacted" and not (c.historical_contact_status in ("contacted", "replied", "converted", "dnc") or getattr(c, "previous_outreach_detected", False)):
+            elif o_low == "contacted" and not is_prev_contacted:
                 continue
 
         filtered.append((c, state))
@@ -5370,9 +5291,10 @@ async def candidates_list_view(
 
     candidates: List[CandidateListItem] = []
     for c, state in page_items:
-        cid = getattr(c, "candidate_id", "") or ""
-        dom = getattr(c, "company_domain", "") or None
-        is_supp = dom.lower() in supp_domains if dom else bool(getattr(c, "suppressed", False))
+        cid = (getattr(c, "candidate_id", "") or "").strip()
+        dom = (getattr(c, "company_domain", "") or "").strip().lower() or None
+        cname_norm = (getattr(c, "company_name", "") or getattr(c, "name", "") or "").strip().lower()
+        is_supp = (dom in supp_domains if dom else False) or bool(getattr(c, "suppressed", False))
 
         raw_bim = getattr(c, "bim_maturity", None)
         bim_display = raw_bim.value if hasattr(raw_bim, "value") else str(raw_bim or "Unknown")
@@ -5385,9 +5307,18 @@ async def candidates_list_view(
         disc_sources = getattr(c, "source_refs", []) or []
         primary_src = disc_sources[0] if disc_sources else None
 
-        cand_is_excl = bool(cid in excl_cids or (dom and dom in excl_domains))
-        cand_excl_reason = excl_cids.get(cid) or (excl_domains.get(dom) if dom else None)
-        cand_cold_allowed = bool(getattr(c, "cold_outreach_allowed", True))
+        cand_is_excl = bool((cid and cid in excl_cids) or (dom and dom in excl_domains) or (cname_norm and cname_norm in excl_names))
+        cand_excl_reason = (excl_cids.get(cid) if cid else None) or (excl_domains.get(dom) if dom else None) or (excl_names.get(cname_norm) if cname_norm else None)
+        is_prev_contacted = c.historical_contact_status in ("contacted", "replied", "converted", "dnc") or getattr(c, "previous_outreach_detected", False)
+        cand_cold_allowed = (
+            bool(getattr(c, "cold_outreach_allowed", True))
+            and not cand_is_excl
+            and not is_supp
+            and not state.is_suppressed_or_rejected
+            and not state.is_archived
+            and not is_prev_contacted
+            and bool(cid)
+        )
         cand_verif_status = lr_map.get(cid)
         subq_val = state.active_subqueue.value if (state.active_subqueue and hasattr(state.active_subqueue, "value")) else (str(state.active_subqueue) if state.active_subqueue else None)
 
@@ -5659,7 +5590,7 @@ async def candidate_detail_view(
     )
 
     # Determine company-level outreach qualification and policy eligibility
-    company_outreach_eligible = is_candidate_outreach_eligible(cand) and not is_supp and not is_contacted
+    company_outreach_eligible = is_candidate_outreach_eligible(cand) and not is_supp and not is_contacted and not is_excluded
 
     raw_contacts = svcs["cand_store"].get_contacts_for_candidate(candidate_id)
 
@@ -5820,6 +5751,10 @@ async def candidate_detail_view(
             "is_suppressed": is_supp,
             "is_previously_contacted": is_contacted,
             "is_excluded": is_excluded,
+            "is_archived": bool(getattr(cand, "archived_at", None)),
+            "archived_at": getattr(cand, "archived_at", None),
+            "archive_reason": getattr(cand, "archive_reason", None),
+            "name_matched_exclusions": svcs["exclusion_store"].find_active_exclusions_by_name(cand_name) if is_excluded else [],
             "exclusion_record": exclusion_record,
             "exclusion_audit_events": exclusion_audit_events,
             "return_params": {
@@ -7262,45 +7197,213 @@ async def exclude_candidate_action(
 async def restore_candidate_action(
     candidate_id: str,
     notes: Optional[str] = Form(None),
+    selected_registry_id: Optional[str] = Form(None),
     csrf: None = Depends(validate_csrf),
 ):
     """
-    HV-01: Reversibly restore an excluded company to consideration.
-    Does NOT automatically qualify or enable cold outreach.
-    Preserves DNC and historical communication restrictions.
+    HV-01 / 02B: Reversibly restore an excluded company using deterministic identity precedence.
+    Name-only or ambiguous matches require explicit operator selection via selected_registry_id.
+    Preserves DNC, audit history, research evidence, and historical communication restrictions.
     """
     svcs = get_console_services()
     cand = svcs["cand_store"].get_by_id(candidate_id)
     if not cand:
         raise HTTPException(status_code=404, detail="Candidate not found")
 
+    cname = getattr(cand, "company_name", None) or getattr(cand, "name", "Unnamed Company")
     note_text = notes.strip() if notes and notes.strip() else "Restored by operator"
 
-    rec = svcs["exclusion_store"].restore_company(
+    rec, was_changed = svcs["exclusion_store"].restore_company_detailed(
         registry_id_or_candidate_id=candidate_id,
         operator_note=note_text,
         operator="operator",
+        canonical_domain=getattr(cand, "company_domain", None),
+        company_name=cname,
+        selected_registry_id=selected_registry_id,
     )
+    if rec is None:
+        name_matches = svcs["exclusion_store"].find_active_exclusions_by_name(cname)
+        if name_matches:
+            choices = ", ".join(
+                f"{m.registry_id} (cid={m.candidate_id}, dom={m.canonical_domain}, reason={m.exclusion_reason.value})"
+                for m in name_matches[:5]
+            )
+            err_msg = (
+                f"Operator review required for '{cname}': deterministic identity did not match, "
+                f"and name-only exclusion match(es) exist [{choices}]. Select exact record to restore."
+            )
+        else:
+            err_msg = f"No deterministic exclusion record found for '{cname}'; restoration did not take effect."
+        return RedirectResponse(f"/sales/candidates/{candidate_id}?error={quote(err_msg)}", status_code=status.HTTP_303_SEE_OTHER)
 
-    cname = getattr(cand, "company_name", None) or getattr(cand, "name", "Unnamed Company")
     now_iso = datetime.now(timezone.utc).isoformat()
-    audit_note = f"Operator Restored: {note_text}"
-    if audit_note not in cand.qualification_reasons:
-        cand.qualification_reasons.append(audit_note)
-    cand.manual_reviewed_at = now_iso
-    cand.manual_reviewed_by = "operator"
-    cand.manual_review_notes = note_text
+    if was_changed:
+        audit_note = f"Operator Restored: {note_text}"
+        if audit_note not in cand.qualification_reasons:
+            cand.qualification_reasons.append(audit_note)
+        cand.manual_reviewed_at = now_iso
+        cand.manual_reviewed_by = "operator"
+        cand.manual_review_notes = note_text
 
-    # Outreach safety: do not automatically enable cold outreach if suppressed or contacted
-    is_supp = check_authoritative_suppression(svcs["suppression_svc"], domain=cand.company_domain)
+    # Outreach safety: do not automatically enable cold outreach if suppressed, contacted, or rejected
+    is_supp = check_authoritative_suppression(svcs["suppression_svc"], domain=cand.company_domain) or bool(getattr(cand, "suppressed", False))
     is_contacted = cand.historical_contact_status in ("contacted", "replied", "converted", "dnc") or getattr(cand, "previous_outreach_detected", False)
-    if is_supp or is_contacted:
+    if is_supp or is_contacted or str(getattr(cand, "manual_review_decision", "") or "").upper() == "REJECTED":
         cand.cold_outreach_allowed = False
 
     svcs["cand_store"].save_candidate(cand)
 
-    msg = f"Company '{cname}' RESTORED from exclusion. Returned to review pipeline with safety guards enforced."
+    if was_changed:
+        msg = f"Company '{cname}' RESTORED from exclusion. Returned to review pipeline with safety guards enforced."
+    else:
+        msg = f"Company '{cname}' was already restored; no active exclusion was changed."
     return RedirectResponse(f"/sales/candidates/{candidate_id}?message={quote(msg)}", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.post("/candidates/{candidate_id}/archive")
+async def archive_candidate_action(
+    candidate_id: str,
+    reason: str = Form("Operator archived"),
+    confirm_archive: str = Form(""),
+    csrf: None = Depends(validate_csrf),
+):
+    """02B: Explicitly archive a candidate (non-destructive, removes from active/outreach queues)."""
+    if confirm_archive.strip().upper() != "CONFIRM":
+        return RedirectResponse(
+            f"/sales/candidates/{candidate_id}?error={quote('Explicit archive confirmation is required.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+    svcs = get_console_services()
+    ok, msg = svcs["cand_store"].archive_candidate(
+        candidate_id,
+        operator_id="operator",
+        reason=reason.strip() or "Operator archived",
+    )
+    param = "message" if ok else "error"
+    return RedirectResponse(f"/sales/candidates/{candidate_id}?{param}={quote(msg)}", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.post("/candidates/{candidate_id}/unarchive")
+async def unarchive_candidate_action(
+    candidate_id: str,
+    reason: str = Form("Operator unarchived"),
+    confirm_unarchive: str = Form(""),
+    csrf: None = Depends(validate_csrf),
+):
+    """02B: Reversibly unarchive a candidate without clearing independent exclusion or DNC."""
+    if confirm_unarchive.strip().upper() != "CONFIRM":
+        return RedirectResponse(
+            f"/sales/candidates/{candidate_id}?error={quote('Explicit unarchive confirmation is required.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+    svcs = get_console_services()
+    ok, msg = svcs["cand_store"].unarchive_candidate(
+        candidate_id,
+        operator_id="operator",
+        reason=reason.strip() or "Operator unarchived",
+    )
+    param = "message" if ok else "error"
+    return RedirectResponse(f"/sales/candidates/{candidate_id}?{param}={quote(msg)}", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.get("/invalid-records")
+async def invalid_records_view(request: Request, format: Optional[str] = Query(None), message: Optional[str] = None, error: Optional[str] = None):
+    """02B: Explicit Invalid Records review payload/HTML with unambiguous rowid references."""
+    from fastapi.responses import JSONResponse
+    from sales_engine.candidates.lifecycle_service import identify_invalid_records
+    svcs = get_console_services()
+    items = identify_invalid_records(svcs["cand_store"])
+    accept = (request.headers.get("accept") or "").lower()
+    if format == "json" or ("application/json" in accept and "text/html" not in accept):
+        return JSONResponse({"count": len(items), "items": items})
+    return render_console_template(
+        request=request,
+        name="invalid_records.html",
+        context={"request": request, "active_tab": "candidates", "items": items, "message": message, "error": error},
+    )
+
+
+@router.post("/invalid-records/{record_ref}/archive")
+async def archive_invalid_record_action(
+    record_ref: str,
+    reason: str = Form("Confirmed invalid record"),
+    confirm_archive: str = Form(""),
+    record_fingerprint: Optional[str] = Form(None),
+    csrf: None = Depends(validate_csrf),
+):
+    """02B: Archive a single invalid record using an unambiguous rowid:<n> + fingerprint or unique candidate_id."""
+    if confirm_archive.strip().upper() != "CONFIRM":
+        return RedirectResponse(
+            f"/sales/invalid-records?error={quote('Explicit archive confirmation is required.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+    svcs = get_console_services()
+    ok, msg = svcs["cand_store"].archive_candidate(
+        "" if record_ref.startswith("rowid:") else record_ref,
+        operator_id="operator",
+        reason=reason.strip() or "Confirmed invalid record",
+        record_ref=record_ref,
+        expected_fingerprint=record_fingerprint,
+    )
+    param = "message" if ok else "error"
+    return RedirectResponse(f"/sales/invalid-records?{param}={quote(msg)}", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.get("/historical-reconciliation")
+async def historical_reconciliation_preview_view(request: Request, format: Optional[str] = Query(None), message: Optional[str] = None, error: Optional[str] = None):
+    """02B: Read-only Historical Reconciliation Preview (HTML + JSON)."""
+    from fastapi.responses import JSONResponse
+    from sales_engine.candidates.lifecycle_service import preview_historical_reconciliation
+    svcs = get_console_services()
+    preview = preview_historical_reconciliation(svcs["cand_store"])
+    accept = (request.headers.get("accept") or "").lower()
+    if format == "json" or ("application/json" in accept and "text/html" not in accept):
+        return JSONResponse(preview)
+    return render_console_template(
+        request=request,
+        name="historical_reconciliation.html",
+        context={"request": request, "active_tab": "candidates", "preview": preview, "message": message, "error": error},
+    )
+
+
+@router.post("/historical-reconciliation/confirm")
+async def historical_reconciliation_confirm_action(
+    request: Request,
+    preview_hash: str = Form(...),
+    selected_candidate_ids: List[str] = Form(...),
+    reason: str = Form("Operator-confirmed historical reconciliation"),
+    confirm_batch: str = Form(""),
+    csrf: None = Depends(validate_csrf),
+):
+    """02B: Authenticated, CSRF-protected explicit operator historical batch confirmation."""
+    from fastapi.responses import JSONResponse
+    from sales_engine.candidates.lifecycle_service import confirm_historical_reconciliation_batch
+    accept = (request.headers.get("accept") or "").lower()
+    if confirm_batch.strip().upper() != "CONFIRM":
+        if "application/json" in accept and "text/html" not in accept:
+            return JSONResponse({"accepted": False, "error": "Explicit batch confirmation is required."}, status_code=status.HTTP_400_BAD_REQUEST)
+        return RedirectResponse(f"/sales/historical-reconciliation?error={quote('Explicit batch confirmation is required.')}", status_code=status.HTTP_303_SEE_OTHER)
+    svcs = get_console_services()
+    res = confirm_historical_reconciliation_batch(
+        svcs["cand_store"],
+        preview_hash=preview_hash,
+        selected_candidate_ids=selected_candidate_ids,
+        operator_id="operator",
+        reason=reason,
+    )
+    if "text/html" in accept and "application/json" not in accept:
+        if res["accepted"]:
+            ok_msg = f"Confirmed {res['finalized_count']} historical records (batch {res['batch_id']})."
+            return RedirectResponse(
+                f"/sales/historical-reconciliation?message={quote(ok_msg)}",
+                status_code=status.HTTP_303_SEE_OTHER,
+            )
+        return RedirectResponse(
+            f"/sales/historical-reconciliation?error={quote(str(res.get('error') or 'Batch confirmation rejected.'))}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+    code = status.HTTP_200_OK if res["accepted"] else status.HTTP_409_CONFLICT
+    return JSONResponse(res, status_code=code)
 
 
 @router.get("/excluded-companies", response_class=HTMLResponse)
@@ -7365,7 +7468,7 @@ async def restore_excluded_company_action(
     excl_store = svcs["exclusion_store"]
 
     note_text = notes.strip() if notes and notes.strip() else "Restored by operator via registry page"
-    rec = excl_store.restore_company(
+    rec, was_changed = excl_store.restore_company_detailed(
         registry_id_or_candidate_id=registry_id,
         operator_note=note_text,
         operator="operator",
@@ -7373,13 +7476,13 @@ async def restore_excluded_company_action(
     if not rec:
         raise HTTPException(status_code=404, detail="Exclusion record not found")
 
-    # If linked to candidate, also update candidate object
-    if rec.candidate_id:
+    # If linked to candidate and newly restored, update candidate safety flags
+    if was_changed and rec.candidate_id:
         cand = svcs["cand_store"].get_by_id(rec.candidate_id)
         if cand:
-            is_supp = check_authoritative_suppression(svcs["suppression_svc"], domain=cand.company_domain)
+            is_supp = check_authoritative_suppression(svcs["suppression_svc"], domain=cand.company_domain) or bool(getattr(cand, "suppressed", False))
             is_contacted = cand.historical_contact_status in ("contacted", "replied", "converted", "dnc") or getattr(cand, "previous_outreach_detected", False)
-            if is_supp or is_contacted:
+            if is_supp or is_contacted or str(getattr(cand, "manual_review_decision", "") or "").upper() == "REJECTED":
                 cand.cold_outreach_allowed = False
             now_iso = datetime.now(timezone.utc).isoformat()
             audit_note = f"Operator Restored: {note_text}"
@@ -7390,7 +7493,10 @@ async def restore_excluded_company_action(
             cand.manual_review_notes = note_text
             svcs["cand_store"].save_candidate(cand)
 
-    msg = f"Company '{rec.company_name}' RESTORED from exclusion."
+    if was_changed:
+        msg = f"Company '{rec.company_name}' RESTORED from exclusion."
+    else:
+        msg = f"Company '{rec.company_name}' was already restored; no active exclusion was changed."
     return RedirectResponse(f"/sales/excluded-companies?message={quote(msg)}", status_code=status.HTTP_303_SEE_OTHER)
 
 
@@ -8140,7 +8246,9 @@ async def leads_view(
         cdom = getattr(c, "company_domain", None) or getattr(c, "domain", None)
         cname = getattr(c, "company_name", None) or getattr(c, "name", "")
 
-        # Excluded companies must not appear in Qualified Leads
+        # Excluded or archived companies must not appear in Qualified Leads
+        if getattr(c, "archived_at", None):
+            continue
         if svcs["exclusion_store"].is_company_excluded(candidate_id=cid, company_domain=cdom, company_name=cname):
             continue
         p_contacts = prefetched_contacts_by_cid.get(cid, [])

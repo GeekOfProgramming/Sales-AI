@@ -518,6 +518,74 @@ class CandidateStore:
         except sqlite3.OperationalError:
             pass
 
+        self.apply_archive_migrations(conn)
+
+    @staticmethod
+    def apply_archive_migrations(conn: sqlite3.Connection) -> None:
+        """
+        Transactional, versioned, idempotent additive migration (02b_archive_v1)
+        for candidate archiving and historical batch reconciliation audit history.
+        """
+        in_tx = conn.in_transaction
+        if not in_tx:
+            conn.execute("BEGIN IMMEDIATE;")
+        try:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS candidate_schema_migrations (
+                    version TEXT PRIMARY KEY,
+                    applied_at TEXT NOT NULL
+                );
+                """
+            )
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(candidate_companies)").fetchall()}
+            if "archived_at" not in cols:
+                conn.execute("ALTER TABLE candidate_companies ADD COLUMN archived_at TEXT;")
+            if "archived_by" not in cols:
+                conn.execute("ALTER TABLE candidate_companies ADD COLUMN archived_by TEXT;")
+            if "archive_reason" not in cols:
+                conn.execute("ALTER TABLE candidate_companies ADD COLUMN archive_reason TEXT;")
+
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS candidate_archive_events (
+                    event_id TEXT PRIMARY KEY,
+                    candidate_id TEXT NOT NULL,
+                    record_ref TEXT,
+                    action TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    actor TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_archive_events_cid ON candidate_archive_events(candidate_id, created_at DESC);"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS historical_reconciliation_batches (
+                    batch_id TEXT PRIMARY KEY,
+                    preview_hash TEXT NOT NULL,
+                    operator_id TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    affected_count INTEGER NOT NULL,
+                    affected_cids_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO candidate_schema_migrations (version, applied_at) VALUES (?, ?);",
+                ("02b_archive_v1", datetime.now(timezone.utc).isoformat()),
+            )
+            if not in_tx:
+                conn.commit()
+        except Exception:
+            if not in_tx:
+                conn.rollback()
+            raise
+
     def _generate_candidate_id(self, domain: Optional[str], name: str, country: Optional[str] = None) -> str:
         if domain:
             clean_dom = re.sub(r'[^a-z0-9.-]', '', domain.lower())
@@ -697,9 +765,11 @@ class CandidateStore:
                     historical_contact_status, last_contacted_at, reply_status,
                     active_conversation, suppressed, cold_outreach_allowed,
                     qualification_outcome, qualification_reasons_json,
-                    manual_review_decision, manual_reviewed_at, manual_reviewed_by, manual_review_notes
+                    manual_review_decision, manual_reviewed_at, manual_reviewed_by, manual_review_notes,
+                    archived_at, archived_by, archive_reason
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?
                 )
                 ON CONFLICT(candidate_id) DO UPDATE SET
                     company_name = excluded.company_name,
@@ -762,7 +832,10 @@ class CandidateStore:
                     END,
                     manual_reviewed_at = COALESCE(excluded.manual_reviewed_at, candidate_companies.manual_reviewed_at),
                     manual_reviewed_by = COALESCE(excluded.manual_reviewed_by, candidate_companies.manual_reviewed_by),
-                    manual_review_notes = COALESCE(excluded.manual_review_notes, candidate_companies.manual_review_notes)
+                    manual_review_notes = COALESCE(excluded.manual_review_notes, candidate_companies.manual_review_notes),
+                    archived_at = COALESCE(candidate_companies.archived_at, excluded.archived_at),
+                    archived_by = COALESCE(candidate_companies.archived_by, excluded.archived_by),
+                    archive_reason = COALESCE(candidate_companies.archive_reason, excluded.archive_reason)
             """, (
                 cand.candidate_id, cand.company_name, cand.normalized_company_name, cand.company_domain,
                 cand.country, cand.region, cand.city,
@@ -790,6 +863,9 @@ class CandidateStore:
                 cand.manual_reviewed_at,
                 cand.manual_reviewed_by,
                 cand.manual_review_notes,
+                cand.archived_at,
+                cand.archived_by,
+                cand.archive_reason,
             ))
 
     def _row_to_candidate(self, row: sqlite3.Row) -> CandidateCompany:
@@ -843,6 +919,9 @@ class CandidateStore:
             manual_reviewed_at=row["manual_reviewed_at"] if "manual_reviewed_at" in row.keys() else None,
             manual_reviewed_by=row["manual_reviewed_by"] if "manual_reviewed_by" in row.keys() else None,
             manual_review_notes=row["manual_review_notes"] if "manual_review_notes" in row.keys() else None,
+            archived_at=row["archived_at"] if "archived_at" in row.keys() else None,
+            archived_by=row["archived_by"] if "archived_by" in row.keys() else None,
+            archive_reason=row["archive_reason"] if "archive_reason" in row.keys() else None,
             metadata={
                 "active_conversation": bool(row["active_conversation"]),
                 "has_historical_outreach": (row["historical_contact_status"] or "uncontacted") in ("contacted", "replied", "converted"),
@@ -855,6 +934,122 @@ class CandidateStore:
             if row:
                 return self._row_to_candidate(row)
         return None
+
+    def archive_candidate(
+        self,
+        candidate_id: str,
+        *,
+        operator_id: str,
+        reason: str,
+        record_ref: Optional[str] = None,
+        expected_fingerprint: Optional[str] = None,
+    ) -> Tuple[bool, str]:
+        """
+        Reversibly archive a single candidate record (or exact rowid:<n> ref).
+        Preserves all history; never deletes rows; refuses multi-row matches
+        and stale/reused rowid references.
+        """
+        import hashlib
+        if not operator_id or not operator_id.strip():
+            raise ValueError("Authenticated operator_id is required.")
+        if not reason or not reason.strip():
+            raise ValueError("Explicit archive reason is required.")
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                if record_ref and record_ref.startswith("rowid:"):
+                    rid = int(record_ref.split(":", 1)[1])
+                    rows = conn.execute(
+                        "SELECT rowid, candidate_id, company_domain, company_name, archived_at FROM candidate_companies WHERE rowid = ?",
+                        (rid,),
+                    ).fetchall()
+                else:
+                    cid = (candidate_id or "").strip()
+                    if not cid:
+                        conn.rollback()
+                        return False, "Empty candidate_id requires an explicit rowid reference."
+                    rows = conn.execute(
+                        "SELECT rowid, candidate_id, company_domain, company_name, archived_at FROM candidate_companies WHERE candidate_id = ?",
+                        (cid,),
+                    ).fetchall()
+                if len(rows) == 0:
+                    conn.rollback()
+                    return False, "Candidate record not found."
+                if len(rows) > 1:
+                    conn.rollback()
+                    return False, "Refusing archive: identifier matches multiple records."
+                row = rows[0]
+                if expected_fingerprint is not None:
+                    actual_fp = hashlib.sha256(
+                        f"{row['rowid']}:{row['candidate_id'] or ''}:{(row['company_domain'] or '').strip().lower()}:{row['company_name'] or ''}".encode("utf-8")
+                    ).hexdigest()[:12]
+                    if expected_fingerprint != actual_fp:
+                        conn.rollback()
+                        return False, "Stale or mismatched record fingerprint; refresh Invalid Records view."
+                if row["archived_at"] is not None:
+                    conn.commit()
+                    return False, "Company is already archived."
+                conn.execute(
+                    "UPDATE candidate_companies SET archived_at = ?, archived_by = ?, archive_reason = ? WHERE rowid = ?",
+                    (now_iso, operator_id.strip(), reason.strip(), row["rowid"]),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO candidate_archive_events (event_id, candidate_id, record_ref, action, reason, actor, created_at)
+                    VALUES (?, ?, ?, 'ARCHIVED', ?, ?, ?)
+                    """,
+                    (f"arch_{uuid.uuid4().hex[:12]}", row["candidate_id"] or "", record_ref or f"rowid:{row['rowid']}", reason.strip(), operator_id.strip(), now_iso),
+                )
+                conn.commit()
+                return True, "Archived"
+            except Exception:
+                conn.rollback()
+                raise
+
+    def unarchive_candidate(
+        self,
+        candidate_id: str,
+        *,
+        operator_id: str,
+        reason: str = "Unarchived by operator",
+    ) -> Tuple[bool, str]:
+        """
+        Reversibly unarchive a single candidate record.
+        Does NOT clear excluded_companies, suppression_list, or DNC flags.
+        """
+        if not operator_id or not operator_id.strip():
+            raise ValueError("Authenticated operator_id is required.")
+        cid = (candidate_id or "").strip()
+        if not cid:
+            return False, "Cannot unarchive empty candidate_id without explicit reference."
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                row = conn.execute("SELECT rowid, archived_at FROM candidate_companies WHERE candidate_id = ?", (cid,)).fetchone()
+                if not row:
+                    conn.rollback()
+                    return False, "Candidate not found."
+                if row["archived_at"] is None:
+                    conn.commit()
+                    return False, "Company is not archived."
+                conn.execute(
+                    "UPDATE candidate_companies SET archived_at = NULL, archived_by = NULL, archive_reason = NULL WHERE rowid = ?",
+                    (row["rowid"],),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO candidate_archive_events (event_id, candidate_id, record_ref, action, reason, actor, created_at)
+                    VALUES (?, ?, ?, 'UNARCHIVED', ?, ?, ?)
+                    """,
+                    (f"arch_{uuid.uuid4().hex[:12]}", cid, f"rowid:{row['rowid']}", reason.strip() or "Unarchived by operator", operator_id.strip(), now_iso),
+                )
+                conn.commit()
+                return True, "Unarchived"
+            except Exception:
+                conn.rollback()
+                raise
 
     def get_candidate_by_domain(self, domain: str) -> Optional[CandidateCompany]:
         canon = canonicalize_domain(domain)

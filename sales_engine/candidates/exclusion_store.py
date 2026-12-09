@@ -384,56 +384,175 @@ class ExcludedCompaniesStore:
             conn.commit()
             return self.get_exclusion_by_id(reg_id)  # type: ignore
 
+    def find_active_exclusions_by_name(self, company_name: str) -> List[ExcludedCompanyRecord]:
+        """Return ACTIVE exclusions matching company_name (for explicit operator disambiguation only)."""
+        name_norm = (company_name or "").strip().lower()
+        if not name_norm:
+            return []
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM excluded_companies WHERE LOWER(TRIM(company_name)) = ? AND exclusion_status = 'ACTIVE' ORDER BY updated_at DESC",
+                (name_norm,),
+            ).fetchall()
+            return [self._row_to_record(r) for r in rows]
+
+    def restore_company_detailed(
+        self,
+        registry_id_or_candidate_id: str,
+        operator_note: str = "",
+        operator: str = "operator",
+        canonical_domain: Optional[str] = None,
+        company_name: Optional[str] = None,
+        selected_registry_id: Optional[str] = None,
+    ) -> Tuple[Optional[ExcludedCompanyRecord], bool]:
+        """
+        Reversibly restores matching ACTIVE exclusion record(s) to RESTORED status
+        using deterministic identity precedence ONLY:
+        1. Explicit selected_registry_id (operator disambiguation)
+        2. Exact registry_id
+        3. Exact candidate_id
+        4. Verified canonical_domain
+
+        Company name alone NEVER authorizes automatic restoration (prevents
+        cross-entity/cross-country collisions).
+        Returns (record, was_changed).
+        """
+        target = (registry_id_or_candidate_id or "").strip()
+        sel_reg = (selected_registry_id or "").strip()
+        dom_norm = (canonical_domain or "").strip().lower()
+        name_norm = (company_name or "").strip().lower()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        note = operator_note.strip() or f"Restored by operator {operator}"
+
+        with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                active_rows: List[sqlite3.Row] = []
+                seen_ids = set()
+
+                def _collect(sql: str, params: Tuple[Any, ...]) -> None:
+                    for r in conn.execute(sql, params).fetchall():
+                        if r["registry_id"] not in seen_ids:
+                            seen_ids.add(r["registry_id"])
+                            active_rows.append(r)
+
+                if sel_reg:
+                    sel_row = conn.execute(
+                        "SELECT * FROM excluded_companies WHERE registry_id = ? AND exclusion_status = 'ACTIVE'",
+                        (sel_reg,),
+                    ).fetchone()
+                    if sel_row is not None:
+                        # Verify selected_registry_id relates to the current candidate
+                        row_cid = (sel_row["candidate_id"] or "").strip()
+                        row_dom = (sel_row["canonical_domain"] or "").strip().lower()
+                        row_name = (sel_row["company_name"] or "").strip().lower()
+                        relates = (
+                            (target and row_cid == target)
+                            or (dom_norm and row_dom == dom_norm)
+                            or (not row_dom and name_norm and row_name == name_norm)
+                        )
+                        if relates:
+                            active_rows.append(sel_row)
+                            seen_ids.add(sel_row["registry_id"])
+                        else:
+                            conn.rollback()
+                            return None, False
+                else:
+                    if target:
+                        _collect(
+                            "SELECT * FROM excluded_companies WHERE registry_id = ? AND exclusion_status = 'ACTIVE'",
+                            (target,),
+                        )
+                        _collect(
+                            "SELECT * FROM excluded_companies WHERE candidate_id = ? AND exclusion_status = 'ACTIVE'",
+                            (target,),
+                        )
+                    if not active_rows and dom_norm:
+                        _collect(
+                            "SELECT * FROM excluded_companies WHERE LOWER(canonical_domain) = ? AND exclusion_status = 'ACTIVE'",
+                            (dom_norm,),
+                        )
+
+                if active_rows:
+                    first_id = active_rows[0]["registry_id"]
+                    for row in active_rows:
+                        reg_id = row["registry_id"]
+                        prev_status = row["exclusion_status"]
+                        prev_reason = row["exclusion_reason"]
+                        conn.execute(
+                            """
+                            UPDATE excluded_companies SET
+                                exclusion_status = 'RESTORED',
+                                operator_note = ?,
+                                updated_at = ?,
+                                last_updated_by = ?
+                            WHERE registry_id = ? AND exclusion_status = 'ACTIVE'
+                            """,
+                            (note, now_iso, operator, reg_id),
+                        )
+                        self._record_audit_event(
+                            conn=conn,
+                            registry_id=reg_id,
+                            candidate_id=row["candidate_id"],
+                            action="RESTORED",
+                            previous_status=prev_status,
+                            new_status=ExclusionStatus.RESTORED.value,
+                            previous_reason=prev_reason,
+                            new_reason=prev_reason,
+                            operator_note=note,
+                            actor=operator,
+                            created_at=now_iso,
+                        )
+                    updated_row = conn.execute(
+                        "SELECT * FROM excluded_companies WHERE registry_id = ? LIMIT 1",
+                        (first_id,),
+                    ).fetchone()
+                    conn.commit()
+                    return (self._row_to_record(updated_row) if updated_row else None), True
+
+                # No ACTIVE deterministic match found; check if already RESTORED for idempotency
+                existing_row = None
+                if sel_reg:
+                    existing_row = conn.execute(
+                        "SELECT * FROM excluded_companies WHERE registry_id = ? ORDER BY updated_at DESC LIMIT 1",
+                        (sel_reg,),
+                    ).fetchone()
+                if not existing_row and target:
+                    existing_row = conn.execute(
+                        "SELECT * FROM excluded_companies WHERE registry_id = ? OR candidate_id = ? ORDER BY updated_at DESC LIMIT 1",
+                        (target, target),
+                    ).fetchone()
+                if not existing_row and dom_norm:
+                    existing_row = conn.execute(
+                        "SELECT * FROM excluded_companies WHERE LOWER(canonical_domain) = ? ORDER BY updated_at DESC LIMIT 1",
+                        (dom_norm,),
+                    ).fetchone()
+                conn.commit()
+                return (self._row_to_record(existing_row) if existing_row else None), False
+            except Exception:
+                conn.rollback()
+                raise
+
     def restore_company(
         self,
         registry_id_or_candidate_id: str,
         operator_note: str = "",
         operator: str = "operator",
+        canonical_domain: Optional[str] = None,
+        company_name: Optional[str] = None,
     ) -> Optional[ExcludedCompanyRecord]:
         """
         Reversibly restores an excluded company to RESTORED status.
         Does NOT delete the record; creates an immutable audit log entry.
         """
-        target = registry_id_or_candidate_id.strip()
-        rec = self.get_exclusion_by_id(target) or self.get_exclusion_for_candidate(target)
-        if not rec:
-            return None
-
-        now_iso = datetime.now(timezone.utc).isoformat()
-        prev_status = rec.exclusion_status.value
-        note = operator_note.strip() or f"Restored by operator {operator}"
-
-        with self._get_connection() as conn:
-            conn.execute("""
-                UPDATE excluded_companies SET
-                    exclusion_status = 'RESTORED',
-                    operator_note = ?,
-                    updated_at = ?,
-                    last_updated_by = ?
-                WHERE registry_id = ?
-            """, (
-                note,
-                now_iso,
-                operator,
-                rec.registry_id,
-            ))
-
-            self._record_audit_event(
-                conn=conn,
-                registry_id=rec.registry_id,
-                candidate_id=rec.candidate_id,
-                action="RESTORED",
-                previous_status=prev_status,
-                new_status=ExclusionStatus.RESTORED.value,
-                previous_reason=rec.exclusion_reason.value,
-                new_reason=rec.exclusion_reason.value,
-                operator_note=note,
-                actor=operator,
-                created_at=now_iso,
-            )
-            conn.commit()
-
-        return self.get_exclusion_by_id(rec.registry_id)
+        rec, _ = self.restore_company_detailed(
+            registry_id_or_candidate_id=registry_id_or_candidate_id,
+            operator_note=operator_note,
+            operator=operator,
+            canonical_domain=canonical_domain,
+            company_name=company_name,
+        )
+        return rec
 
     def list_exclusions(
         self,

@@ -1,0 +1,63 @@
+{% extends "base.html" %}
+{% block title %}Historical Reconciliation Preview - Sales-AI{% endblock %}
+{% block content %}
+<div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
+  <div>
+    <h1 class="page-title">📬 Historical Reconciliation Preview</h1>
+    <p class="text-muted">Review confirmed historical outreach evidence before transitioning eligible companies to <strong>HISTORICAL_FINALIZED</strong>. Cold outreach locks remain enforced.</p>
+  </div>
+  <div style="display: flex; gap: 0.5rem;">
+    <a href="/sales/candidates?queue=historical_pending" class="btn btn-secondary btn-sm">Historical Pending</a>
+    <a href="/sales/candidates?queue=historical_confirmed" class="btn btn-secondary btn-sm">✅ Historical Confirmed</a>
+  </div>
+</div>
+
+{% if message %}<div class="alert alert-success">{{ message }}</div>{% endif %}
+{% if error %}<div class="alert alert-danger">{{ error }}</div>{% endif %}
+
+<div style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 0.75rem; margin-bottom: 1rem;">
+  <div class="card" style="padding: 0.75rem;"><strong>Eligible Direct Evidence:</strong> {{ preview.eligible_count }}</div>
+  <div class="card" style="padding: 0.75rem;"><strong>Operator Review Required:</strong> {{ preview.operator_review_required_count }}</div>
+  <div class="card" style="padding: 0.75rem;"><strong>Restricted / Invalid:</strong> {{ preview.restricted_or_invalid_count }}</div>
+  <div class="card" style="padding: 0.75rem;"><strong>Already Finalized:</strong> {{ preview.already_finalized_count }}</div>
+</div>
+
+<div class="card" style="margin-bottom: 1rem;">
+  <h3>Eligible Historical Reconciliation ({{ preview.eligible_count }})</h3>
+  {% if preview.eligible_direct_evidence %}
+  <form method="POST" action="/sales/historical-reconciliation/confirm">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="preview_hash" value="{{ preview.preview_hash }}">
+    <input type="hidden" name="confirm_batch" value="CONFIRM">
+    <table class="table">
+      <thead>
+        <tr>
+          <th>Select</th>
+          <th>Company</th>
+          <th>Candidate ID</th>
+          <th>Contact Status</th>
+          <th>Evidence</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for item in preview.eligible_direct_evidence %}
+        <tr>
+          <td><input type="checkbox" name="selected_candidate_ids" value="{{ item.candidate_id }}" checked></td>
+          <td>{{ item.company_name }}</td>
+          <td><code>{{ item.candidate_id }}</code></td>
+          <td>{{ item.historical_contact_status }}</td>
+          <td>{% if item.has_sent_email_match %}Sent Email{% endif %}{% if item.has_manual_outreach_log %} Manual Log{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    <div style="display: flex; gap: 0.5rem; align-items: center; margin-top: 0.75rem;">
+      <input type="text" name="reason" value="Operator-confirmed historical reconciliation" class="form-control" style="max-width: 340px;" required>
+      <button type="submit" class="btn btn-primary">✅ Confirm Historical Records</button>
+    </div>
+  </form>
+  {% else %}
+  <p class="text-muted">No eligible pending historical records awaiting batch confirmation.</p>
+  {% endif %}
+</div>
+{% endblock %}
