@@ -13,7 +13,7 @@
 <!-- Phase 2: Work Queue Tabs / Pills -->
 <div class="queue-nav-bar" style="display: flex; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 1.25rem; border-bottom: 1px solid var(--border-color); padding-bottom: 0.75rem;">
   <a href="/sales/leads?queue=all{% if query %}&q={{ query }}{% endif %}{% if selected_country %}&country={{ selected_country }}{% endif %}{% if selected_city %}&city={{ selected_city }}{% endif %}{% if selected_priority %}&priority={{ selected_priority }}{% endif %}{% if selected_tier %}&tier={{ selected_tier }}{% endif %}&page_size={{ page_size }}" 
-     class="btn btn-sm {% if selected_queue == 'all' or not selected_queue %}btn-primary{% else %}btn-secondary{% endif %}" 
+     class="btn btn-sm {% if selected_queue == 'all' %}btn-primary{% else %}btn-secondary{% endif %}"
      style="display: flex; align-items: center; gap: 0.4rem; font-size: 0.8rem; font-weight: 600; padding: 0.4rem 0.75rem;">
     <span>All Qualified Leads</span>
     <span class="badge" style="background: rgba(0,0,0,0.15); font-size: 0.75rem;">{{ total_qualified }}</span>
@@ -43,9 +43,25 @@
   <a href="/sales/leads?queue=ready_to_email{% if query %}&q={{ query }}{% endif %}{% if selected_country %}&country={{ selected_country }}{% endif %}{% if selected_city %}&city={{ selected_city }}{% endif %}{% if selected_priority %}&priority={{ selected_priority }}{% endif %}{% if selected_tier %}&tier={{ selected_tier }}{% endif %}&page_size={{ page_size }}" 
      class="btn btn-sm {% if selected_queue in ('draft_ready', 'ready_to_email') %}btn-primary{% else %}btn-secondary{% endif %}" 
      style="display: flex; align-items: center; gap: 0.4rem; font-size: 0.8rem; font-weight: 600; padding: 0.4rem 0.75rem;"
-     title="Ready to Email — Eligible for Manual Draft">
+     title="Ready to Email — Eligible for Integrated Email Composer">
     <span>Ready to Email</span>
     <span class="badge" style="background: rgba(0,0,0,0.15); font-size: 0.75rem;">{{ count_ready_to_email or count_draft_ready }}</span>
+  </a>
+
+  <a href="/sales/leads?queue=draft_created{% if query %}&q={{ query }}{% endif %}{% if selected_country %}&country={{ selected_country }}{% endif %}{% if selected_city %}&city={{ selected_city }}{% endif %}{% if selected_priority %}&priority={{ selected_priority }}{% endif %}{% if selected_tier %}&tier={{ selected_tier }}{% endif %}&page_size={{ page_size }}"
+     class="btn btn-sm {% if selected_queue == 'draft_created' %}btn-primary{% else %}btn-secondary{% endif %}"
+     style="display: flex; align-items: center; gap: 0.4rem; font-size: 0.8rem; font-weight: 600; padding: 0.4rem 0.75rem;"
+     title="Active local draft in Integrated Email Composer (not sent)">
+    <span>Draft Created</span>
+    <span class="badge" style="background: rgba(0,0,0,0.15); font-size: 0.75rem;">{{ count_draft_created or 0 }}</span>
+  </a>
+
+  <a href="/sales/leads?queue=exported{% if query %}&q={{ query }}{% endif %}{% if selected_country %}&country={{ selected_country }}{% endif %}{% if selected_city %}&city={{ selected_city }}{% endif %}{% if selected_priority %}&priority={{ selected_priority }}{% endif %}{% if selected_tier %}&tier={{ selected_tier }}{% endif %}&page_size={{ page_size }}"
+     class="btn btn-sm {% if selected_queue in ('exported', 'exported_to_register_it') %}btn-primary{% else %}btn-secondary{% endif %}"
+     style="display: flex; align-items: center; gap: 0.4rem; font-size: 0.8rem; font-weight: 600; padding: 0.4rem 0.75rem;"
+     title="Exported to Register.it Drafts — external delivery ownership active">
+    <span>Exported</span>
+    <span class="badge" style="background: rgba(0,0,0,0.15); font-size: 0.75rem;">{{ count_exported or 0 }}</span>
   </a>
 
   <a href="/sales/leads?queue=sent_manually{% if query %}&q={{ query }}{% endif %}{% if selected_country %}&country={{ selected_country }}{% endif %}{% if selected_city %}&city={{ selected_city }}{% endif %}{% if selected_priority %}&priority={{ selected_priority }}{% endif %}{% if selected_tier %}&tier={{ selected_tier }}{% endif %}&page_size={{ page_size }}" 
@@ -100,7 +116,7 @@
   <div class="card" style="margin-bottom: 0; padding: 1rem 1.25rem; border-top: 3px solid #10b981;">
     <div style="font-size: 0.75rem; color: var(--text-secondary); text-transform: uppercase; font-weight: 600; letter-spacing: 0.05em;">Ready to Email</div>
     <div style="font-size: 1.85rem; font-weight: 700; margin-top: 0.25rem; color: #10b981;">{{ count_ready_to_email or count_draft_ready }}</div>
-    <div style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.25rem;">Eligible for Manual Draft &amp; Thunderbird send</div>
+    <div style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.25rem;">Eligible for Integrated Composer &amp; Register.it workflow</div>
   </div>
 
   <div class="card" style="margin-bottom: 0; padding: 1rem 1.25rem; border-top: 3px solid #f59e0b;">
@@ -385,11 +401,19 @@
                 <a href="/sales/candidates/{{ l.candidate_id }}" class="btn btn-secondary btn-sm" style="font-size: 0.72rem; padding: 0.25rem 0.45rem;" title="Open Company Workspace">Workspace</a>
 
                 {% if l.effective_readiness in ('draft_ready', 'ready_to_email') %}
-                  <button type="button" class="btn btn-primary btn-sm" onclick="openMarkSentModal('{{ l.candidate_id }}', '{{ l.company_name | escape }}', '{{ l.verified_recipient_email }}')" style="font-size: 0.72rem; padding: 0.25rem 0.5rem; background-color: #059669; color: white; border: none; font-weight: 700;" title="Confirm manual email sent in Thunderbird">✉️ Mark as Sent</button>
-                  <a href="/sales/candidates/{{ l.candidate_id }}#manual-draft" class="btn btn-secondary btn-sm" style="font-size: 0.72rem; padding: 0.25rem 0.45rem;" title="Optional: Prepare Draft in Composer">Draft Composer</a>
+                  <a href="/sales/mail-operations/compose?candidate_id={{ l.candidate_id }}" class="btn btn-primary btn-sm" style="font-size: 0.72rem; padding: 0.25rem 0.5rem; font-weight: 700;" title="Compose email in Integrated Email Composer">✉️ Compose Email</a>
+                  <button type="button" class="btn btn-secondary btn-sm" onclick="openMarkSentModal('{{ l.candidate_id }}', '{{ l.company_name | escape }}', '{{ l.verified_recipient_email }}')" style="font-size: 0.72rem; padding: 0.25rem 0.45rem; color: #059669;" title="Record External Manual Send (Register.it / Thunderbird)">Record Sent</button>
+                {% elif l.effective_readiness == 'draft_created' and l.active_draft_id and l.active_draft_active %}
+                  <a href="/sales/mail-operations/compose?draft_id={{ l.active_draft_id }}" class="btn btn-primary btn-sm" style="font-size: 0.72rem; padding: 0.25rem 0.5rem; font-weight: 700;" title="Open existing local Composer draft">📝 Open Existing Draft</a>
+                {% elif l.effective_readiness in ('exported_to_register_it', 'external_export_review_required', 'external_schedule_unverified') %}
+                  {% if l.active_draft_id and l.active_draft_active %}
+                    <a href="/sales/mail-operations/compose?draft_id={{ l.active_draft_id }}" class="btn btn-secondary btn-sm" style="font-size: 0.72rem; padding: 0.25rem 0.5rem; color: #0284c7; font-weight: 600;" title="View exported Register.it draft">📤 View Exported Draft</a>
+                  {% else %}
+                    <a href="/sales/mail-operations/drafts?candidate_id={{ l.candidate_id }}" class="btn btn-secondary btn-sm" style="font-size: 0.72rem; padding: 0.25rem 0.5rem; color: #0284c7; font-weight: 600;" title="View exported Register.it draft record">📤 View Exported Draft</a>
+                  {% endif %}
                 {% elif l.effective_readiness == 'verification_required' %}
                   <a href="/sales/candidates/{{ l.candidate_id }}#contacts" class="btn btn-secondary btn-sm" style="font-size: 0.72rem; padding: 0.25rem 0.45rem; color: #f59e0b;" title="Verify Contact Evidence">Verify Contact</a>
-                {% elif l.has_manual_sent or l.is_previously_contacted %}
+                {% elif l.has_manual_sent or l.is_previously_contacted or l.effective_readiness == 'sent_confirmed' %}
                   <a href="/sales/sent" class="btn btn-secondary btn-sm" style="font-size: 0.72rem; padding: 0.25rem 0.45rem; color: #6366f1;" title="View in Sent &amp; History">Sent History</a>
                 {% endif %}
               </div>

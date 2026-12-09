@@ -114,12 +114,17 @@ def project_candidate_lifecycle(
     is_historical_finalized = prev_outreach and (manual_dec in ("HISTORICAL_FINALIZED", "FINALIZED_HISTORICAL"))
     is_historical_pending = prev_outreach and not is_historical_finalized and not is_reopened
 
-    # 5. Check ICP qualification
-    # An ICP-qualified company has qualification_outcome in ('qualified', 'qualified_for_enrichment')
-    # or discovery_status in ('qualified', 'qualified_for_enrichment') AND is not rejected/suppressed/excluded.
+    # 5. Check Research finalization & ICP qualification
+    # Qualification alone, snapshots, crawls, AI analysis, or partial review do NOT complete Research.
+    # Only an explicitly finalized Lead Register record (OPERATOR_REVIEWED / VERIFIED) removes the
+    # candidate from the default Candidate Work Queue into Qualified Leads.
+    lr_norm = (lead_register_status or "").strip()
+    is_research_finalized = lr_norm in ("OPERATOR_REVIEWED", "VERIFIED")
     is_qualified = (
         not is_supp_or_rej
         and not is_reopened
+        and not prev_outreach
+        and is_research_finalized
         and (
             qual_outcome in ("qualified", "qualified_for_enrichment")
             or disc_status in ("qualified", "qualified_for_enrichment")
@@ -186,13 +191,17 @@ def project_candidate_lifecycle(
         is_active = True
 
         # Determine subqueue for Active Work:
-        if qual_outcome == "research_more" or disc_status == "researching" or manual_dec == "NEEDS_RESEARCH":
-            sub_queue = CandidateQueueType.NEEDS_RESEARCH
-            next_step = "Research needed — conduct website analysis & document core fields"
-            next_url = f"/sales/candidates/{cid}/research"
-        elif has_snapshot or lead_register_status in ("EXTRACTED", "Unverified", "OPERATOR_REVIEWED", "VERIFIED"):
+        if has_snapshot or lr_norm in ("EXTRACTED", "Unverified", "PARTIAL", "REVIEW_REQUIRED") or bool(lr_norm):
             sub_queue = CandidateQueueType.NEEDS_VERIFICATION
-            next_step = "Research data available — verify fields in Company Research Review"
+            next_step = "Research data available — review & finalize 13 fields in Company Research Review"
+            next_url = f"/sales/candidates/{cid}/research"
+        elif (
+            qual_outcome in ("research_more", "qualified", "qualified_for_enrichment")
+            or disc_status in ("researching", "qualified", "qualified_for_enrichment")
+            or manual_dec in ("NEEDS_RESEARCH", "APPROVED")
+        ):
+            sub_queue = CandidateQueueType.NEEDS_RESEARCH
+            next_step = "Research needed — conduct website analysis & finalize 13 fields"
             next_url = f"/sales/candidates/{cid}/research"
         else:
             sub_queue = CandidateQueueType.NEW

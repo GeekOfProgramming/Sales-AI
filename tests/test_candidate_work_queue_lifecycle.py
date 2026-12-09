@@ -96,8 +96,9 @@ def test_new_candidate_visibility(isolated_db_env):
 
 
 def test_qualified_candidate_leaves_active_work(isolated_db_env):
-    """Test 2: ICP-qualified candidate leaves Active Work and moves to Qualified Leads."""
+    """Test 2: ICP-qualified candidate stays in Active Work until Research is finalized, then moves to Qualified Leads."""
     store = isolated_db_env["store"]
+    reg_store = isolated_db_env["reg_store"]
     cand = CandidateCompany(
         candidate_id="cand:qual:studio-beta",
         company_name="Studio Beta Engineering",
@@ -111,6 +112,20 @@ def test_qualified_candidate_leaves_active_work(isolated_db_env):
     store.save_candidate(cand)
 
     lifecycle_svc = CandidateLifecycleService(store)
+    state_pre = lifecycle_svc.get_candidate_lifecycle_state("cand:qual:studio-beta")
+    assert state_pre is not None
+    assert state_pre.is_active_work is True
+    assert state_pre.active_subqueue == CandidateQueueType.NEEDS_RESEARCH
+
+    reg_store.save_record(
+        LeadRegisterRecord(
+            candidate_id="cand:qual:studio-beta",
+            company_name="Studio Beta Engineering",
+            verification_status="OPERATOR_REVIEWED",
+            official_website="https://studiobeta.it",
+            business_activities="BIM Engineering",
+        )
+    )
     state = lifecycle_svc.get_candidate_lifecycle_state("cand:qual:studio-beta")
 
     assert state is not None
@@ -331,9 +346,10 @@ def test_stable_candidate_ids_and_deep_links(isolated_db_env):
 def test_repeated_discovery_does_not_reopen_or_duplicate(isolated_db_env):
     """Test 9: Repeated discovery ingestion does NOT reopen or duplicate completed candidates."""
     store = isolated_db_env["store"]
+    reg_store = isolated_db_env["reg_store"]
     cid = "cand:domain:completed.it"
 
-    # Step 1: Candidate is already qualified and operator-approved
+    # Step 1: Candidate is already qualified, operator-approved, and research-finalized
     cand = CandidateCompany(
         candidate_id=cid,
         company_name="Completed Studio",
@@ -343,6 +359,15 @@ def test_repeated_discovery_does_not_reopen_or_duplicate(isolated_db_env):
         manual_review_decision="APPROVED",
     )
     store.save_candidate(cand)
+    reg_store.save_record(
+        LeadRegisterRecord(
+            candidate_id=cid,
+            company_name="Completed Studio",
+            verification_status="OPERATOR_REVIEWED",
+            official_website="https://completed.it",
+            business_activities="BIM Engineering",
+        )
+    )
 
     # Step 2: Discovery crawler re-discovers the company with discovery_status='new'
     re_discovered = CandidateCompany(
@@ -396,19 +421,22 @@ def test_accurate_queue_counts_and_pagination(isolated_db_env):
     assert counts["historical_pending"] == 5
     assert counts["all"] == 40
 
-    # Test HTTP UI response with pagination
-    client = TestClient(app)
-    # Page 1 (25 items)
-    resp = client.get("/sales/candidates?queue=active&page=1&page_size=25")
-    assert resp.status_code == 200
-    assert "Bulk Company 000" in resp.text or "Bulk Company" in resp.text
-    assert "Active Work Candidates" in resp.text
-    assert "35 total, page 1" in resp.text
+    from tests.support.authenticated_client import open_authenticated_test_client
 
-    # Page 2 (10 items)
-    resp2 = client.get("/sales/candidates?queue=active&page=2&page_size=25")
-    assert resp2.status_code == 200
-    assert "35 total, page 2" in resp2.text
+    # Test HTTP UI response with pagination
+    with open_authenticated_test_client(isolated_db_env["db_path"], role="operator", follow_redirects=False) as auth_sess:
+        client = auth_sess.client
+        # Page 1 (25 items)
+        resp = client.get("/sales/candidates?queue=active&page=1&page_size=25")
+        assert resp.status_code == 200
+        assert "Bulk Company 000" in resp.text or "Bulk Company" in resp.text
+        assert "Active Work Candidates" in resp.text
+        assert "35 total, page 1" in resp.text
+
+        # Page 2 (10 items)
+        resp2 = client.get("/sales/candidates?queue=active&page=2&page_size=25")
+        assert resp2.status_code == 200
+        assert "35 total, page 2" in resp2.text
 
 
 def test_operator_lifecycle_action_endpoint(isolated_db_env):
@@ -423,31 +451,33 @@ def test_operator_lifecycle_action_endpoint(isolated_db_env):
         previous_outreach_detected=True,
     ))
 
-    client = TestClient(app)
-    csrf_token = "valid_csrf_token_12345"
-    client.cookies.set("sales_csrf_token", csrf_token)
-    headers = {"Origin": "http://testserver", "X-CSRF-Token": csrf_token}
+    from tests.support.authenticated_client import open_authenticated_test_client
 
-    # 1. Finalize historical
-    resp = client.post(
-        f"/sales/candidates/{cid}/lifecycle",
-        data={"action": "finalize_historical", "notes": "Reconciled with past email thread.", "csrf_token": csrf_token},
-        headers=headers,
-        follow_redirects=False,
-    )
-    assert resp.status_code in (302, 303)
+    with open_authenticated_test_client(isolated_db_env["db_path"], role="operator", follow_redirects=False) as auth_sess:
+        client = auth_sess.client
+        csrf_token = auth_sess.csrf_token
+        headers = {"Origin": "http://testserver", "X-CSRF-Token": csrf_token}
 
-    cand_after = store.get_by_id(cid)
-    assert cand_after.manual_review_decision == "HISTORICAL_FINALIZED"
+        # 1. Finalize historical
+        resp = client.post(
+            f"/sales/candidates/{cid}/lifecycle",
+            data={"action": "finalize_historical", "notes": "Reconciled with past email thread.", "csrf_token": csrf_token},
+            headers=headers,
+            follow_redirects=False,
+        )
+        assert resp.status_code in (302, 303)
 
-    # 2. Reopen candidate
-    resp2 = client.post(
-        f"/sales/candidates/{cid}/lifecycle",
-        data={"action": "reopen", "notes": "Discovered new business unit.", "csrf_token": csrf_token},
-        headers=headers,
-        follow_redirects=False,
-    )
-    assert resp2.status_code in (302, 303)
+        cand_after = store.get_by_id(cid)
+        assert cand_after.manual_review_decision == "HISTORICAL_FINALIZED"
+
+        # 2. Reopen candidate
+        resp2 = client.post(
+            f"/sales/candidates/{cid}/lifecycle",
+            data={"action": "reopen", "notes": "Discovered new business unit.", "csrf_token": csrf_token},
+            headers=headers,
+            follow_redirects=False,
+        )
+        assert resp2.status_code in (302, 303)
 
     cand_after2 = store.get_by_id(cid)
     assert cand_after2.manual_review_decision == "REOPENED"
