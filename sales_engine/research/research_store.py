@@ -124,6 +124,10 @@ class CompanyAnalysisRecord:
     omitted_pages_count: int = 0
     provider_calls_count: int = 0
     omitted_pages_reasons: Dict[str, str] = field(default_factory=dict)
+    cycle_id: Optional[str] = None
+    budget_level: Optional[str] = None
+    authorized_cap_micro_usd: Optional[int] = None
+    budget_status: Optional[Dict[str, Any]] = None
 
 
 @dataclass
@@ -152,7 +156,7 @@ class ResearchSnapshotStore:
     Supports atomic transactions, zlib/gzip HTML compression, and immutable versioning.
     """
 
-    def __init__(self, db_path: Optional[Path | str] = None):
+    def __init__(self, db_path: Optional[Path | str] = None, *, init_db: bool = True):
         if db_path is not None:
             self.db_path = Path(db_path)
         else:
@@ -162,7 +166,8 @@ class ResearchSnapshotStore:
             else:
                 self.db_path = DEFAULT_RESEARCH_DB_PATH
 
-        self._init_db()
+        if init_db:
+            self._init_db()
 
     def _get_connection(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -333,6 +338,15 @@ class ResearchSnapshotStore:
 
             # Execute transactional migration for analysis_chunk_checkpoints schema & constraints
             self._migrate_chunk_checkpoints_table(conn)
+
+            # Execute transactional, versioned additive migration for durable research budget
+            from sales_engine.research.research_budget import apply_research_budget_migrations
+            apply_research_budget_migrations(conn)
+
+    def get_budget_store(self, *, apply_migrations: bool = True):
+        """Return a ResearchBudgetStore bound to this snapshot store's SQLite database."""
+        from sales_engine.research.research_budget import ResearchBudgetStore
+        return ResearchBudgetStore(str(self.db_path), apply_migrations=apply_migrations)
 
     def _migrate_chunk_checkpoints_table(self, conn: sqlite3.Connection) -> None:
         """
@@ -957,8 +971,9 @@ class ResearchSnapshotStore:
                     created_at, status, proposed_fields_json, raw_response_text,
                     input_tokens, output_tokens, cost_estimate, diagnostic_info,
                     analyzed_pages_count, chunks_count, omitted_pages_count,
-                    provider_calls_count, omitted_pages_reasons_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    provider_calls_count, omitted_pages_reasons_json,
+                    cycle_id, budget_level, authorized_cap_micro_usd
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     record.analysis_id,
@@ -979,6 +994,9 @@ class ResearchSnapshotStore:
                     record.omitted_pages_count,
                     record.provider_calls_count,
                     json.dumps(record.omitted_pages_reasons, ensure_ascii=False),
+                    record.cycle_id,
+                    record.budget_level,
+                    record.authorized_cap_micro_usd,
                 ),
             )
             conn.commit()
@@ -1102,6 +1120,9 @@ class ResearchSnapshotStore:
             omitted_pages_count=row["omitted_pages_count"] if "omitted_pages_count" in row_keys and row["omitted_pages_count"] is not None else 0,
             provider_calls_count=row["provider_calls_count"] if "provider_calls_count" in row_keys and row["provider_calls_count"] is not None else 0,
             omitted_pages_reasons=omitted_reasons,
+            cycle_id=row["cycle_id"] if "cycle_id" in row_keys else None,
+            budget_level=row["budget_level"] if "budget_level" in row_keys else None,
+            authorized_cap_micro_usd=row["authorized_cap_micro_usd"] if "authorized_cap_micro_usd" in row_keys else None,
         )
 
     def get_storage_stats(self) -> Dict[str, Any]:

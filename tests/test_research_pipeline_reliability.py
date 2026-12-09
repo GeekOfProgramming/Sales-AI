@@ -462,6 +462,9 @@ def test_10_retry_requires_fresh_authorization_and_discloses_uncertainty(tmp_pat
 # ---------------------------------------------------------------------------
 def test_11_resume_skips_only_valid_compatible_completed_chunks(tmp_path):
     store = ResearchSnapshotStore(db_path=str(tmp_path / "test_research.db"))
+    bstore = store.get_budget_store()
+    cyc = bstore.get_or_create_active_cycle("cand:domain:renerwave.com")
+    bstore.upgrade_cycle_budget(cyc.cycle_id, new_level="DEEP", operator_id="owner", reason="Multi-chunk resume QA")
     snapshot = _create_test_snapshot(store, "snap_res_valid", "cand:domain:renerwave.com", "renerwave.com", 15, chunk_text_multiplier=80)
 
     # Attempt 1: chunk 1 & 2 succeed, chunk 3 fails
@@ -481,7 +484,7 @@ def test_11_resume_skips_only_valid_compatible_completed_chunks(tmp_path):
     mock_gw_2 = MagicMock()
     mock_gw_2.generate.side_effect = [llm_resp_3, llm_resp_3, llm_resp_3]
 
-    rec_2 = execute_company_analysis(snapshot=snapshot, candidate_id="cand:domain:renerwave.com", snapshot_store=store, gateway_override=mock_gw_2, auth_token=auth_token_2, require_auth=True)
+    rec_2 = execute_company_analysis(snapshot=snapshot, candidate_id="cand:domain:renerwave.com", snapshot_store=store, gateway_override=mock_gw_2, auth_token=auth_token_2, require_auth=True, allow_replay_uncertain=True)
     # The first 2 completed chunks were skipped, gateway only called for remaining chunks
     total_chunks, _, _ = partition_snapshot_into_chunks(snapshot, chunk_size_chars=40_000)
     assert mock_gw_2.generate.call_count == (len(total_chunks) - 2)
@@ -872,6 +875,9 @@ def test_17_chunk_hash_mismatch_cannot_count_toward_final_coverage(tmp_path):
     # Since chunks 5..14 have mismatched hashes, they cannot be reused.
     # Provider ceiling of 5 calls will allow analyzing chunks 5..9 (5 calls executed).
     # Chunks 10..14 remain pending.
+    bstore = store.get_budget_store()
+    cyc = bstore.get_or_create_active_cycle("cand:domain:renerwave.com")
+    bstore.upgrade_cycle_budget(cyc.cycle_id, new_level="DEEP", operator_id="owner", reason="Multi-chunk hash mismatch QA")
     auth_token = generate_analysis_auth_token("cand:domain:renerwave.com", snapshot.snapshot_id, "gemini", "gemini-3.5-flash-lite", 0.50)
     mock_gw = MagicMock()
     mock_gw.generate.return_value = LLMResponse(
@@ -915,11 +921,11 @@ def test_18_attempt_history_survives_retry_and_restart(tmp_path):
     rec_1 = execute_company_analysis(snapshot=snapshot, candidate_id="cand:domain:renerwave.com", snapshot_store=store, gateway_override=mock_gw_1, auth_token=auth_token_1, require_auth=True)
     assert rec_1.status == "TIMEOUT"
 
-    # Attempt 2: Succeeds on retry
+    # Attempt 2: Succeeds on retry with explicit uncertain replay authorization
     auth_token_2 = generate_analysis_auth_token("cand:domain:renerwave.com", snapshot.snapshot_id, "gemini", "gemini-3.5-flash-lite", 0.50)
     mock_gw_2 = MagicMock()
     mock_gw_2.generate.return_value = LLMResponse(content=json.dumps(_dummy_13_field_response(1)), model="gemini-3.5-flash-lite", provider="gemini", task_id="analysis", request_id="r2")
-    rec_2 = execute_company_analysis(snapshot=snapshot, candidate_id="cand:domain:renerwave.com", snapshot_store=store, gateway_override=mock_gw_2, auth_token=auth_token_2, require_auth=True)
+    rec_2 = execute_company_analysis(snapshot=snapshot, candidate_id="cand:domain:renerwave.com", snapshot_store=store, gateway_override=mock_gw_2, auth_token=auth_token_2, require_auth=True, allow_replay_uncertain=True)
     assert rec_2.status == "SUCCESS"
 
     # Simulate restart by instantiating new store

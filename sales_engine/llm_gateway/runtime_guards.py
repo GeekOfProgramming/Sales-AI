@@ -310,29 +310,60 @@ class RuntimeGuard:
                 )
 
             dispatched = False
+            orig_meta = request.metadata
+            wrapped_meta = dict(orig_meta) if isinstance(orig_meta, dict) else {}
+            # RuntimeGuard reserves a single BudgetLedger attempt per guarded_call;
+            # forbid multi-attempt provider retries under this single reservation so
+            # stricter global daily/monthly/per-request limits can never be bypassed.
+            wrapped_meta["_single_attempt_only"] = True
+            inner_reserve_fn = wrapped_meta.get("attempt_reserve_fn")
+            attempt1_inner_blocked = {"blocked": False}
+            if callable(inner_reserve_fn):
+                def _coordinated_reserve_fn(attempt_num: int):
+                    if attempt_num > 1:
+                        return False, None, {"budget_exhaustion_reason": "GLOBAL_LEDGER_SINGLE_ATTEMPT_LIMIT"}
+                    ok, res_id, st = inner_reserve_fn(attempt_num)
+                    if not ok:
+                        attempt1_inner_blocked["blocked"] = True
+                    return ok, res_id, st
+                wrapped_meta["attempt_reserve_fn"] = _coordinated_reserve_fn
+            request.metadata = wrapped_meta
             try:
                 dispatched = True
                 response = call_fn(request)
             except LLMTimeoutError as err:
+                rel_diag = getattr(err, "reliability_diagnostics", None)
+                was_dispatched = dispatched and not attempt1_inner_blocked["blocked"]
+                if isinstance(rel_diag, dict) and rel_diag.get("attempts_made") == 0:
+                    was_dispatched = False
                 cat = getattr(err, "timeout_category", "REQUEST_TIMEOUT")
                 error_code = f"TIMEOUT_{cat}" if cat else "TIMEOUT"
                 self.ledger.mark_reservation_failed(
-                    reservation.reservation_id, error_code=error_code, dispatched=dispatched
+                    reservation.reservation_id, error_code=error_code, dispatched=was_dispatched
                 )
                 raise
             except (LLMRateLimitError, LLMProviderUnavailableError) as err:
+                rel_diag = getattr(err, "reliability_diagnostics", None)
+                was_dispatched = dispatched and not attempt1_inner_blocked["blocked"]
+                if isinstance(rel_diag, dict) and rel_diag.get("attempts_made") == 0:
+                    was_dispatched = False
                 error_code = getattr(err, "error_code", "PROVIDER_ERROR")
                 self.ledger.mark_reservation_failed(
-                    reservation.reservation_id, error_code=error_code, dispatched=dispatched
+                    reservation.reservation_id, error_code=error_code, dispatched=was_dispatched
                 )
                 raise
             except Exception as err:
+                rel_diag = getattr(err, "reliability_diagnostics", None)
+                was_dispatched = dispatched and not attempt1_inner_blocked["blocked"]
+                if isinstance(rel_diag, dict) and rel_diag.get("attempts_made") == 0:
+                    was_dispatched = False
                 error_code = getattr(err, "error_code", type(err).__name__)
                 self.ledger.mark_reservation_failed(
-                    reservation.reservation_id, error_code=error_code, dispatched=dispatched
+                    reservation.reservation_id, error_code=error_code, dispatched=was_dispatched
                 )
                 raise
             finally:
+                request.metadata = orig_meta
                 self._release_sync(provider_id)
 
             # 3. Post-response reconciliation against reported usage and verified pricing

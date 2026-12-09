@@ -29,6 +29,16 @@ from sales_engine.research.pricing_config import (
 )
 
 
+from sales_engine.llm_gateway.gemini_reliability import GLOBAL_GEMINI_COOLDOWN
+
+
+@pytest.fixture(autouse=True)
+def _isolate_gemini_cooldown():
+    GLOBAL_GEMINI_COOLDOWN.clear()
+    yield
+    GLOBAL_GEMINI_COOLDOWN.clear()
+
+
 _MOCK_SUCCESS_JSON = {
     "company_name": {"value": "Acme BIM Engineering SpA", "source_url": "https://acme-bim.com/page-1", "confidence": 0.95, "is_hypothesis": False, "evidence_excerpt": "Acme BIM Engineering SpA"},
     "priority_level": {"value": "Tier 1", "source_url": "https://acme-bim.com/page-1", "confidence": 0.85, "is_hypothesis": True, "evidence_excerpt": "Acme BIM Engineering SpA leader in Milan."},
@@ -149,8 +159,8 @@ def test_gemini_503_exhausts_retry_limit_and_fails_safely(tmp_path):
     """
     Test 2: Repeated HTTP 503 exhausts retry limit and fails safely.
     - All calls return HTTP 503.
-    - OpenAIProvider attempts initial request + exactly 2 retries (3 total attempts).
-    - Retry limit is exhausted; raises LLMProviderUnavailableError.
+    - OpenAIProvider attempts initial request + 4 retries (5 total attempts).
+    - Retry limit is exhausted; raises LLMProviderUnavailableError and activates cooldown.
     - Analysis fails safely with status FAILED, checkpoint preserved as FAILED, no unhandled crash.
     """
     db_file = tmp_path / "test_503_exhaust.db"
@@ -207,6 +217,10 @@ def test_gemini_503_exhausts_retry_limit_and_fails_safely(tmp_path):
         max_budget_usd=0.20,
     )
 
+    bstore = store.get_budget_store()
+    cyc = bstore.get_or_create_active_cycle("cand:acme:exhaust")
+    bstore.upgrade_cycle_budget(cyc.cycle_id, new_level="DEEP", operator_id="owner", reason="Allow 5-attempt exhaustion QA")
+
     with patch("time.sleep", return_value=None):
         result = execute_company_analysis(
             snapshot=snapshot,
@@ -221,8 +235,9 @@ def test_gemini_503_exhausts_retry_limit_and_fails_safely(tmp_path):
         )
 
     assert result.status == "FAILED"
-    assert call_count == 3  # Initial + 2 retries = 3 attempts total
+    assert call_count == 5  # Initial + 4 retries = 5 attempts total
     assert "503" in (result.diagnostic_info or "")
+    assert "cooldown=True" in (result.diagnostic_info or "")
 
     checkpoints = store.get_chunk_checkpoints(
         candidate_id="cand:acme:exhaust",

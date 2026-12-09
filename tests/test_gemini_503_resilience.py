@@ -31,6 +31,16 @@ from sales_engine.research.pricing_config import (
 )
 
 
+from sales_engine.llm_gateway.gemini_reliability import GLOBAL_GEMINI_COOLDOWN
+
+
+@pytest.fixture(autouse=True)
+def _isolate_gemini_cooldown():
+    GLOBAL_GEMINI_COOLDOWN.clear()
+    yield
+    GLOBAL_GEMINI_COOLDOWN.clear()
+
+
 @pytest.fixture
 def mock_snapshot_3_chunks(tmp_path):
     """Creates a synthetic snapshot with 3 distinct pages that partition into 3 chunks."""
@@ -64,6 +74,9 @@ def mock_snapshot_3_chunks(tmp_path):
         research_status="complete",
         snapshot_id="snap_503_test",
     )
+    bstore = store.get_budget_store()
+    cyc = bstore.get_or_create_active_cycle("cand:acme:503")
+    bstore.upgrade_cycle_budget(cyc.cycle_id, new_level="DEEP", operator_id="owner", reason="Allow 503 resilience multi-chunk QA")
     return {"store": store, "snapshot": snapshot, "db_file": str(db_file)}
 
 
@@ -192,7 +205,14 @@ def test_02_resume_after_partial_failure_reuses_completed_chunks_no_duplicate_in
     )
 
     mock_client_run1 = MagicMock()
-    mock_client_run1.post.side_effect = [resp_chunk1_ok, resp_chunk2_503_initial, resp_chunk2_503_retry1, resp_chunk2_503_retry2]
+    mock_client_run1.post.side_effect = [
+        resp_chunk1_ok,
+        resp_chunk2_503_initial,
+        resp_chunk2_503_retry1,
+        resp_chunk2_503_retry2,
+        resp_chunk2_503_retry2,
+        resp_chunk2_503_retry2,
+    ]
 
     gw1, effective_model = build_analysis_gateway(
         provider_id="gemini",
@@ -209,7 +229,7 @@ def test_02_resume_after_partial_failure_reuses_completed_chunks_no_duplicate_in
         max_budget_usd=1.0,
     )
 
-    # RUN 1: Chunk 1 succeeds, Chunk 2 fails with 503 (initial + 2 retries = 3 attempts on Chunk 2)
+    # RUN 1: Chunk 1 succeeds, Chunk 2 fails with 503 (initial + 4 retries = 5 attempts on Chunk 2)
     with patch("time.sleep", return_value=None):
         res1 = execute_company_analysis(
             snapshot=snapshot,
@@ -227,7 +247,40 @@ def test_02_resume_after_partial_failure_reuses_completed_chunks_no_duplicate_in
     assert res1.status == "FAILED"
     assert "Completed: 1/3" in res1.diagnostic_info
     assert res1.chunks_count == 3
-    assert mock_client_run1.post.call_count == 4  # Chunk 1 (1 call) + Chunk 2 (3 attempts: initial + 2 retries)
+    assert mock_client_run1.post.call_count == 6  # Chunk 1 (1 call) + Chunk 2 (5 attempts: initial + 4 retries)
+
+    # Verify shared cooldown blocks immediate uncooled retry before expiry
+    auth_token_blocked = generate_analysis_auth_token(
+        candidate_id="cand:acme:503",
+        snapshot_id=snapshot.snapshot_id,
+        provider="gemini",
+        model=effective_model,
+        max_budget_usd=1.0,
+    )
+    gw_blocked, _ = build_analysis_gateway(
+        provider_id="gemini",
+        model=effective_model,
+        api_key="test_fake_gemini_key",
+        client=MagicMock(),
+    )
+    res_blocked = execute_company_analysis(
+        snapshot=snapshot,
+        candidate_id="cand:acme:503",
+        provider_id="gemini",
+        model=effective_model,
+        api_key="test_fake_gemini_key",
+        snapshot_store=store,
+        gateway_override=gw_blocked,
+        auth_token=auth_token_blocked,
+        require_auth=True,
+        chunk_size_chars=25_000,
+        inter_chunk_delay_seconds=0.0,
+    )
+    assert res_blocked.status == "FAILED"
+    assert "PROVIDER_COOLDOWN_ACTIVE" in (res_blocked.diagnostic_info or "")
+
+    # Simulate cooldown expiry for controlled recovery probe on Run 2
+    GLOBAL_GEMINI_COOLDOWN.clear()
 
     # RUN 2 (Retry): Provide fresh authorization token
     # Mock client will be called for Chunk 2 (success) and Chunk 3 (success)
@@ -268,18 +321,19 @@ def test_02_resume_after_partial_failure_reuses_completed_chunks_no_duplicate_in
         max_budget_usd=1.0,
     )
 
-    res2 = execute_company_analysis(
-        snapshot=snapshot,
-        candidate_id="cand:acme:503",
-        provider_id="gemini",
-        model=effective_model,
-        api_key="test_fake_gemini_key",
-        snapshot_store=store,
-        gateway_override=gw2,
-        auth_token=auth_token_2,
-        require_auth=True,
-        chunk_size_chars=25_000,
-    )
+    with patch("time.sleep", return_value=None):
+        res2 = execute_company_analysis(
+            snapshot=snapshot,
+            candidate_id="cand:acme:503",
+            provider_id="gemini",
+            model=effective_model,
+            api_key="test_fake_gemini_key",
+            snapshot_store=store,
+            gateway_override=gw2,
+            auth_token=auth_token_2,
+            require_auth=True,
+            chunk_size_chars=25_000,
+        )
 
     # Invariants for Run 2:
     # 1. Overall status reached SUCCESS
