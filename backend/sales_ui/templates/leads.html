@@ -13,7 +13,7 @@
 <!-- Phase 2: Work Queue Tabs / Pills -->
 <div class="queue-nav-bar" style="display: flex; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 1.25rem; border-bottom: 1px solid var(--border-color); padding-bottom: 0.75rem;">
   <a href="/sales/leads?queue=all{% if query %}&q={{ query }}{% endif %}{% if selected_country %}&country={{ selected_country }}{% endif %}{% if selected_city %}&city={{ selected_city }}{% endif %}{% if selected_priority %}&priority={{ selected_priority }}{% endif %}{% if selected_tier %}&tier={{ selected_tier }}{% endif %}&page_size={{ page_size }}" 
-     class="btn btn-sm {% if selected_queue == 'all' or not selected_queue %}btn-primary{% else %}btn-secondary{% endif %}" 
+     class="btn btn-sm {% if selected_queue == 'all' %}btn-primary{% else %}btn-secondary{% endif %}"
      style="display: flex; align-items: center; gap: 0.4rem; font-size: 0.8rem; font-weight: 600; padding: 0.4rem 0.75rem;">
     <span>All Qualified Leads</span>
     <span class="badge" style="background: rgba(0,0,0,0.15); font-size: 0.75rem;">{{ total_qualified }}</span>

@@ -6742,6 +6742,10 @@ async def finalize_candidate_research_action(
     if outcome_str not in ("reject", "suppressed", "watchlist", "known_company", "reengagement_review"):
         cand.qualification_outcome = QualificationOutcome.qualified_for_enrichment
         cand.discovery_status = DiscoveryStatus.qualified
+        if (getattr(cand, "manual_review_decision", None) or "").upper() in (
+            "", "NEEDS_RESEARCH", "REOPENED", "NEEDS_CORRECTION", "NOT_REVIEWED"
+        ):
+            cand.manual_review_decision = "APPROVED"
     svcs["cand_store"].save_candidate(cand)
 
     msg = f"Research review explicitly finalized for '{current_reg.company_name}'. Status promoted to OPERATOR_REVIEWED (Research Ready)."
@@ -8321,9 +8325,17 @@ async def leads_view(
     count_previously_contacted = sum(1 for l in evaluated_leads if l["effective_readiness"] in ("prior_contact", "sent_confirmed"))
     count_suppressed_or_ineligible = sum(1 for l in evaluated_leads if l["effective_readiness"] in ("suppressed", "not_eligible"))
 
-    # Apply Work Queue Filter first
+    # Apply Work Queue Filter first (default to Ready to Email when no explicit queue/readiness/research filter)
     filtered_leads = evaluated_leads
-    target_queue = (queue or "").strip().lower()
+    if queue is None:
+        if (readiness and readiness.strip() and readiness.strip() != "all") or (
+            research_status and research_status.strip() and research_status.strip() != "all"
+        ):
+            target_queue = "all"
+        else:
+            target_queue = "ready_to_email"
+    else:
+        target_queue = queue.strip().lower() or "ready_to_email"
 
     if target_queue == "needs_research":
         filtered_leads = [l for l in filtered_leads if l["research_status"] == "unresearched"]

@@ -381,3 +381,190 @@ def test_02_qualified_leads_and_candidate_detail_ui_consolidation(hotfix_env):
             c_after = hotfix_env["cand_store"].get_candidate(cid)
             assert c_after.historical_contact_status in (None, "", "uncontacted")
             assert not c_after.previous_outreach_detected
+
+
+def test_03_unified_candidate_and_qualified_lead_work_queues(hotfix_env):
+    from sales_engine.candidates.lifecycle_service import (
+        CandidateLifecycleService,
+        CandidateQueueType,
+        project_candidate_lifecycle,
+    )
+    from sales_engine.leads.register_models import FieldReviewRecord
+
+    cand_store = hotfix_env["cand_store"]
+    reg_store = hotfix_env["reg_store"]
+    mb_repo = hotfix_env["mb_repo"]
+    lifecycle_svc = CandidateLifecycleService(cand_store)
+
+    # 1. Qualified + partial / EXTRACTED research (NOT finalized) stays in Candidate Work Queue, NOT Ready to Email
+    cid_flow = "cand:flow:e2e"
+    cand_store.save_candidate(
+        CandidateCompany(
+            candidate_id=cid_flow,
+            company_name="Flow BIM Studio",
+            company_domain="flowbim.it",
+            country="Italy",
+            city="Rome",
+            company_tier=CompanyTier.tier_1,
+            discovery_status="qualified",
+            qualification_outcome="qualified_for_enrichment",
+            research_status="failed",
+        )
+    )
+    reg_store.save_record(
+        LeadRegisterRecord(
+            candidate_id=cid_flow,
+            record_number=701,
+            company_name="Flow BIM Studio",
+            official_website="https://flowbim.it",
+            business_activities="BIM Engineering & Revit MEP",
+            verification_status="EXTRACTED",
+            provenance_source="operator_edited",
+            priority_level="A",
+        )
+    )
+    # Partial approval only (1 of 3 core fields) -> NOT finalized
+    reg_store.save_field_review(
+        FieldReviewRecord(
+            candidate_id=cid_flow,
+            field_name="company_name",
+            review_state="OPERATOR_APPROVED",
+            approved_value="Flow BIM Studio",
+            value_checksum="chk1",
+            source_type="operator_manual",
+        )
+    )
+    cand_store.save_contact(
+        ContactCandidate(
+            contact_id="cnt_flow_1",
+            first_name="Elena",
+            last_name="Bianchi",
+            full_name="Elena Bianchi",
+            job_title="BIM Lead",
+            work_email="elena@flowbim.it",
+            email_status="verified",
+            email_confidence=95,
+        ),
+        cid_flow,
+    )
+
+    st_partial = lifecycle_svc.get_candidate_lifecycle_state(cid_flow)
+    assert st_partial.is_active_work is True
+    assert st_partial.active_subqueue == CandidateQueueType.NEEDS_VERIFICATION
+
+    # 2. Prior outreach before finalization -> out of Active Research queue (HISTORICAL_PENDING)
+    cid_prior = "cand:prior:pre"
+    cand_store.save_candidate(
+        CandidateCompany(
+            candidate_id=cid_prior,
+            company_name="Prior Outreach Co",
+            company_domain="priorpre.it",
+            discovery_status="new",
+            historical_contact_status="contacted",
+            previous_outreach_detected=True,
+        )
+    )
+    assert lifecycle_svc.get_candidate_lifecycle_state(cid_prior).is_active_work is False
+
+    # 3. Suppressed candidate -> stays out of Active Work & Ready to Email even if finalized
+    c_supp = _seed_ready_company(hotfix_env, "cand:supp:q", "Supp Co", "suppq.it", "s@suppq.it", suppressed=True)
+    assert lifecycle_svc.get_candidate_lifecycle_state("cand:supp:q").is_active_work is False
+
+    # 4. Missing recipient verification -> leaves Active Work after finalization, lands in Verification Required (not Ready to Email)
+    cand_store.save_candidate(
+        CandidateCompany(
+            candidate_id="cand:noverif",
+            company_name="No Verif Co",
+            company_domain="noverif.it",
+            country="Italy",
+            discovery_status="qualified",
+            qualification_outcome="qualified_for_enrichment",
+            manual_review_decision="APPROVED",
+        )
+    )
+    reg_store.save_record(
+        LeadRegisterRecord(
+            candidate_id="cand:noverif",
+            record_number=702,
+            company_name="No Verif Co",
+            official_website="https://noverif.it",
+            business_activities="Structural Engineering",
+            verification_status="OPERATOR_REVIEWED",
+            priority_level="B",
+        )
+    )
+    assert lifecycle_svc.get_candidate_lifecycle_state("cand:noverif").is_active_work is False
+
+    with open_authenticated_test_client(hotfix_env["db_path"]) as sess:
+        # Before finalization: Flow BIM Studio IS in default /sales/candidates, NOT in default /sales/leads (Ready to Email)
+        c_list = sess.client.get("/sales/candidates")
+        assert c_list.status_code == 200
+        assert "Flow BIM Studio" in c_list.text
+
+        l_default = sess.client.get("/sales/leads")
+        assert l_default.status_code == 200
+        assert "Flow BIM Studio" not in l_default.text
+        assert "No Verif Co" not in l_default.text
+        assert "Supp Co" not in l_default.text
+
+        # Simulate Finalize Research completion (OPERATOR_REVIEWED + qualified_for_enrichment + APPROVED)
+        reg_rec = reg_store.get_explicit_record(cid_flow)
+        reg_rec.verification_status = "OPERATOR_REVIEWED"
+        reg_store.save_record(reg_rec)
+        c_obj = cand_store.get_by_id(cid_flow)
+        c_obj.manual_review_decision = "APPROVED"
+        cand_store.save_candidate(c_obj)
+
+        # Now Flow BIM Studio leaves default /sales/candidates (but remains in ?queue=all) and enters default /sales/leads (Ready to Email)!
+        assert lifecycle_svc.get_candidate_lifecycle_state(cid_flow).is_active_work is False
+        c_after_fin = sess.client.get("/sales/candidates")
+        assert "Flow BIM Studio" not in c_after_fin.text
+        c_all = sess.client.get("/sales/candidates?queue=all")
+        assert "Flow BIM Studio" in c_all.text
+
+        l_ready = sess.client.get("/sales/leads")
+        assert "Flow BIM Studio" in l_ready.text
+
+        # Save Draft -> moves from default Ready to Email to Draft Created
+        _save_mb_draft(mb_repo, draft_id="drf_flow_e2e", candidate_id=cid_flow, to_email="elena@flowbim.it")
+        l_after_draft = sess.client.get("/sales/leads")
+        assert "Flow BIM Studio" not in l_after_draft.text
+        assert "No companies currently match" in l_after_draft.text
+        assert "Draft Created" in l_after_draft.text
+
+        l_dc = sess.client.get("/sales/leads?queue=draft_created")
+        assert "Flow BIM Studio" in l_dc.text
+
+        # Exported -> moves from Draft Created to Exported
+        with mb_repo.get_connection() as conn:
+            conn.execute(
+                """
+                UPDATE mailbox_drafts
+                SET delivery_ownership = 'REGISTER_IT_EXTERNAL',
+                    export_status = 'exported',
+                    external_sent_status = 'exported'
+                WHERE draft_id = 'drf_flow_e2e';
+                """
+            )
+        assert "Flow BIM Studio" not in sess.client.get("/sales/leads?queue=draft_created").text
+        assert "Flow BIM Studio" in sess.client.get("/sales/leads?queue=exported").text
+
+        # Actual Sent Confirmation -> moves to Sent / Previously Contacted, excluded from Ready to Email / Exported
+        with mb_repo.get_connection() as conn:
+            conn.execute(
+                """
+                UPDATE mailbox_drafts
+                SET external_sent_status = 'sent_confirmed'
+                WHERE draft_id = 'drf_flow_e2e';
+                """
+            )
+        assert "Flow BIM Studio" not in sess.client.get("/sales/leads").text
+        assert "Flow BIM Studio" not in sess.client.get("/sales/leads?queue=exported").text
+        assert "Flow BIM Studio" in sess.client.get("/sales/leads?queue=previously_contacted").text
+
+        # Explicit Research Reopening (REOPENED) brings candidate back into Candidate Work Queue without deleting records
+        c_reopen = cand_store.get_by_id("cand:noverif")
+        c_reopen.manual_review_decision = "REOPENED"
+        cand_store.save_candidate(c_reopen)
+        assert lifecycle_svc.get_candidate_lifecycle_state("cand:noverif").is_active_work is True
+        assert "No Verif Co" in sess.client.get("/sales/candidates").text
