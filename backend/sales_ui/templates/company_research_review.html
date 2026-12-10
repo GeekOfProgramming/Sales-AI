@@ -227,14 +227,35 @@
 
       <!-- Button B: Analyze Saved Snapshot with LLM (or Resume Analysis) -->
       {% if snapshot and snapshot.pages_succeeded > 0 %}
-      <form method="POST" action="/sales/candidates/{{ candidate.candidate_id }}/analyze" style="display: inline-block;" id="formAnalyzeLLM" onsubmit="return confirm('Confirm Authorized Paid LLM Analysis?\n\nProvider: {{ analysis_preflight.provider|default("gemini")|upper }}\nModel: {{ analysis_preflight.model|default("gemini-3.5-flash-lite") }}\nSnapshot: {{ snapshot.snapshot_id }}\nEligible Pages: {{ analysis_preflight.eligible_pages_count|default(snapshot.pages_succeeded) }}\nChunks: {{ analysis_preflight.chunks_count|default(1) }}\nEstimated Tokens: ~{{ analysis_preflight.estimated_input_tokens|default(0) }} in / {{ analysis_preflight.estimated_output_tokens|default(1200) }} out\nHypothetical Commercial-Rate Estimate: ~${{ analysis_preflight.estimated_cost_usd|default(0.0) }} (API billing tier: Not verified)\n{% if chunk_stats and chunk_stats.uncertain > 0 %}\nNOTICE: {{ chunk_stats.uncertain }} chunk(s) previously timed out. Retrying an uncertain chunk may cause duplicate provider processing or billing.\n{% endif %}\nServer Authorization Token verified.');">
+      {% set active_replay_approval = (budget_view.uncertain_replay_state.active_approvals[0] if (budget_view and budget_view.uncertain_replay_state and budget_view.uncertain_replay_state.active_approvals) else None) %}
+      {% set is_budget_blocked = (budget_view and budget_view.budget_exhaustion_reason) %}
+      {% set is_uncertain_blocked = (budget_view and budget_view.uncertain_replay_state and budget_view.uncertain_replay_state.blocked and not active_replay_approval) %}
+      {% set is_cooldown_blocked = (budget_view and budget_view.cooldown_active) %}
+      {% set analyze_blocked = is_budget_blocked or is_uncertain_blocked or is_cooldown_blocked %}
+      <form method="POST" action="/sales/candidates/{{ candidate.candidate_id }}/analyze" style="display: inline-block;" id="formAnalyzeLLM" onsubmit="return confirm('Confirm Authorized Paid LLM Analysis?\n\nProvider: {{ analysis_preflight.provider|default("gemini")|upper }}\nModel: {{ analysis_preflight.model|default("gemini-3.5-flash-lite") }}\nSnapshot: {{ snapshot.snapshot_id }}\nEligible Pages: {{ analysis_preflight.eligible_pages_count|default(snapshot.pages_succeeded) }}\nChunks: {{ analysis_preflight.chunks_count|default(1) }}\nEstimated Tokens: ~{{ analysis_preflight.estimated_input_tokens|default(0) }} in / {{ analysis_preflight.estimated_output_tokens|default(1200) }} out\nHypothetical Commercial-Rate Estimate: ~${{ analysis_preflight.estimated_cost_usd|default(0.0) }} (API billing tier: Not verified)\n{% if budget_view %}Active Budget Tier: {{ budget_view.budget_level }} (${{ "%.3f"|format(budget_view.authorized_cap_usd) }} ceiling | Available: ${{ "%.6f"|format(budget_view.available_budget_usd) }} | Next Attempt Est: ~${{ "%.6f"|format(budget_view.estimated_next_attempt_usd) }})\n{% endif %}{% if active_replay_approval %}\nBOUND UNCERTAIN REPLAY APPROVAL: {{ active_replay_approval.approval_id }} (Attempt: {{ active_replay_approval.uncertain_reservation_id }}).\n{% elif chunk_stats and chunk_stats.uncertain > 0 %}\nNOTICE: {{ chunk_stats.uncertain }} chunk(s) previously timed out. Retrying an uncertain chunk may cause duplicate provider processing or billing.\n{% endif %}\nServer Authorization Token verified.');">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <input type="hidden" name="provider" value="gemini">
         <input type="hidden" name="model" value="gemini-3.5-flash-lite">
         <input type="hidden" name="snapshot_id" value="{{ snapshot.snapshot_id }}">
         <input type="hidden" name="auth_token" value="{{ analysis_auth_token }}">
         <input type="hidden" name="operator_confirmed" value="1">
-        {% if chunk_stats and chunk_stats.can_resume %}
+        {% if active_replay_approval %}
+        <input type="hidden" name="replay_approval_id" value="{{ active_replay_approval.approval_id }}">
+        <input type="hidden" name="replay_approval_nonce" value="{{ active_replay_approval.nonce }}">
+        {% endif %}
+        {% if analyze_blocked %}
+        <button type="submit" class="btn btn-secondary" id="btnAnalyzeLLM" disabled style="padding: 0.55rem 1.25rem; font-weight: 600; opacity: 0.65; cursor: not-allowed;">
+          {% if budget_view and budget_view.legacy_has_unbounded_exposure %}
+          ⛔ Blocked: Legacy Exposure Review Required
+          {% elif is_budget_blocked %}
+          ⛔ Blocked: {{ budget_view.budget_exhaustion_reason }}
+          {% elif is_uncertain_blocked %}
+          ⛔ Blocked: Uncertain Replay Approval Required
+          {% elif is_cooldown_blocked %}
+          ⏳ Blocked: Gemini Cooldown Active
+          {% endif %}
+        </button>
+        {% elif chunk_stats and chunk_stats.can_resume %}
         <button type="submit" class="btn btn-warning" id="btnAnalyzeLLM" style="padding: 0.55rem 1.25rem; font-weight: 600; background-color: #d97706; border-color: #d97706; color: #ffffff;">
           🔄 Resume Analysis ({{ chunk_stats.completed }}/{{ chunk_stats.total }} Completed &bull; {{ chunk_stats.remaining }} Remaining)
         </button>
@@ -284,6 +305,192 @@
       {% endif %}
     </div>
   </div>
+
+  <!-- PHASE-02R-02G: Durable Research Budget, Cooldown, Uncertain Replay & Legacy Exposure Panel -->
+  {% if budget_view %}
+  {% set bv = budget_view %}
+  {% set active_rply = (bv.uncertain_replay_state.active_approvals[0] if (bv.uncertain_replay_state and bv.uncertain_replay_state.active_approvals) else None) %}
+  <div id="researchBudgetPanel" style="margin-top: 0.75rem; padding: 0.75rem 0.9rem; border-radius: 6px; border: 1px solid var(--border-color); background: var(--bg-hover); font-size: 0.8rem;">
+    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.5rem;">
+      <div style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
+        <strong style="color: var(--text-primary);">💰 Durable Research Budget</strong>
+        <span class="badge" style="background-color: #0f766e; color: #fff;">Tier: {{ bv.budget_level }} (${{ "%.3f"|format(bv.authorized_cap_usd) }} Ceiling)</span>
+        <span style="color: var(--text-secondary);">Cycle: <code>{{ bv.cycle_id or 'Not started (STANDARD default)' }}</code></span>
+        {% if bv.budget_exhaustion_reason %}
+        <span class="badge" style="background-color: #b91c1c; color: #fff;">{{ bv.budget_exhaustion_reason }}</span>
+        {% endif %}
+        {% if bv.cooldown_active %}
+        <span class="badge" style="background-color: #b45309; color: #fff;">Cooldown Active</span>
+        {% endif %}
+      </div>
+      <div style="color: var(--text-secondary);">
+        {% if bv.next_eligible_budget_tier %}
+        Next Eligible Tier: <strong>{{ bv.next_eligible_budget_tier }}</strong>
+        {% else %}
+        <strong>Maximum ceiling ($0.050 / DEEP) reached</strong>
+        {% endif %}
+      </div>
+    </div>
+
+    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 0.5rem; margin-bottom: 0.55rem;">
+      <div style="padding: 0.45rem 0.6rem; border-radius: 4px; border: 1px solid var(--border-color); background: var(--bg-card);">
+        <div style="color: var(--text-secondary); font-size: 0.72rem;">Confirmed API Cost</div>
+        <strong style="color: var(--text-primary);">${{ "%.6f"|format(bv.confirmed_cost_usd) }}</strong>
+      </div>
+      <div style="padding: 0.45rem 0.6rem; border-radius: 4px; border: 1px solid var(--border-color); background: var(--bg-card);">
+        <div style="color: var(--text-secondary); font-size: 0.72rem;">Reserved / Uncertain Exposure (Not Confirmed)</div>
+        <strong style="color: {% if bv.unsettled_potential_micro_usd > 0 %}#f59e0b{% else %}var(--text-primary){% endif %};">${{ "%.6f"|format(bv.unsettled_potential_usd) }}</strong>
+      </div>
+      <div style="padding: 0.45rem 0.6rem; border-radius: 4px; border: 1px solid var(--border-color); background: var(--bg-card);">
+        <div style="color: var(--text-secondary); font-size: 0.72rem;">Available Budget</div>
+        <strong style="color: {% if bv.available_budget_micro_usd <= 0 %}#ef4444{% else %}#22c55e{% endif %};">${{ "%.6f"|format(bv.available_budget_usd) }}</strong>
+      </div>
+      <div style="padding: 0.45rem 0.6rem; border-radius: 4px; border: 1px solid var(--border-color); background: var(--bg-card);">
+        <div style="color: var(--text-secondary); font-size: 0.72rem;">Estimated Next-Attempt Cost</div>
+        <strong style="color: var(--text-primary);">~${{ "%.6f"|format(bv.estimated_next_attempt_usd) }}</strong>
+      </div>
+    </div>
+
+    {% if bv.cooldown_active %}
+    <div id="geminiCooldownNotice" style="margin-bottom: 0.5rem; padding: 0.45rem 0.65rem; border-radius: 4px; border: 1px solid #b45309; background: rgba(180, 83, 9, 0.14); color: var(--text-primary);">
+      ⏳ <strong>Gemini Cooldown Active:</strong> {{ bv.cooldown_reason or 'Transient provider error' }}
+      | Next Eligible Retry (UTC): <code>{{ bv.next_eligible_retry_utc or 'Pending' }}</code>
+      <span style="color: var(--text-secondary);">(Process-local cooldown; resets on restart. No automatic request will fire when cooldown expires.)</span>
+    </div>
+    {% endif %}
+
+    <!-- Adaptive Budget Upgrade Controls (STANDARD -> EXTENDED $0.025 -> DEEP $0.050 max) -->
+    <div style="display: flex; align-items: center; flex-wrap: wrap; gap: 0.6rem; padding-top: 0.45rem; border-top: 1px dashed var(--border-color);">
+      {% if bv.budget_level == 'STANDARD' %}
+      {% set new_avail_ext = [0.0, 0.025 - bv.confirmed_cost_usd - bv.unsettled_potential_usd]|max %}
+      <form method="POST" action="/sales/candidates/{{ candidate.candidate_id }}/research/budget-upgrade" style="display: inline-flex; align-items: center; gap: 0.35rem; flex-wrap: wrap;" id="formUpgradeExtended" onsubmit="return confirm('Confirm Cumulative Research Budget Upgrade to EXTENDED ($0.025)?\n\nCurrent Ceiling: ${{ "%.3f"|format(bv.authorized_cap_usd) }} ({{ bv.budget_level }})\nProposed New Ceiling: $0.025 (EXTENDED)\nConfirmed Previous Cost: ${{ "%.6f"|format(bv.confirmed_cost_usd) }}\nOutstanding Reserved Exposure: ${{ "%.6f"|format(bv.unsettled_potential_usd) }}\nNew Remaining Available Budget: ${{ "%.6f"|format(new_avail_ext) }}\n\nNote: This replaces the cumulative ceiling and does NOT dispatch any Gemini request.');">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="target_level" value="EXTENDED">
+        <input type="hidden" name="expected_cycle_id" value="{{ bv.cycle_id or '' }}">
+        <input type="hidden" name="expected_level" value="{{ bv.budget_level }}">
+        <input type="hidden" name="confirm_upgrade" value="CONFIRM">
+        <input type="text" name="reason" required placeholder="Upgrade reason..." value="Operator approved EXTENDED research tier" style="font-size: 0.76rem; padding: 0.25rem 0.45rem; border-radius: 4px; border: 1px solid var(--border-color); background: var(--bg-input); color: var(--text-primary); width: 205px;">
+        <button type="submit" class="btn btn-secondary" id="btnUpgradeExtended" style="font-size: 0.76rem; padding: 0.3rem 0.65rem; font-weight: 600;">
+          ⬆️ Increase Budget to $0.025
+        </button>
+      </form>
+      {% endif %}
+
+      {% if bv.budget_level in ('STANDARD', 'EXTENDED') %}
+      {% set new_avail_deep = [0.0, 0.050 - bv.confirmed_cost_usd - bv.unsettled_potential_usd]|max %}
+      <form method="POST" action="/sales/candidates/{{ candidate.candidate_id }}/research/budget-upgrade" style="display: inline-flex; align-items: center; gap: 0.35rem; flex-wrap: wrap;" id="formUpgradeDeep" onsubmit="return confirm('Confirm Cumulative Research Budget Upgrade to DEEP ($0.050 MAX)?\n\nCurrent Ceiling: ${{ "%.3f"|format(bv.authorized_cap_usd) }} ({{ bv.budget_level }})\nProposed New Ceiling: $0.050 (DEEP - Maximum)\nConfirmed Previous Cost: ${{ "%.6f"|format(bv.confirmed_cost_usd) }}\nOutstanding Reserved Exposure: ${{ "%.6f"|format(bv.unsettled_potential_usd) }}\nNew Remaining Available Budget: ${{ "%.6f"|format(new_avail_deep) }}\n\nNote: This replaces the cumulative ceiling and does NOT dispatch any Gemini request.');">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="target_level" value="DEEP">
+        <input type="hidden" name="expected_cycle_id" value="{{ bv.cycle_id or '' }}">
+        <input type="hidden" name="expected_level" value="{{ bv.budget_level }}">
+        <input type="hidden" name="confirm_upgrade" value="CONFIRM">
+        <input type="text" name="reason" required placeholder="Upgrade reason..." value="Operator approved DEEP research tier" style="font-size: 0.76rem; padding: 0.25rem 0.45rem; border-radius: 4px; border: 1px solid var(--border-color); background: var(--bg-input); color: var(--text-primary); width: 205px;">
+        <button type="submit" class="btn btn-secondary" id="btnUpgradeDeep" style="font-size: 0.76rem; padding: 0.3rem 0.65rem; font-weight: 600;">
+          ⬆️ Increase Budget to $0.050
+        </button>
+      </form>
+      {% else %}
+      <span style="color: var(--text-secondary);">
+        ℹ️ Maximum authorized cumulative research ceiling ($0.050 / DEEP) reached. Cycles are never silently reset or escalated.
+      </span>
+      {% endif %}
+    </div>
+
+    <!-- Review Uncertain Attempt Panel (Mission 5) -->
+    {% if bv.uncertain_replay_state and bv.uncertain_replay_state.blocked %}
+    <div id="uncertainReplayPanel" style="margin-top: 0.65rem; padding: 0.65rem; border-radius: 4px; border: 1px solid #d97706; background: rgba(217, 119, 6, 0.12);">
+      <div style="font-weight: 700; color: #f59e0b; margin-bottom: 0.35rem;">
+        ⚠️ Review Uncertain Attempt — Explicit Single-Use Replay Approval Required
+      </div>
+      <div style="color: var(--text-secondary); margin-bottom: 0.45rem;">
+        The original request may already have been processed or charged by the provider (unknown actual usage).
+        A fresh financial authorization token alone will not replay this attempt.
+      </div>
+      {% if active_rply %}
+      <div style="padding: 0.4rem 0.6rem; border-radius: 4px; border: 1px solid #16a34a; background: rgba(22, 163, 74, 0.14); color: var(--text-primary); margin-bottom: 0.45rem;">
+        ✅ <strong>Active Single-Use Replay Approval Ready:</strong> <code>{{ active_rply.approval_id }}</code>
+        for attempt <code>{{ active_rply.uncertain_reservation_id }}</code>
+        (expires <code>{{ active_rply.expires_at[:19] }}</code> UTC). Click <strong>Analyze / Resume</strong> above to execute once.
+      </div>
+      {% endif %}
+      {% for ures in bv.uncertain_replay_state.pending_uncertain_reservations %}
+      <div style="padding: 0.5rem; border-radius: 4px; border: 1px solid var(--border-color); background: var(--bg-card); margin-top: 0.4rem;">
+        <div style="margin-bottom: 0.35rem;">
+          Attempt: <code>{{ ures.reservation_id }}</code>
+          | Snapshot: <code>{{ ures.snapshot_id }}</code> (Chunk {{ ures.chunk_index }})
+          | Provider/Model: <strong>{{ ures.provider }}/{{ ures.model }}</strong>
+          | Classification: <strong>{{ ures.outcome_reason or ures.status }}</strong>
+          | Original Reserved Exposure: <strong>${{ "%.6f"|format((ures.estimated_max_micro_usd or 0) / 1000000.0) }}</strong>
+          | Est. Replay Cost: <strong>~${{ "%.6f"|format(bv.estimated_next_attempt_usd) }}</strong>
+          | Available: <strong>${{ "%.6f"|format(bv.available_budget_usd) }}</strong>
+        </div>
+        {% if not active_rply or active_rply.uncertain_reservation_id != ures.reservation_id %}
+        <form method="POST" action="/sales/candidates/{{ candidate.candidate_id }}/research/approve-uncertain-replay" style="display: inline-flex; align-items: center; gap: 0.4rem; flex-wrap: wrap;" onsubmit="return confirm('Authorize Single-Use Uncertain Replay?\n\nAttempt: {{ ures.reservation_id }}\nSnapshot/Chunk: {{ ures.snapshot_id }} / #{{ ures.chunk_index }}\nOriginal Reserved Exposure (unknown actual charge): ${{ "%.6f"|format((ures.estimated_max_micro_usd or 0) / 1000000.0) }}\nEstimated Additional Replay Cost: ~${{ "%.6f"|format(bv.estimated_next_attempt_usd) }}\nAvailable Budget: ${{ "%.6f"|format(bv.available_budget_usd) }}\n\nThe original request may already have been charged. This creates a single-use approval and does NOT dispatch Gemini immediately.');">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="uncertain_reservation_id" value="{{ ures.reservation_id }}">
+          <input type="hidden" name="expected_cycle_id" value="{{ bv.cycle_id }}">
+          <input type="hidden" name="confirm_replay" value="CONFIRM">
+          <input type="text" name="reason" required placeholder="Operator replay justification..." style="font-size: 0.76rem; padding: 0.25rem 0.45rem; border-radius: 4px; border: 1px solid var(--border-color); background: var(--bg-input); color: var(--text-primary); width: 240px;">
+          <button type="submit" class="btn btn-warning" style="font-size: 0.76rem; padding: 0.3rem 0.65rem; font-weight: 600;">
+            🔓 Authorize Uncertain Replay
+          </button>
+        </form>
+        {% endif %}
+      </div>
+      {% endfor %}
+    </div>
+    {% endif %}
+
+    <!-- Legacy Unbounded Exposure Review Panel (Mission 6) -->
+    {% if bv.legacy_has_unbounded_exposure %}
+    <div id="legacyExposurePanel" style="margin-top: 0.65rem; padding: 0.65rem; border-radius: 4px; border: 1px solid #b91c1c; background: rgba(185, 28, 28, 0.12);">
+      <div style="font-weight: 700; color: #f87171; margin-bottom: 0.35rem;">
+        🛑 Legacy Exposure Review Required (LEGACY_UNBOUNDED_EXPOSURE)
+      </div>
+      <div style="color: var(--text-secondary); margin-bottom: 0.45rem;">
+        {{ bv.legacy_exposure_block_reason }}
+        Reconcile by recording a positive conservative bound (&gt;$0) or a verified billing reference
+        (e.g. <code>gcp-billing-...</code>, <code>invoice:...</code>). Arbitrary text cannot settle $0.
+      </div>
+      {% if bv.legacy_unbounded_attempts %}
+      <table class="table" style="font-size: 0.74rem; margin-bottom: 0.5rem;">
+        <thead>
+          <tr>
+            <th style="padding: 0.2rem 0.4rem;">Attempt ID</th>
+            <th style="padding: 0.2rem 0.4rem;">Snapshot / Chunk</th>
+            <th style="padding: 0.2rem 0.4rem;">Status</th>
+            <th style="padding: 0.2rem 0.4rem;">Recorded Cost</th>
+            <th style="padding: 0.2rem 0.4rem;">Diagnostic</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for latt in bv.legacy_unbounded_attempts %}
+          <tr>
+            <td style="padding: 0.2rem 0.4rem;"><code>{{ latt.attempt_id }}</code></td>
+            <td style="padding: 0.2rem 0.4rem;"><code>{{ latt.snapshot_id }}</code> #{{ latt.chunk_index }}</td>
+            <td style="padding: 0.2rem 0.4rem;">{{ latt.status }}</td>
+            <td style="padding: 0.2rem 0.4rem;">{{ latt.cost_estimate if latt.cost_estimate is not none else 'Unknown (NULL)' }}</td>
+            <td style="padding: 0.2rem 0.4rem;">{{ (latt.error_message or '')[:90] }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% endif %}
+      <form method="POST" action="/sales/candidates/{{ candidate.candidate_id }}/research/reconcile-legacy" style="display: flex; align-items: center; gap: 0.4rem; flex-wrap: wrap;" onsubmit="return confirm('Confirm Auditable Legacy Exposure Reconciliation?\n\nThis preserves all historical snapshots, checkpoints, and confirmed costs, and does NOT dispatch Gemini.');">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="expected_cycle_id" value="{{ bv.cycle_id or '' }}">
+        <input type="hidden" name="confirm_reconcile" value="CONFIRM">
+        <input type="text" name="reconciled_additional_usd" required placeholder="Additional USD (e.g. 0.0040)" style="font-size: 0.76rem; padding: 0.25rem 0.45rem; border-radius: 4px; border: 1px solid var(--border-color); background: var(--bg-input); color: var(--text-primary); width: 165px;">
+        <input type="text" name="evidence_ref" placeholder="Billing ref (required for $0)" style="font-size: 0.76rem; padding: 0.25rem 0.45rem; border-radius: 4px; border: 1px solid var(--border-color); background: var(--bg-input); color: var(--text-primary); width: 185px;">
+        <input type="text" name="reason" required placeholder="Auditable reconciliation reason..." style="font-size: 0.76rem; padding: 0.25rem 0.45rem; border-radius: 4px; border: 1px solid var(--border-color); background: var(--bg-input); color: var(--text-primary); width: 210px;">
+        <button type="submit" class="btn btn-warning" id="btnReconcileLegacy" style="font-size: 0.76rem; padding: 0.3rem 0.65rem; font-weight: 600;">
+          📝 Reconcile Legacy Exposure
+        </button>
+      </form>
+    </div>
+    {% endif %}
+  </div>
+  {% endif %}
 
   {% if analysis_preflight and analysis_preflight.selection_metadata %}
   {% set sm = analysis_preflight.selection_metadata %}

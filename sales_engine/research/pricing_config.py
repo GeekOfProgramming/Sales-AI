@@ -196,6 +196,9 @@ def verify_analysis_auth_token(
     provider: str,
     model: str,
     mark_used: bool = True,
+    budget_store: Optional[Any] = None,
+    cycle_id: Optional[str] = None,
+    operator_id: Optional[str] = None,
 ) -> Tuple[bool, Optional[float], Optional[str]]:
     """
     Validates the server-side operator authorization token.
@@ -255,6 +258,18 @@ def verify_analysis_auth_token(
 
     # All checks passed! Now atomically check and consume nonce if 8-part token
     if is_8part and t_nonce:
+        if budget_store is not None and mark_used:
+            from sales_engine.research.research_budget import usd_to_micro_ceil
+            consumed = budget_store.consume_auth_nonce(
+                t_nonce,
+                operation="company_analysis",
+                cycle_id=cycle_id,
+                candidate_id=candidate_id,
+                operator_id=operator_id,
+                approved_cap_micro_usd=usd_to_micro_ceil(max_budget),
+            )
+            if not consumed:
+                return False, None, "Authorization token replay detected. Single-use token has already been consumed."
         with _NONCE_LOCK:
             if t_nonce in _USED_AUTH_NONCES:
                 return False, None, "Authorization token replay detected. Single-use token has already been consumed."

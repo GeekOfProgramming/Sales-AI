@@ -36,6 +36,16 @@
     <span>📬 Historical Review Pending</span>
     <span class="badge {% if current_queue == 'historical_pending' %}badge-light{% else %}badge-secondary{% endif %}" style="font-size: 0.72rem;">{{ queue_counts.get('historical_pending', 0) }}</span>
   </a>
+  <a href="/sales/candidates?queue=historical_confirmed{% if query %}&q={{ query }}{% endif %}" class="btn {% if current_queue == 'historical_confirmed' %}btn-primary{% else %}btn-secondary{% endif %} btn-sm" style="display: flex; align-items: center; gap: 0.35rem;">
+    <span>✅ Historical Confirmed</span>
+    <span class="badge {% if current_queue == 'historical_confirmed' %}badge-light{% else %}badge-secondary{% endif %}" style="font-size: 0.72rem;">{{ queue_counts.get('archived_historical', 0) }}</span>
+  </a>
+  <a href="/sales/candidates?queue=archived{% if query %}&q={{ query }}{% endif %}" class="btn {% if current_queue == 'archived' %}btn-primary{% else %}btn-secondary{% endif %} btn-sm" style="display: flex; align-items: center; gap: 0.35rem;">
+    <span>📦 Archived</span>
+    <span class="badge {% if current_queue == 'archived' %}badge-light{% else %}badge-muted{% endif %}" style="font-size: 0.72rem;">{{ queue_counts.get('archived', 0) }}</span>
+  </a>
+  <a href="/sales/invalid-records" class="btn btn-secondary btn-sm" style="display: flex; align-items: center; gap: 0.35rem;">⚠️ Invalid Records</a>
+  <a href="/sales/historical-reconciliation" class="btn btn-secondary btn-sm" style="display: flex; align-items: center; gap: 0.35rem;">📬 Reconcile Historical</a>
   <a href="/sales/candidates?queue=all{% if query %}&q={{ query }}{% endif %}{% if status %}&status={{ status }}{% endif %}{% if tier %}&tier={{ tier }}{% endif %}{% if country %}&country={{ country }}{% endif %}{% if city %}&city={{ city }}{% endif %}{% if source %}&source={{ source }}{% endif %}{% if outreach %}&outreach={{ outreach }}{% endif %}" class="btn {% if current_queue == 'all' %}btn-primary{% else %}btn-secondary{% endif %} btn-sm" style="display: flex; align-items: center; gap: 0.35rem; margin-left: auto;">
     <span>🗂️ All Companies / Archived</span>
     <span class="badge {% if current_queue == 'all' %}badge-light{% else %}badge-muted{% endif %}" style="font-size: 0.72rem;">{{ queue_counts.get('all', 0) }}</span>

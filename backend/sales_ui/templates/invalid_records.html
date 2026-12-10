@@ -1,0 +1,55 @@
+{% extends "base.html" %}
+{% block title %}Invalid Candidate Records - Sales-AI{% endblock %}
+{% block content %}
+<div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
+  <div>
+    <h1 class="page-title">⚠️ Invalid &amp; Mismatched Candidate Records</h1>
+    <p class="text-muted">Explicit administrative review using unambiguous <code>rowid</code> references. Archiving never deletes records.</p>
+  </div>
+  <a href="/sales/candidates?queue=archived" class="btn btn-secondary btn-sm">📦 View Archived Companies</a>
+</div>
+
+{% if message %}<div class="alert alert-success">{{ message }}</div>{% endif %}
+{% if error %}<div class="alert alert-danger">{{ error }}</div>{% endif %}
+
+<div class="card">
+  <table class="table">
+    <thead>
+      <tr>
+        <th>Ref</th>
+        <th>Candidate ID</th>
+        <th>Company Name</th>
+        <th>Domain</th>
+        <th>Integrity Criteria</th>
+        <th>Status / Action</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for item in items %}
+      <tr>
+        <td><code>{{ item.record_ref }}</code></td>
+        <td><code>{{ item.candidate_id or '(empty)' }}</code></td>
+        <td>{{ item.company_name }}</td>
+        <td>{{ item.company_domain or '—' }}</td>
+        <td>{{ item.criteria | join(', ') }}</td>
+        <td>
+          {% if item.archived_at %}
+            <span class="badge badge-muted">📦 Archived ({{ item.archived_at[:10] }})</span>
+          {% else %}
+            <form method="POST" action="/sales/invalid-records/{{ item.record_ref }}/archive" style="display: flex; gap: 0.4rem; align-items: center;">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="record_fingerprint" value="{{ item.record_fingerprint }}">
+              <input type="hidden" name="confirm_archive" value="CONFIRM">
+              <input type="text" name="reason" value="Confirmed invalid or synthetic record" class="form-control form-control-sm" style="max-width: 180px;" required>
+              <button type="submit" class="btn btn-danger btn-sm">📦 Archive</button>
+            </form>
+          {% endif %}
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="6" class="text-muted">No invalid records detected.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}

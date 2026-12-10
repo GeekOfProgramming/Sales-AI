@@ -195,7 +195,7 @@ def test_qualified_leads_deep_link_correctness():
         discovery_status=DiscoveryStatus.qualified,
         qualification_outcome=QualificationOutcome.qualified_for_enrichment,
     )
-    state = project_candidate_lifecycle(c, has_snapshot=True)
+    state = project_candidate_lifecycle(c, has_snapshot=True, lead_register_status="OPERATOR_REVIEWED")
     assert state.primary_queue == CandidateQueueType.QUALIFIED
     assert state.recommended_action_url == "/sales/leads?q=archetype-bim.it"
 

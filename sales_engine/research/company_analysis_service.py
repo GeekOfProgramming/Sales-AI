@@ -19,6 +19,7 @@ import logging
 import math
 import os
 import re
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -42,6 +43,13 @@ from sales_engine.research.pricing_config import (
     calculate_cost,
     verify_analysis_auth_token,
     DEFAULT_GEMINI_MODEL,
+)
+from sales_engine.research.research_budget import (
+    calculate_cost_micro_usd,
+    usd_to_micro_ceil,
+    usd_to_micro_exact,
+    usd_to_micro_floor,
+    micro_to_usd,
 )
 
 logger = logging.getLogger(__name__)
@@ -857,6 +865,60 @@ def verify_field_evidence_excerpts(
     return verified_fields
 
 
+_ANALYSIS_LOCKS_GUARD = threading.Lock()
+_ANALYSIS_LOCKS: Dict[Tuple[str, str, str, str], threading.Lock] = {}
+
+
+def _get_analysis_lock(candidate_id: str, snapshot_id: str, provider: str, model: str) -> threading.Lock:
+    """Return a per-(candidate, snapshot, provider, model) lock to serialize concurrent Resume runs."""
+    key = (candidate_id, snapshot_id, provider, model)
+    with _ANALYSIS_LOCKS_GUARD:
+        lock = _ANALYSIS_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _ANALYSIS_LOCKS[key] = lock
+        return lock
+
+
+def _resolve_global_budget_ledger(global_budget_ledger: Optional[Any] = None) -> Optional[Any]:
+    """
+    Resolve an active global BudgetLedger when explicitly supplied or enabled via
+    SALESAI_BUDGET_ENABLED=true. Returns None when global budget ledger is not enabled.
+    """
+    if global_budget_ledger is not None:
+        return global_budget_ledger
+    raw_enabled = os.environ.get("SALESAI_BUDGET_ENABLED", "").strip().lower()
+    if raw_enabled not in ("1", "true", "yes"):
+        return None
+    from sales_engine.llm_gateway.budget_ledger import BudgetLedger, BudgetPolicyConfig
+    db_override = os.environ.get("SALESAI_LLM_USAGE_DB") or None
+    return BudgetLedger(db_path=db_override, config=BudgetPolicyConfig.from_env())
+
+
+def _build_research_model_candidate(provider_id: str, model: str) -> Any:
+    """Build an authoritative ModelCandidate for global BudgetLedger per-attempt accounting."""
+    from sales_engine.llm_gateway.contracts import ModelTier
+    from sales_engine.llm_gateway.model_catalog import ModelCandidate, PricingMetadata
+
+    pricing = get_model_pricing(provider_id, model)
+    return ModelCandidate(
+        candidate_id=f"research_{provider_id}_{model}"[:64],
+        provider_id=provider_id,
+        exact_model_id=model,
+        tier=ModelTier.TIER_2_BALANCED,
+        priority=1,
+        enabled=True,
+        allowed_tasks=["website_extraction"],
+        verified_capabilities={"structured_json": True},
+        pricing=PricingMetadata(
+            currency="USD",
+            input_per_1m=pricing.input_usd_per_1m,
+            output_per_1m=pricing.output_usd_per_1m,
+            effective_date=pricing.source_date,
+        ),
+    )
+
+
 def execute_company_analysis(
     snapshot: ResearchSnapshot,
     candidate_id: str,
@@ -870,6 +932,10 @@ def execute_company_analysis(
     max_approved_budget_usd: Optional[float] = None,
     chunk_size_chars: int = 40_000,
     inter_chunk_delay_seconds: Optional[float] = None,
+    allow_replay_uncertain: bool = False,
+    operator_id: str = "operator",
+    uncertain_replay_approval: Optional[Dict[str, str]] = None,
+    global_budget_ledger: Optional[Any] = None,
 ) -> CompanyAnalysisRecord:
     """
     Analyzes an existing immutable ResearchSnapshot using the LLM Gateway.
@@ -918,7 +984,9 @@ def execute_company_analysis(
         store.save_analysis_record(rec)
         return rec
 
-    # 2. Server-side Operator Authorization Check (P1-B / V2.1c Authoritative Nonce Consumption)
+    # 2. Durable Research Budget Cycle & Server-side Operator Authorization Check
+    budget_store = store.get_budget_store()
+    cycle = budget_store.get_or_create_active_cycle(candidate_id, operator_id=operator_id)
     effective_budget_cap: Optional[float] = max_approved_budget_usd
     if require_auth:
         is_auth, auth_budget, auth_err = verify_analysis_auth_token(
@@ -928,6 +996,9 @@ def execute_company_analysis(
             provider=pid,
             model=effective_model,
             mark_used=True,
+            budget_store=budget_store,
+            cycle_id=cycle.cycle_id,
+            operator_id=operator_id,
         )
         if not is_auth:
             rec = CompanyAnalysisRecord(
@@ -1044,300 +1115,580 @@ def execute_company_analysis(
     SCHEMA_VERSION = "2.1.0"
     PROMPT_VERSION = "2.1.0"
 
-    # Query existing chunk checkpoints for candidate, snapshot, provider, model, schema, and prompt (resumability)
-    existing_checkpoints = store.get_chunk_checkpoints(
-        candidate_id=candidate_id,
-        snapshot_id=snapshot.snapshot_id,
-        provider=pid,
-        model=effective_model,
-        schema_version=SCHEMA_VERSION,
-        prompt_version=PROMPT_VERSION,
-        snapshot_checksum=snapshot.content_checksum,
-    )
-    checkpoint_map = {
-        (cp.chunk_index, cp.chunk_hash): cp
-        for cp in existing_checkpoints
-        if cp.provider == pid
-        and cp.model == effective_model
-        and cp.schema_version == SCHEMA_VERSION
-        and cp.prompt_version == PROMPT_VERSION
-        and cp.snapshot_checksum == snapshot.content_checksum
-    }
-
-    aggregated_proposals: Dict[str, Any] = {}
-    total_input_tokens = 0
-    total_output_tokens = 0
-    raw_responses: List[str] = []
-    overall_status = "SUCCESS"
-    diag_msgs: List[str] = []
-    executed_chunks_count = 0
-    resumed_chunks_count = 0
-
-    # Hydrate and strictly revalidate completed checkpoints first (P0-2)
-    valid_reusable_chunks = set()
-    for c in chunks:
-        c_hash = hashlib.sha256(c["text"].encode("utf-8")).hexdigest()
-        cp = checkpoint_map.get((c["chunk_index"], c_hash))
-        if cp and cp.status == "COMPLETED":
-            is_valid, reject_reason = validate_chunk_checkpoint_integrity(
-                cp=cp,
-                expected_chunk_hash=c_hash,
-                snapshot_checksum=snapshot.content_checksum,
-                expected_provider=pid,
-                expected_model=effective_model,
-                expected_schema_version=SCHEMA_VERSION,
-                expected_prompt_version=PROMPT_VERSION,
-            )
-            if is_valid:
-                logger.info(f"Resuming analysis: chunk {c['chunk_index']} valid and verified (hash: {c_hash[:8]}).")
-                valid_reusable_chunks.add((c["chunk_index"], c_hash))
-                resumed_chunks_count += 1
-                total_input_tokens += (cp.input_tokens or 0)
-                total_output_tokens += (cp.output_tokens or 0)
-                if cp.raw_response:
-                    raw_responses.append(cp.raw_response)
-                if cp.proposed_fields:
-                    aggregated_proposals = merge_field_proposals(aggregated_proposals, cp.proposed_fields)
-            else:
-                logger.warning(
-                    f"Rejecting historical completed checkpoint for chunk {c['chunk_index']}: {reject_reason}. "
-                    f"Will re-execute chunk."
-                )
-
-    for c in chunks:
-        c_hash = hashlib.sha256(c["text"].encode("utf-8")).hexdigest()
-        # Skip if already verified as valid completed chunk
-        if (c["chunk_index"], c_hash) in valid_reusable_chunks:
-            continue
-
-        # Enforce provider-call ceiling
-        if executed_chunks_count >= MAX_ALLOWED_CHUNKS:
-            logger.warning(f"Reached maximum allowed chunk calls ({MAX_ALLOWED_CHUNKS}). Terminating analysis loop safely.")
-            diag_msgs.append(f"Reached chunk call ceiling ({MAX_ALLOWED_CHUNKS}). Remaining chunks omitted.")
-            break
-
-        # Enforce output token ceiling
-        if total_output_tokens >= MAX_TOTAL_OUTPUT_TOKENS:
-            logger.warning(f"Reached maximum output token ceiling ({MAX_TOTAL_OUTPUT_TOKENS}). Terminating safely.")
-            diag_msgs.append(f"Reached output token ceiling ({MAX_TOTAL_OUTPUT_TOKENS}).")
-            break
-
-        # Pre-request Budget Check: estimate cost of this next chunk before invoking provider
-        est_chunk_inp = int(len(c["text"]) / 4.0) + 500
-        projected_total_cost = calculate_cost(
-            input_tokens=total_input_tokens + est_chunk_inp,
-            output_tokens=total_output_tokens + 1500,
-            provider=pid,
-            model=effective_model,
-        )
-        if effective_budget_cap is not None and projected_total_cost > effective_budget_cap:
-            logger.warning(
-                f"Aborting analysis before chunk {c['chunk_index']}: projected cost ${projected_total_cost:.4f} "
-                f"exceeds approved budget ${effective_budget_cap:.4f}."
-            )
-            overall_status = "BUDGET_EXCEEDED"
-            diag_msgs.append(
-                f"Pre-request budget check exceeded: projected ${projected_total_cost:.4f} > cap ${effective_budget_cap:.4f}."
-            )
-            break
-
-        user_prompt = (
-            f"Analyze the following official website documents for '{snapshot.company_name}' "
-            f"(domain: {snapshot.canonical_domain}) [Chunk {c['chunk_index']}/{len(chunks)}] "
-            f"and extract the 13 Lead Register fields in JSON:\n\n"
-            f"{c['text']}\n\n"
-            f"Output valid JSON conforming to the schema."
-        )
-
-        req = LLMRequest(
-            task_id="company_research_13_field_extraction",
-            prompt=user_prompt,
-            system_prompt=system_prompt,
-            provider=pid,
-            model=effective_model,
-            response_schema=LEAD_REGISTER_13_FIELDS_SCHEMA,
-            temperature=0.0,
-            max_output_tokens=2500,
-            timeout_seconds=90.0,
-        )
-
-        chunk_record_id = f"chk_{analysis_id}_{c['chunk_index']}"
-        now_chk = datetime.now(timezone.utc).isoformat()
-        if pid == "gemini" and effective_inter_chunk_delay > 0.0 and executed_chunks_count > 0:
-            logger.info(
-                "Applying Gemini inter-chunk pacing delay of %.2fs before chunk %d/%d.",
-                effective_inter_chunk_delay,
-                c["chunk_index"],
-                len(chunks),
-            )
-            time.sleep(effective_inter_chunk_delay)
-        try:
-            executed_chunks_count += 1
-            resp: LLMResponse = gw.generate(req)
-        except LLMNotConfiguredError as e:
-            rec = CompanyAnalysisRecord(
-                analysis_id=analysis_id,
-                candidate_id=candidate_id,
-                snapshot_id=snapshot.snapshot_id,
-                provider=pid,
-                model=effective_model,
-                created_at=now_iso,
-                status="NOT_CONFIGURED",
-                proposed_fields={},
-                diagnostic_info=f"LLM Gateway not configured: {e}",
-            )
-            store.save_analysis_record(rec)
-            return rec
-        except LLMTimeoutError as e:
-            cat = getattr(e, "timeout_category", "REQUEST_TIMEOUT")
-            logger.error(f"LLM analysis timed out on chunk {c['chunk_index']} ({cat}): {e}")
-            overall_status = "TIMEOUT"
-            diag_msgs.append(f"Chunk {c['chunk_index']} timed out ({cat}): {e}")
-            # Persist UNCERTAIN_TIMEOUT checkpoint
-            timeout_chk = AnalysisChunkRecord(
-                chunk_record_id=chunk_record_id,
-                analysis_id=analysis_id,
-                candidate_id=candidate_id,
-                snapshot_id=snapshot.snapshot_id,
-                snapshot_checksum=snapshot.content_checksum,
-                chunk_index=c["chunk_index"],
-                total_chunks=len(chunks),
-                chunk_hash=c_hash,
-                provider=pid,
-                model=effective_model,
-                schema_version=SCHEMA_VERSION,
-                prompt_version=PROMPT_VERSION,
-                status="UNCERTAIN_TIMEOUT",
-                created_at=now_chk,
-                error_message=f"Timeout ({cat}): {e}",
-            )
-            store.save_chunk_checkpoint(timeout_chk)
-            break
-        except Exception as e:
-            logger.error(f"LLM analysis execution failed on chunk {c['chunk_index']}: {e}", exc_info=True)
-            overall_status = "FAILED"
-            diag_msgs.append(f"Chunk {c['chunk_index']} failed: {e}")
-            fail_chk = AnalysisChunkRecord(
-                chunk_record_id=chunk_record_id,
-                analysis_id=analysis_id,
-                candidate_id=candidate_id,
-                snapshot_id=snapshot.snapshot_id,
-                snapshot_checksum=snapshot.content_checksum,
-                chunk_index=c["chunk_index"],
-                total_chunks=len(chunks),
-                chunk_hash=c_hash,
-                provider=pid,
-                model=effective_model,
-                schema_version=SCHEMA_VERSION,
-                prompt_version=PROMPT_VERSION,
-                status="FAILED",
-                created_at=now_chk,
-                error_message=str(e),
-            )
-            store.save_chunk_checkpoint(fail_chk)
-            break
-
-        c_inp = resp.input_tokens or 0
-        c_out = resp.output_tokens or 0
-        total_input_tokens += c_inp
-        total_output_tokens += c_out
-        raw_responses.append(resp.content or "")
-
-        chunk_status = "COMPLETED"
-        chunk_err_msg: Optional[str] = None
-
-        # Check for model truncation / finish reason
-        if resp.finish_reason and resp.finish_reason.lower() in ("length", "max_tokens"):
-            chunk_status = "TRUNCATED"
-            chunk_err_msg = f"Chunk {c['chunk_index']} truncated by provider (finish_reason: {resp.finish_reason})."
-            if overall_status == "SUCCESS":
-                overall_status = "SCHEMA_INVALID"
-            diag_msgs.append(chunk_err_msg)
-
-        # Parse chunk JSON
-        raw_text = resp.content or ""
-        chunk_parsed: Dict[str, Any] = {}
-        try:
-            if resp.parsed_json:
-                chunk_parsed = resp.parsed_json
-            else:
-                clean_json = raw_text.strip()
-                if clean_json.startswith("```json"):
-                    clean_json = clean_json[7:]
-                elif clean_json.startswith("```"):
-                    clean_json = clean_json[3:]
-                if clean_json.endswith("```"):
-                    clean_json = clean_json[:-3]
-                chunk_parsed = json.loads(clean_json.strip())
-
-            # Handle potential top-level nesting wrappers: e.g. {"lead_register": {...}} or {"fields": {...}}
-            if isinstance(chunk_parsed, dict):
-                for wrapper_key in ("lead_register", "fields", "lead_register_fields", "data", "result"):
-                    if wrapper_key in chunk_parsed and isinstance(chunk_parsed[wrapper_key], dict):
-                        chunk_parsed = chunk_parsed[wrapper_key]
-                        break
-
-            # Validate per-chunk schema integrity
-            required_13 = list(LEAD_REGISTER_13_FIELDS_SCHEMA["properties"].keys())
-            missing_in_chunk = [
-                f for f in required_13
-                if f not in chunk_parsed
-                or not isinstance(chunk_parsed[f], dict)
-                or not all(k in chunk_parsed[f] for k in ("value", "source_url", "confidence", "is_hypothesis"))
-            ]
-            if missing_in_chunk:
-                chunk_status = "SCHEMA_INVALID"
-                chunk_err_msg = f"Missing required fields in chunk extraction: {missing_in_chunk}"
-                if overall_status == "SUCCESS":
-                    overall_status = "SCHEMA_INVALID"
-                diag_msgs.append(chunk_err_msg)
-            else:
-                # Only merge proposals from valid chunks
-                aggregated_proposals = merge_field_proposals(aggregated_proposals, chunk_parsed)
-        except Exception as e:
-            logger.warning(f"Failed to parse chunk {c['chunk_index']} JSON: {e}")
-            chunk_status = "SCHEMA_INVALID"
-            chunk_err_msg = f"Chunk {c['chunk_index']} JSON parse error: {e}"
-            if overall_status == "SUCCESS":
-                overall_status = "SCHEMA_INVALID"
-            diag_msgs.append(chunk_err_msg)
-
-        # Compute chunk cost
-        chunk_cost = calculate_cost(
-            input_tokens=c_inp,
-            output_tokens=c_out,
-            provider=pid,
-            model=effective_model,
-        )
-
-        # Persist chunk checkpoint with authoritative chunk_status (COMPLETED, TRUNCATED, or SCHEMA_INVALID)
-        chunk_chk = AnalysisChunkRecord(
-            chunk_record_id=chunk_record_id,
-            analysis_id=analysis_id,
+    with _get_analysis_lock(candidate_id, snapshot.snapshot_id, pid, effective_model):
+        # Query existing chunk checkpoints for candidate, snapshot, provider, model, schema, and prompt (resumability)
+        existing_checkpoints = store.get_chunk_checkpoints(
             candidate_id=candidate_id,
             snapshot_id=snapshot.snapshot_id,
-            snapshot_checksum=snapshot.content_checksum,
-            chunk_index=c["chunk_index"],
-            total_chunks=len(chunks),
-            chunk_hash=c_hash,
             provider=pid,
             model=effective_model,
             schema_version=SCHEMA_VERSION,
             prompt_version=PROMPT_VERSION,
-            status=chunk_status,
-            created_at=now_chk,
-            completed_at=datetime.now(timezone.utc).isoformat(),
-            input_tokens=c_inp,
-            output_tokens=c_out,
-            cost_estimate=chunk_cost,
-            raw_response=resp.content,
-            proposed_fields=chunk_parsed if isinstance(chunk_parsed, dict) else {},
-            error_message=chunk_err_msg,
+            snapshot_checksum=snapshot.content_checksum,
         )
-        store.save_chunk_checkpoint(chunk_chk)
+        checkpoint_map = {
+            (cp.chunk_index, cp.chunk_hash): cp
+            for cp in existing_checkpoints
+            if cp.provider == pid
+            and cp.model == effective_model
+            and cp.schema_version == SCHEMA_VERSION
+            and cp.prompt_version == PROMPT_VERSION
+            and cp.snapshot_checksum == snapshot.content_checksum
+        }
 
-        if chunk_status != "COMPLETED" and overall_status == "SUCCESS":
-            overall_status = chunk_status
+        aggregated_proposals: Dict[str, Any] = {}
+        total_input_tokens = 0
+        total_output_tokens = 0
+        raw_responses: List[str] = []
+        overall_status = "SUCCESS"
+        diag_msgs: List[str] = []
+        executed_chunks_count = 0
+        resumed_chunks_count = 0
+        stricter_cap_micro: Optional[int] = (
+            usd_to_micro_floor(effective_budget_cap) if effective_budget_cap is not None else None
+        )
+        budget_exhaustion_reason: Optional[str] = None
+        uncertain_blocked_reason: Optional[str] = None
+        last_est_chunk_micro: int = 0
+
+        # Hydrate and strictly revalidate completed checkpoints first (P0-2)
+        valid_reusable_chunks = set()
+        for c in chunks:
+            c_hash = hashlib.sha256(c["text"].encode("utf-8")).hexdigest()
+            cp = checkpoint_map.get((c["chunk_index"], c_hash))
+            if cp and cp.status == "COMPLETED":
+                is_valid, reject_reason = validate_chunk_checkpoint_integrity(
+                    cp=cp,
+                    expected_chunk_hash=c_hash,
+                    snapshot_checksum=snapshot.content_checksum,
+                    expected_provider=pid,
+                    expected_model=effective_model,
+                    expected_schema_version=SCHEMA_VERSION,
+                    expected_prompt_version=PROMPT_VERSION,
+                )
+                if is_valid:
+                    logger.info(f"Resuming analysis: chunk {c['chunk_index']} valid and verified (hash: {c_hash[:8]}).")
+                    valid_reusable_chunks.add((c["chunk_index"], c_hash))
+                    resumed_chunks_count += 1
+                    total_input_tokens += (cp.input_tokens or 0)
+                    total_output_tokens += (cp.output_tokens or 0)
+                    if cp.raw_response:
+                        raw_responses.append(cp.raw_response)
+                    if cp.proposed_fields:
+                        aggregated_proposals = merge_field_proposals(aggregated_proposals, cp.proposed_fields)
+                else:
+                    logger.warning(
+                        f"Rejecting historical completed checkpoint for chunk {c['chunk_index']}: {reject_reason}. "
+                        f"Will re-execute chunk."
+                    )
+
+        for c in chunks:
+            c_hash = hashlib.sha256(c["text"].encode("utf-8")).hexdigest()
+            # Skip if already verified as valid completed chunk
+            if (c["chunk_index"], c_hash) in valid_reusable_chunks:
+                continue
+
+            # Refuse silent replay of uncertain attempts / UNCERTAIN_TIMEOUT checkpoints.
+            # A fresh financial auth_token alone never authorizes uncertain replay.
+            existing_cp = checkpoint_map.get((c["chunk_index"], c_hash))
+            uncertain_res = budget_store.get_latest_uncertain_reservation(
+                candidate_id=candidate_id,
+                snapshot_id=snapshot.snapshot_id,
+                chunk_index=c["chunk_index"],
+                chunk_hash=c_hash,
+            )
+            replay_of_res_id: Optional[str] = None
+            replay_approval_dict: Optional[Dict[str, str]] = None
+            if uncertain_res is not None:
+                if (
+                    isinstance(uncertain_replay_approval, dict)
+                    and uncertain_replay_approval.get("approval_id")
+                    and uncertain_replay_approval.get("nonce")
+                ):
+                    replay_of_res_id = uncertain_res["reservation_id"]
+                    replay_approval_dict = uncertain_replay_approval
+                else:
+                    uncertain_blocked_reason = (
+                        f"Chunk {c['chunk_index']} has prior uncertain attempt ({uncertain_res['reservation_id']}); "
+                        f"refusing silent replay without explicit single-use operator replay approval."
+                    )
+                    logger.warning(uncertain_blocked_reason)
+                    overall_status = "TIMEOUT"
+                    diag_msgs.append(uncertain_blocked_reason)
+                    break
+            elif existing_cp and existing_cp.status == "UNCERTAIN_TIMEOUT" and not allow_replay_uncertain:
+                uncertain_blocked_reason = (
+                    f"Chunk {c['chunk_index']} has prior UNCERTAIN_TIMEOUT checkpoint; "
+                    f"refusing silent replay without explicit operator authorization."
+                )
+                logger.warning(uncertain_blocked_reason)
+                overall_status = "TIMEOUT"
+                diag_msgs.append(uncertain_blocked_reason)
+                break
+
+            # Enforce provider-call ceiling
+            if executed_chunks_count >= MAX_ALLOWED_CHUNKS:
+                logger.warning(f"Reached maximum allowed chunk calls ({MAX_ALLOWED_CHUNKS}). Terminating analysis loop safely.")
+                diag_msgs.append(f"Reached chunk call ceiling ({MAX_ALLOWED_CHUNKS}). Remaining chunks omitted.")
+                break
+
+            # Enforce output token ceiling
+            if total_output_tokens >= MAX_TOTAL_OUTPUT_TOKENS:
+                logger.warning(f"Reached maximum output token ceiling ({MAX_TOTAL_OUTPUT_TOKENS}). Terminating safely.")
+                diag_msgs.append(f"Reached output token ceiling ({MAX_TOTAL_OUTPUT_TOKENS}).")
+                break
+
+            # Durable Pre-Dispatch Adaptive Budget Check (exact integer micro-USD)
+            est_chunk_inp = int(len(c["text"]) / 4.0) + 500
+            est_chunk_micro = calculate_cost_micro_usd(
+                input_tokens=est_chunk_inp,
+                output_tokens=1500,
+                provider=pid,
+                model=effective_model,
+            )
+            last_est_chunk_micro = est_chunk_micro
+            pre_bstatus = budget_store.get_cycle_status(
+                cycle.cycle_id,
+                stricter_cap_micro_usd=stricter_cap_micro,
+                estimated_next_attempt_micro_usd=est_chunk_micro,
+            )
+            if pre_bstatus["legacy_has_unbounded_exposure"]:
+                budget_exhaustion_reason = "LEGACY_UNBOUNDED_EXPOSURE"
+                overall_status = "RESEARCH_BUDGET_EXHAUSTED"
+                diag_msgs.append(
+                    f"Aborting before chunk {c['chunk_index']}: historical exposure cannot be bounded safely "
+                    f"(LEGACY_UNBOUNDED_EXPOSURE). Explicit review and reconciliation required."
+                )
+                break
+            if (
+                pre_bstatus["confirmed_cost_micro_usd"]
+                + pre_bstatus["unsettled_potential_micro_usd"]
+                + est_chunk_micro
+                > pre_bstatus["authorized_cap_micro_usd"]
+            ):
+                budget_exhaustion_reason = "RESEARCH_BUDGET_EXHAUSTED"
+                overall_status = "RESEARCH_BUDGET_EXHAUSTED"
+                diag_msgs.append(
+                    f"RESEARCH_BUDGET_EXHAUSTED before chunk {c['chunk_index']}: "
+                    f"confirmed=${pre_bstatus['confirmed_cost_usd']:.6f}, "
+                    f"unsettled=${pre_bstatus['unsettled_potential_usd']:.6f}, "
+                    f"next_est=${pre_bstatus['estimated_next_attempt_usd']:.6f} > "
+                    f"ceiling=${pre_bstatus['authorized_cap_usd']:.6f} ({cycle.budget_level})."
+                )
+                break
+
+            user_prompt = (
+                f"Analyze the following official website documents for '{snapshot.company_name}' "
+                f"(domain: {snapshot.canonical_domain}) [Chunk {c['chunk_index']}/{len(chunks)}] "
+                f"and extract the 13 Lead Register fields in JSON:\n\n"
+                f"{c['text']}\n\n"
+                f"Output valid JSON conforming to the schema."
+            )
+
+            def _retry_budget_check(
+                _next_attempt_num: int,
+                _est_micro: int = est_chunk_micro,
+            ) -> bool:
+                if require_auth and effective_budget_cap is None:
+                    return False
+                st = budget_store.get_cycle_status(
+                    cycle.cycle_id,
+                    stricter_cap_micro_usd=stricter_cap_micro,
+                    estimated_next_attempt_micro_usd=_est_micro,
+                )
+                if st["legacy_has_unbounded_exposure"]:
+                    return False
+                return (
+                    st["confirmed_cost_micro_usd"]
+                    + st["unsettled_potential_micro_usd"]
+                    + _est_micro
+                    <= st["authorized_cap_micro_usd"]
+                )
+
+            # Resolve optional global BudgetLedger for per-attempt linked reservations
+            # (only when gateway does not already wrap execution in RuntimeGuard, avoiding double reservation)
+            active_global_ledger = (
+                None
+                if getattr(gw, "runtime_guard", None) is not None
+                else _resolve_global_budget_ledger(global_budget_ledger)
+            )
+            global_research_candidate = (
+                _build_research_model_candidate(pid, effective_model)
+                if active_global_ledger is not None
+                else None
+            )
+            linked_global_res_map: Dict[str, str] = {}
+
+            def _attempt_reserve_fn(
+                attempt_num: int,
+                _c_idx: int = c["chunk_index"],
+                _c_hash: str = c_hash,
+                _est_micro: int = est_chunk_micro,
+                _est_inp: int = est_chunk_inp,
+                _replay_of: Optional[str] = replay_of_res_id,
+                _replay_appr: Optional[Dict[str, str]] = replay_approval_dict,
+                _u_prompt: str = user_prompt,
+            ):
+                if require_auth and effective_budget_cap is None:
+                    return False, None, {"budget_exhaustion_reason": "FINANCIAL_BUDGET_EXHAUSTED"}
+
+                g_res_id: Optional[str] = None
+                if active_global_ledger is not None and global_research_candidate is not None:
+                    try:
+                        g_req = LLMRequest(
+                            request_id=f"{analysis_id}:c{_c_idx}:a{attempt_num}",
+                            task_id="company_research_13_field_extraction",
+                            prompt=_u_prompt,
+                            system_prompt=system_prompt,
+                            provider=pid,
+                            model=effective_model,
+                            max_output_tokens=2500,
+                            timeout_seconds=90.0,
+                        )
+                        g_res = active_global_ledger.reserve(
+                            request=g_req,
+                            candidate=global_research_candidate,
+                            declared_input_tokens=_est_inp,
+                        )
+                        g_res_id = g_res.reservation_id
+                    except Exception as g_exc:
+                        return False, None, {
+                            "budget_exhaustion_reason": "GLOBAL_BUDGET_EXHAUSTED",
+                            "global_budget_error": str(g_exc),
+                        }
+
+                ok, res_id, st = budget_store.reserve_attempt(
+                    cycle_id=cycle.cycle_id,
+                    attempt_key=f"{analysis_id}:c{_c_idx}:a{attempt_num}",
+                    analysis_id=analysis_id,
+                    candidate_id=candidate_id,
+                    snapshot_id=snapshot.snapshot_id,
+                    chunk_index=_c_idx,
+                    chunk_hash=_c_hash,
+                    attempt_number=attempt_num,
+                    provider=pid,
+                    model=effective_model,
+                    estimated_max_micro_usd=_est_micro,
+                    authorization_ref=analysis_id,
+                    global_reservation_id=g_res_id,
+                    stricter_cap_micro_usd=stricter_cap_micro,
+                    replay_of_reservation_id=_replay_of if attempt_num == 1 else None,
+                    replay_approval_id=(_replay_appr.get("approval_id") if _replay_appr and attempt_num == 1 else None),
+                    replay_approval_nonce=(_replay_appr.get("nonce") if _replay_appr and attempt_num == 1 else None),
+                    replay_approval_operator_id=(
+                        _replay_appr.get("operator_id") if _replay_appr and attempt_num == 1 else None
+                    ),
+                )
+                if not ok:
+                    if g_res_id and active_global_ledger is not None:
+                        active_global_ledger.cancel_reservation(
+                            g_res_id,
+                            reason_code=str(st.get("budget_exhaustion_reason") or "RESEARCH_RESERVE_FAILED"),
+                        )
+                    return False, None, st
+                if g_res_id and res_id:
+                    linked_global_res_map[res_id] = g_res_id
+                return True, res_id, st
+
+            def _attempt_settle_fn(
+                res_id: str,
+                outcome: str,
+                details: Dict[str, Any],
+            ) -> None:
+                g_res_id = linked_global_res_map.pop(res_id, None)
+                if outcome == "CONFIRMED":
+                    raw_in = details.get("input_tokens")
+                    raw_out = details.get("output_tokens")
+                    if raw_in is None or raw_out is None:
+                        budget_store.settle_uncertain(
+                            res_id,
+                            outcome_reason=str(details.get("reason") or "HTTP_200_USAGE_MISSING"),
+                        )
+                        if g_res_id and active_global_ledger is not None:
+                            active_global_ledger.mark_reservation_failed(
+                                g_res_id,
+                                error_code="HTTP_200_USAGE_MISSING",
+                                dispatched=True,
+                            )
+                        return
+                    in_tok = int(raw_in)
+                    out_tok = int(raw_out)
+                    conf_micro = calculate_cost_micro_usd(
+                        input_tokens=in_tok,
+                        output_tokens=out_tok,
+                        provider=pid,
+                        model=effective_model,
+                    )
+                    budget_store.settle_confirmed(
+                        res_id,
+                        confirmed_micro_usd=conf_micro,
+                        input_tokens=in_tok,
+                        output_tokens=out_tok,
+                        outcome_reason=str(details.get("reason") or "HTTP_200_CONFIRMED"),
+                    )
+                    if g_res_id and active_global_ledger is not None and global_research_candidate is not None:
+                        active_global_ledger.reconcile_response(
+                            reservation_id=g_res_id,
+                            response=LLMResponse(
+                                content="{}",
+                                provider=pid,
+                                model=effective_model,
+                                task_id="company_research_13_field_extraction",
+                                request_id=res_id,
+                                input_tokens=in_tok,
+                                output_tokens=out_tok,
+                            ),
+                            candidate=global_research_candidate,
+                        )
+                elif outcome == "RELEASED":
+                    reason_str = str(details.get("reason") or "RELEASED_NO_CHARGE")
+                    budget_store.settle_released(
+                        res_id,
+                        outcome_reason=reason_str,
+                    )
+                    if g_res_id and active_global_ledger is not None:
+                        active_global_ledger.cancel_reservation(g_res_id, reason_code=reason_str)
+                else:
+                    reason_str = str(details.get("reason") or "UNCERTAIN_USAGE")
+                    budget_store.settle_uncertain(
+                        res_id,
+                        outcome_reason=reason_str,
+                    )
+                    if g_res_id and active_global_ledger is not None:
+                        active_global_ledger.mark_reservation_failed(
+                            g_res_id,
+                            error_code=reason_str,
+                            dispatched=True,
+                        )
+
+            req = LLMRequest(
+                task_id="company_research_13_field_extraction",
+                prompt=user_prompt,
+                system_prompt=system_prompt,
+                provider=pid,
+                model=effective_model,
+                response_schema=LEAD_REGISTER_13_FIELDS_SCHEMA,
+                temperature=0.0,
+                max_output_tokens=2500,
+                timeout_seconds=90.0,
+                metadata={
+                    "retry_budget_check": _retry_budget_check,
+                    "attempt_reserve_fn": _attempt_reserve_fn,
+                    "attempt_settle_fn": _attempt_settle_fn,
+                },
+            )
+
+            chunk_record_id = f"chk_{analysis_id}_{c['chunk_index']}"
+            now_chk = datetime.now(timezone.utc).isoformat()
+            if pid == "gemini" and effective_inter_chunk_delay > 0.0 and executed_chunks_count > 0:
+                logger.info(
+                    "Applying Gemini inter-chunk pacing delay of %.2fs before chunk %d/%d.",
+                    effective_inter_chunk_delay,
+                    c["chunk_index"],
+                    len(chunks),
+                )
+                time.sleep(effective_inter_chunk_delay)
+            try:
+                executed_chunks_count += 1
+                resp: LLMResponse = gw.generate(req)
+            except LLMNotConfiguredError as e:
+                rec = CompanyAnalysisRecord(
+                    analysis_id=analysis_id,
+                    candidate_id=candidate_id,
+                    snapshot_id=snapshot.snapshot_id,
+                    provider=pid,
+                    model=effective_model,
+                    created_at=now_iso,
+                    status="NOT_CONFIGURED",
+                    proposed_fields={},
+                    diagnostic_info=f"LLM Gateway not configured: {e}",
+                )
+                store.save_analysis_record(rec)
+                return rec
+            except LLMTimeoutError as e:
+                cat = getattr(e, "timeout_category", "REQUEST_TIMEOUT")
+                logger.error(f"LLM analysis timed out on chunk {c['chunk_index']} ({cat}): {e}")
+                overall_status = "TIMEOUT"
+                diag_msgs.append(f"Chunk {c['chunk_index']} timed out ({cat}): {e}")
+                # Persist UNCERTAIN_TIMEOUT checkpoint
+                timeout_chk = AnalysisChunkRecord(
+                    chunk_record_id=chunk_record_id,
+                    analysis_id=analysis_id,
+                    candidate_id=candidate_id,
+                    snapshot_id=snapshot.snapshot_id,
+                    snapshot_checksum=snapshot.content_checksum,
+                    chunk_index=c["chunk_index"],
+                    total_chunks=len(chunks),
+                    chunk_hash=c_hash,
+                    provider=pid,
+                    model=effective_model,
+                    schema_version=SCHEMA_VERSION,
+                    prompt_version=PROMPT_VERSION,
+                    status="UNCERTAIN_TIMEOUT",
+                    created_at=now_chk,
+                    error_message=f"Timeout ({cat}): {e}",
+                )
+                store.save_chunk_checkpoint(timeout_chk)
+                break
+            except Exception as e:
+                logger.error(f"LLM analysis execution failed on chunk {c['chunk_index']}: {e}", exc_info=True)
+                rel_diag = getattr(e, "reliability_diagnostics", None)
+                is_uncertain = bool(isinstance(rel_diag, dict) and rel_diag.get("uncertain_execution"))
+                diag_suffix = ""
+                if isinstance(rel_diag, dict):
+                    exh_r = rel_diag.get("retry_exhaustion_reason")
+                    if exh_r in (
+                        "RESEARCH_BUDGET_EXHAUSTED",
+                        "LEGACY_UNBOUNDED_EXPOSURE",
+                        "FINANCIAL_BUDGET_EXHAUSTED",
+                        "GLOBAL_BUDGET_EXHAUSTED",
+                    ):
+                        budget_exhaustion_reason = (
+                            "RESEARCH_BUDGET_EXHAUSTED" if exh_r == "FINANCIAL_BUDGET_EXHAUSTED" else str(exh_r)
+                        )
+                    elif exh_r == "UNCERTAIN_REPLAY_NOT_APPROVED":
+                        uncertain_blocked_reason = (
+                            (rel_diag.get("budget_status") or {}).get("uncertain_replay_blocked_reason")
+                            or "Uncertain replay approval rejected."
+                        )
+                    diag_suffix = (
+                        f" [class={rel_diag.get('error_classification')}, "
+                        f"attempts={rel_diag.get('attempts_made')}/{rel_diag.get('max_attempts')}, "
+                        f"reason={rel_diag.get('retry_exhaustion_reason')}, "
+                        f"cooldown={rel_diag.get('cooldown_active')}, "
+                        f"next_retry={rel_diag.get('next_eligible_retry_utc')}, "
+                        f"usage={rel_diag.get('usage_certainty')}]"
+                    )
+                if budget_exhaustion_reason:
+                    overall_status = "RESEARCH_BUDGET_EXHAUSTED"
+                elif uncertain_blocked_reason:
+                    overall_status = "TIMEOUT"
+                else:
+                    overall_status = "TIMEOUT" if is_uncertain else "FAILED"
+                diag_msgs.append(f"Chunk {c['chunk_index']} failed: {e}{diag_suffix}")
+                fail_chk = AnalysisChunkRecord(
+                    chunk_record_id=chunk_record_id,
+                    analysis_id=analysis_id,
+                    candidate_id=candidate_id,
+                    snapshot_id=snapshot.snapshot_id,
+                    snapshot_checksum=snapshot.content_checksum,
+                    chunk_index=c["chunk_index"],
+                    total_chunks=len(chunks),
+                    chunk_hash=c_hash,
+                    provider=pid,
+                    model=effective_model,
+                    schema_version=SCHEMA_VERSION,
+                    prompt_version=PROMPT_VERSION,
+                    status="UNCERTAIN_TIMEOUT" if is_uncertain else "FAILED",
+                    created_at=now_chk,
+                    error_message=f"{e}{diag_suffix}",
+                )
+                store.save_chunk_checkpoint(fail_chk)
+                break
+
+            c_inp = resp.input_tokens or 0
+            c_out = resp.output_tokens or 0
+            total_input_tokens += c_inp
+            total_output_tokens += c_out
+            raw_responses.append(resp.content or "")
+
+            chunk_status = "COMPLETED"
+            chunk_err_msg: Optional[str] = None
+
+            # Check for model truncation / finish reason
+            if resp.finish_reason and resp.finish_reason.lower() in ("length", "max_tokens"):
+                chunk_status = "TRUNCATED"
+                chunk_err_msg = f"Chunk {c['chunk_index']} truncated by provider (finish_reason: {resp.finish_reason})."
+                if overall_status == "SUCCESS":
+                    overall_status = "SCHEMA_INVALID"
+                diag_msgs.append(chunk_err_msg)
+
+            # Parse chunk JSON
+            raw_text = resp.content or ""
+            chunk_parsed: Dict[str, Any] = {}
+            try:
+                if resp.parsed_json:
+                    chunk_parsed = resp.parsed_json
+                else:
+                    clean_json = raw_text.strip()
+                    if clean_json.startswith("```json"):
+                        clean_json = clean_json[7:]
+                    elif clean_json.startswith("```"):
+                        clean_json = clean_json[3:]
+                    if clean_json.endswith("```"):
+                        clean_json = clean_json[:-3]
+                    chunk_parsed = json.loads(clean_json.strip())
+
+                # Handle potential top-level nesting wrappers: e.g. {"lead_register": {...}} or {"fields": {...}}
+                if isinstance(chunk_parsed, dict):
+                    for wrapper_key in ("lead_register", "fields", "lead_register_fields", "data", "result"):
+                        if wrapper_key in chunk_parsed and isinstance(chunk_parsed[wrapper_key], dict):
+                            chunk_parsed = chunk_parsed[wrapper_key]
+                            break
+
+                # Validate per-chunk schema integrity
+                required_13 = list(LEAD_REGISTER_13_FIELDS_SCHEMA["properties"].keys())
+                missing_in_chunk = [
+                    f for f in required_13
+                    if f not in chunk_parsed
+                    or not isinstance(chunk_parsed[f], dict)
+                    or not all(k in chunk_parsed[f] for k in ("value", "source_url", "confidence", "is_hypothesis"))
+                ]
+                if missing_in_chunk:
+                    chunk_status = "SCHEMA_INVALID"
+                    chunk_err_msg = f"Missing required fields in chunk extraction: {missing_in_chunk}"
+                    if overall_status == "SUCCESS":
+                        overall_status = "SCHEMA_INVALID"
+                    diag_msgs.append(chunk_err_msg)
+                else:
+                    # Only merge proposals from valid chunks
+                    aggregated_proposals = merge_field_proposals(aggregated_proposals, chunk_parsed)
+            except Exception as e:
+                logger.warning(f"Failed to parse chunk {c['chunk_index']} JSON: {e}")
+                chunk_status = "SCHEMA_INVALID"
+                chunk_err_msg = f"Chunk {c['chunk_index']} JSON parse error: {e}"
+                if overall_status == "SUCCESS":
+                    overall_status = "SCHEMA_INVALID"
+                diag_msgs.append(chunk_err_msg)
+
+            # Compute chunk cost only when actual provider usage is reported
+            chunk_cost: Optional[float] = None
+            if resp.input_tokens is not None and resp.output_tokens is not None:
+                chunk_cost = calculate_cost(
+                    input_tokens=c_inp,
+                    output_tokens=c_out,
+                    provider=pid,
+                    model=effective_model,
+                )
+
+            # Persist chunk checkpoint with authoritative chunk_status (COMPLETED, TRUNCATED, or SCHEMA_INVALID)
+            chunk_chk = AnalysisChunkRecord(
+                chunk_record_id=chunk_record_id,
+                analysis_id=analysis_id,
+                candidate_id=candidate_id,
+                snapshot_id=snapshot.snapshot_id,
+                snapshot_checksum=snapshot.content_checksum,
+                chunk_index=c["chunk_index"],
+                total_chunks=len(chunks),
+                chunk_hash=c_hash,
+                provider=pid,
+                model=effective_model,
+                schema_version=SCHEMA_VERSION,
+                prompt_version=PROMPT_VERSION,
+                status=chunk_status,
+                created_at=now_chk,
+                completed_at=datetime.now(timezone.utc).isoformat(),
+                input_tokens=c_inp,
+                output_tokens=c_out,
+                cost_estimate=chunk_cost,
+                raw_response=resp.content,
+                proposed_fields=chunk_parsed if isinstance(chunk_parsed, dict) else {},
+                error_message=chunk_err_msg,
+            )
+            store.save_chunk_checkpoint(chunk_chk)
+
+            if chunk_status != "COMPLETED" and overall_status == "SUCCESS":
+                overall_status = chunk_status
 
     # Validate final 13 fields presence and nested structures
     required_13 = list(LEAD_REGISTER_13_FIELDS_SCHEMA["properties"].keys())
@@ -1441,6 +1792,16 @@ def execute_company_analysis(
     if diag_msgs:
         summary_diag += " Diagnostics: " + "; ".join(diag_msgs)
 
+    final_budget_status = budget_store.get_cycle_status(
+        cycle.cycle_id,
+        stricter_cap_micro_usd=stricter_cap_micro,
+        estimated_next_attempt_micro_usd=last_est_chunk_micro,
+    )
+    if budget_exhaustion_reason:
+        final_budget_status["budget_exhaustion_reason"] = budget_exhaustion_reason
+    if uncertain_blocked_reason:
+        final_budget_status["uncertain_replay_blocked_reason"] = uncertain_blocked_reason
+
     rec = CompanyAnalysisRecord(
         analysis_id=analysis_id,
         candidate_id=candidate_id,
@@ -1460,6 +1821,10 @@ def execute_company_analysis(
         omitted_pages_count=len(omitted_reasons),
         provider_calls_count=executed_chunks_count,
         omitted_pages_reasons=omitted_reasons,
+        cycle_id=cycle.cycle_id,
+        budget_level=cycle.budget_level,
+        authorized_cap_micro_usd=cycle.authorized_cap_micro_usd,
+        budget_status=final_budget_status,
     )
     store.save_analysis_record(rec)
     return rec

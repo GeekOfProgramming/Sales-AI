@@ -218,6 +218,11 @@ class CandidateCompany(BaseModel):
     manual_reviewed_by: Optional[str] = None
     manual_review_notes: Optional[str] = None
 
+    # Archive Governance (HOTFIX-CANDIDATE-LIFECYCLE-02B)
+    archived_at: Optional[str] = None
+    archived_by: Optional[str] = None
+    archive_reason: Optional[str] = None
+
     # Metadata & State
     metadata: Dict[str, Any] = Field(default_factory=dict)
     suppression_state: Dict[str, Any] = Field(default_factory=dict)

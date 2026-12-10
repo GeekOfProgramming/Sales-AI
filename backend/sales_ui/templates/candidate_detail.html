@@ -61,12 +61,34 @@
     </form>
     <button type="button" class="btn btn-warning" onclick="document.getElementById('watch-modal').classList.add('active')">👁️ Watchlist</button>
     {% if is_excluded %}
-      <form method="POST" action="/sales/candidates/{{ detail.candidate.candidate_id }}/restore" style="display:inline;">
+      <form method="POST" action="/sales/candidates/{{ detail.candidate.candidate_id }}/restore" style="display:inline-flex; gap:0.35rem; align-items:center;">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        {% if name_matched_exclusions %}
+        <select name="selected_registry_id" class="form-control form-control-sm" title="Select exact exclusion record">
+          <option value="">Auto (exact ID/domain)</option>
+          {% for m in name_matched_exclusions %}
+          <option value="{{ m.registry_id }}">{{ m.registry_id }} ({{ m.candidate_id }}, {{ m.exclusion_reason.value }})</option>
+          {% endfor %}
+        </select>
+        {% endif %}
         <button type="submit" class="btn btn-success" onclick="return confirm('Restore this company to consideration in the active pipeline?');" title="Restore company from Excluded Companies Registry">🔄 Restore Company</button>
       </form>
     {% else %}
       <button type="button" class="btn btn-danger" onclick="document.getElementById('exclude-modal').classList.add('active')" title="Exclude company from active sales prospecting">🚫 Exclude Company</button>
+    {% endif %}
+    {% if is_archived %}
+      <form method="POST" action="/sales/candidates/{{ detail.candidate.candidate_id }}/unarchive" style="display:inline;">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="confirm_unarchive" value="CONFIRM">
+        <button type="submit" class="btn btn-secondary" onclick="return confirm('Unarchive this company? Independent exclusions and DNC remain enforced.');">📤 Unarchive Company</button>
+      </form>
+    {% else %}
+      <form method="POST" action="/sales/candidates/{{ detail.candidate.candidate_id }}/archive" style="display:inline;">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="confirm_archive" value="CONFIRM">
+        <input type="hidden" name="reason" value="Operator archived from company detail">
+        <button type="submit" class="btn btn-secondary" onclick="return confirm('Archive this company? Removes from active and outreach queues without deleting history.');">📦 Archive Company</button>
+      </form>
     {% endif %}
     <button type="button" class="btn btn-danger" onclick="document.getElementById('dnc-modal').classList.add('active')">🛑 DNC / Suppress</button>
   </div>
