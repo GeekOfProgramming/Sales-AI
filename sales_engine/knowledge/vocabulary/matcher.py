@@ -336,8 +336,8 @@ class VocabularyConsumerAdapter:
 
     def get_consumer_readiness(self) -> Dict[str, Dict[str, Any]]:
         return {
-            "discovery_query_building": {"runtime_integrated": False, "prepared_contract": True},
-            "strategic_relevance_scoring": {"runtime_integrated": False, "prepared_contract": True},
+            "discovery_query_building": {"runtime_integrated": True, "prepared_contract": True},
+            "strategic_relevance_scoring": {"runtime_integrated": True, "prepared_contract": True},
             "crawler_url_prioritization": {"runtime_integrated": False, "prepared_contract": True},
             "content_classification": {"runtime_integrated": False, "prepared_contract": True},
             "intelligent_page_selection": {"runtime_integrated": False, "prepared_contract": True},

@@ -2819,6 +2819,15 @@ async def discovery_run_detail_view(
             errors=sanitized_errors,
         )
 
+    strategic_evals = []
+    try:
+        from sales_engine.discovery_v2.strategic_scorer import StrategicEvidenceStore
+        ev_store = StrategicEvidenceStore(scope_store.db_path)
+        raw_evals = ev_store.get_evaluations_for_run(run_id)
+        strategic_evals = [_format_strategic_eval_for_ui(ev) for ev in raw_evals]
+    except Exception:
+        strategic_evals = []
+
     return render_console_template(
         request=request,
         name="discovery_run_detail.html",
@@ -2826,9 +2835,308 @@ async def discovery_run_detail_view(
             "request": request,
             "active_tab": "discovery",
             "run": run,
+            "strategic_evaluations": strategic_evals,
             "email_send_enabled": is_email_send_enabled(),
             "message": message,
             "error": error,
+        },
+    )
+
+
+_FIT_BAND_LABELS = {
+    "excellent_fit": "Excellent",
+    "high_fit": "High",
+    "medium_fit": "Medium",
+    "low_observed_fit": "Low observed relevance",
+}
+
+
+def _format_strategic_eval_for_ui(ev: Any) -> Dict[str, Any]:
+    d = ev.to_dict() if hasattr(ev, "to_dict") else dict(ev)
+    reasons = d.get("selection_reasons") or []
+    is_insuff = (
+        float(d.get("evidence_coverage", 0.0)) <= 0.0
+        or any("insufficient" in str(r).lower() for r in reasons)
+    )
+    d["is_insufficient_evidence"] = is_insuff
+    d["band_label"] = _FIT_BAND_LABELS.get(d.get("fit_band", ""), "Low observed relevance")
+    return d
+
+
+def _load_strategy_ui_context(svcs: Dict[str, Any]):
+    from sales_engine.discovery_v2.strategy_profile import DEFAULT_STRATEGY_ID, DiscoveryStrategyStore
+    from sales_engine.discovery_v2.strategic_scorer import StrategicEvidenceStore
+    from sales_engine.knowledge import (
+        CANONICAL_CONCEPTS,
+        VOCABULARY_CHECKSUM,
+        VOCABULARY_VERSION,
+        KnowledgeContextCoordinator,
+        KnowledgeMissingPrerequisiteError,
+        PybimKnowledgeStore,
+    )
+
+    db_path = svcs["scope_store"].db_path
+    strat_store = DiscoveryStrategyStore(db_path)
+    active_strategy = strat_store.ensure_default_profile()
+    versions = strat_store.list_versions(active_strategy.strategy_id)
+    ev_store = StrategicEvidenceStore(db_path)
+
+    recent_evals: List[Dict[str, Any]] = []
+    try:
+        with ev_store._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM discovery_strategic_evidence ORDER BY evaluated_at DESC LIMIT 30;"
+            ).fetchall()
+            recent_evals = [_format_strategic_eval_for_ui(ev_store._row_to_record(r)) for r in rows]
+    except Exception:
+        recent_evals = []
+
+    kb_prov = None
+    kb_discovery_ctx = None
+    kb_missing_notice = None
+    kb_db_path = os.environ.get("SALESAI_KNOWLEDGE_DB") or str(Path(db_path).parent / "pybim_knowledge.sqlite3")
+    if Path(kb_db_path).exists():
+        try:
+            kb_store = PybimKnowledgeStore(db_path=kb_db_path)
+            coord = KnowledgeContextCoordinator(kb_store)
+            kb_session = coord.start_batch_context(strategy_profile=active_strategy, allow_refresh=False)
+            kb_discovery_ctx = kb_session.get_discovery_context(strategy_profile=active_strategy)
+            kb_prov = kb_discovery_ctx.get("provenance")
+        except KnowledgeMissingPrerequisiteError as exc:
+            kb_missing_notice = str(exc)
+        except Exception as exc:
+            kb_missing_notice = f"Knowledge Base unavailable: {exc}"
+    else:
+        kb_missing_notice = (
+            "No active approved pyBIM Knowledge Base store found at configured path; "
+            "Dry Run uses strategy profile and multilingual vocabulary without fabricated approvals."
+        )
+
+    return {
+        "strat_store": strat_store,
+        "active_strategy": active_strategy,
+        "versions": versions,
+        "strategic_evaluations": recent_evals,
+        "kb_provenance": kb_prov,
+        "kb_discovery_ctx": kb_discovery_ctx,
+        "kb_missing_notice": kb_missing_notice,
+        "vocab_version": VOCABULARY_VERSION,
+        "vocab_checksum": VOCABULARY_CHECKSUM,
+        "vocab_concept_count": len(CANONICAL_CONCEPTS),
+    }
+
+
+@router.get("/discovery/strategy", response_class=HTMLResponse)
+async def discovery_strategy_view(
+    request: Request,
+    message: Optional[str] = None,
+    error: Optional[str] = None,
+):
+    svcs = get_console_services()
+    ctx_data = _load_strategy_ui_context(svcs)
+    return render_console_template(
+        request=request,
+        name="discovery_strategy.html",
+        context={
+            "request": request,
+            "active_tab": "discovery",
+            "active_strategy": ctx_data["active_strategy"],
+            "edit_strategy": ctx_data["versions"][0] if ctx_data["versions"] else ctx_data["active_strategy"],
+            "versions": ctx_data["versions"],
+            "strategic_evaluations": ctx_data["strategic_evaluations"],
+            "kb_provenance": ctx_data["kb_provenance"],
+            "kb_missing_notice": ctx_data["kb_missing_notice"],
+            "vocab_version": ctx_data["vocab_version"],
+            "vocab_checksum": ctx_data["vocab_checksum"],
+            "vocab_concept_count": ctx_data["vocab_concept_count"],
+            "preview_inputs": {"markets": "Italy, Germany", "languages": "it, de, en", "max_queries": 10, "excluded_keywords": ""},
+            "query_preview": None,
+            "preview_is_stale": False,
+            "message": message,
+            "error": error,
+        },
+    )
+
+
+@router.post("/discovery/strategy/save")
+async def discovery_strategy_save_action(
+    request: Request,
+    strategy_name: str = Form(...),
+    target_industries: str = Form(""),
+    bim_signals: str = Form(""),
+    discipline_signals: str = Form(""),
+    negative_keywords: str = Form(""),
+    weight_bim_revit_digital_signals: int = Form(...),
+    weight_service_industry_relevance: int = Form(...),
+    weight_commercial_opportunity: int = Form(...),
+    weight_project_technical_capacity: int = Form(...),
+    weight_business_contact_info: int = Form(...),
+    weight_geographic_relevance: int = Form(...),
+    csrf: None = Depends(validate_csrf),
+):
+    svcs = get_console_services()
+    ctx_data = _load_strategy_ui_context(svcs)
+    strat_store = ctx_data["strat_store"]
+    active = ctx_data["active_strategy"]
+
+    weights = {
+        "bim_revit_digital_signals": int(weight_bim_revit_digital_signals),
+        "service_industry_relevance": int(weight_service_industry_relevance),
+        "commercial_opportunity": int(weight_commercial_opportunity),
+        "project_technical_capacity": int(weight_project_technical_capacity),
+        "business_contact_info": int(weight_business_contact_info),
+        "geographic_relevance": int(weight_geographic_relevance),
+    }
+    if any(v < 0 for v in weights.values()) or sum(weights.values()) != 100:
+        err = quote(f"Invalid weights: all weights must be nonnegative and sum to exactly 100 (got {sum(weights.values())}).")
+        return RedirectResponse(f"/sales/discovery/strategy?error={err}", status_code=status.HTTP_303_SEE_OTHER)
+
+    def _split_csv(raw: str) -> List[str]:
+        return [x.strip() for x in (raw or "").split(",") if x.strip()]
+
+    spec = dict(active.specialization_signals)
+    if bim_signals.strip():
+        spec["bim_revit"] = _split_csv(bim_signals)
+    if discipline_signals.strip():
+        spec["mep_structural_arch"] = _split_csv(discipline_signals)
+
+    operator = getattr(request.state, "operator_username", None) or "owner"
+    try:
+        saved = strat_store.update_strategy(
+            active.strategy_id,
+            {
+                "strategy_name": strategy_name.strip() or active.strategy_name,
+                "target_industries": _split_csv(target_industries) or active.target_industries,
+                "specialization_signals": spec,
+                "negative_keywords": _split_csv(negative_keywords),
+                "weights": weights,
+            },
+            updated_by=operator,
+            activate=False,  # Never silently activate draft edits
+        )
+    except Exception as exc:
+        return RedirectResponse(
+            f"/sales/discovery/strategy?error={quote(str(exc))}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    msg = quote(f"Saved draft strategy v{saved.version} (not yet active; active remains v{active.version}).")
+    return RedirectResponse(f"/sales/discovery/strategy?message={msg}", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.post("/discovery/strategy/{version}/activate")
+async def discovery_strategy_activate_action(
+    version: int,
+    request: Request,
+    csrf: None = Depends(validate_csrf),
+):
+    svcs = get_console_services()
+    ctx_data = _load_strategy_ui_context(svcs)
+    strat_store = ctx_data["strat_store"]
+    active = ctx_data["active_strategy"]
+    operator = getattr(request.state, "operator_username", None) or "owner"
+    try:
+        activated = strat_store.activate_version(active.strategy_id, int(version), updated_by=operator)
+    except Exception as exc:
+        return RedirectResponse(
+            f"/sales/discovery/strategy?error={quote(str(exc))}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+    msg = quote(f"Activated strategy version v{activated.version}.")
+    return RedirectResponse(f"/sales/discovery/strategy?message={msg}", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.post("/discovery/strategy/restore-defaults")
+async def discovery_strategy_restore_defaults_action(
+    request: Request,
+    csrf: None = Depends(validate_csrf),
+):
+    from sales_engine.discovery_v2.strategy_profile import (
+        DEFAULT_NEGATIVE_KEYWORDS,
+        DEFAULT_SPECIALIZATION_SIGNALS,
+        DEFAULT_STRATEGY_NAME,
+        DEFAULT_STRATEGY_WEIGHTS,
+        DEFAULT_TARGET_INDUSTRIES,
+    )
+
+    svcs = get_console_services()
+    ctx_data = _load_strategy_ui_context(svcs)
+    strat_store = ctx_data["strat_store"]
+    active = ctx_data["active_strategy"]
+    operator = getattr(request.state, "operator_username", None) or "owner"
+    saved = strat_store.update_strategy(
+        active.strategy_id,
+        {
+            "strategy_name": DEFAULT_STRATEGY_NAME,
+            "target_industries": list(DEFAULT_TARGET_INDUSTRIES),
+            "specialization_signals": json.loads(json.dumps(DEFAULT_SPECIALIZATION_SIGNALS)),
+            "negative_keywords": list(DEFAULT_NEGATIVE_KEYWORDS),
+            "weights": dict(DEFAULT_STRATEGY_WEIGHTS),
+        },
+        updated_by=operator,
+        activate=False,
+    )
+    msg = quote(f"Restored default V1 settings into new draft v{saved.version} (activate explicitly when ready).")
+    return RedirectResponse(f"/sales/discovery/strategy?message={msg}", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.post("/discovery/strategy/preview", response_class=HTMLResponse)
+async def discovery_strategy_preview_action(
+    request: Request,
+    markets: str = Form("Italy"),
+    languages: str = Form("it, en"),
+    max_queries: int = Form(10),
+    excluded_keywords: str = Form(""),
+    previous_fingerprint: Optional[str] = Form(None),
+    csrf: None = Depends(validate_csrf),
+):
+    from sales_engine.discovery.strategy_query_builder import build_strategy_query_plan
+
+    svcs = get_console_services()
+    ctx_data = _load_strategy_ui_context(svcs)
+    active = ctx_data["active_strategy"]
+
+    eff_markets = [m.strip() for m in (markets or "").split(",") if m.strip()] or ["Italy"]
+    eff_langs = [l.strip().lower() for l in (languages or "").split(",") if l.strip()]
+    eff_excl = [e.strip() for e in (excluded_keywords or "").split(",") if e.strip()]
+    eff_budget = max(1, min(int(max_queries or 10), 20))
+
+    plan = build_strategy_query_plan(
+        strategy=active,
+        markets=eff_markets,
+        languages=eff_langs or None,
+        excluded_keywords=eff_excl or None,
+        max_queries=eff_budget,
+        dry_run=True,
+        knowledge_context=ctx_data["kb_discovery_ctx"],
+    )
+    is_stale = bool(previous_fingerprint and previous_fingerprint != plan.preview_fingerprint)
+
+    return render_console_template(
+        request=request,
+        name="discovery_strategy.html",
+        context={
+            "request": request,
+            "active_tab": "discovery",
+            "active_strategy": active,
+            "edit_strategy": ctx_data["versions"][0] if ctx_data["versions"] else active,
+            "versions": ctx_data["versions"],
+            "strategic_evaluations": ctx_data["strategic_evaluations"],
+            "kb_provenance": ctx_data["kb_provenance"],
+            "kb_missing_notice": ctx_data["kb_missing_notice"],
+            "vocab_version": ctx_data["vocab_version"],
+            "vocab_checksum": ctx_data["vocab_checksum"],
+            "vocab_concept_count": ctx_data["vocab_concept_count"],
+            "preview_inputs": {
+                "markets": markets,
+                "languages": languages,
+                "max_queries": eff_budget,
+                "excluded_keywords": excluded_keywords,
+            },
+            "query_preview": plan,
+            "preview_is_stale": is_stale,
+            "message": f"Dry Run generated {len(plan.queries)} queries (zero paid provider calls).",
+            "error": None,
         },
     )
 

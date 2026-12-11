@@ -23,6 +23,11 @@ from sales_engine.discovery_v2.strategy_profile import (
     REQUIRED_WEIGHT_DIMENSIONS,
     DiscoveryStrategyProfile,
 )
+from sales_engine.knowledge.vocabulary import (
+    VOCABULARY_CHECKSUM,
+    VOCABULARY_VERSION,
+    analyze_text_with_vocabulary,
+)
 
 _DIRECTORY_DOMAINS: Tuple[str, ...] = tuple(
     list(STANDARD_EXCLUSION_DOMAINS)
@@ -161,6 +166,10 @@ class StrategicEvidenceRecord:
     evaluated_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     knowledge_provenance: Optional[Dict[str, Any]] = None
     relevant_service_ids: List[str] = field(default_factory=list)
+    matched_concepts: List[Dict[str, Any]] = field(default_factory=list)
+    service_commercial_states: Dict[str, str] = field(default_factory=dict)
+    vocabulary_version: str = VOCABULARY_VERSION
+    vocabulary_checksum: str = VOCABULARY_CHECKSUM
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -205,6 +214,7 @@ def score_candidate_strategically(
     strategy: DiscoveryStrategyProfile,
     target_markets: Optional[Sequence[str]] = None,
     knowledge_context: Optional[Dict[str, Any]] = None,
+    knowledge_session: Optional[Any] = None,
 ) -> StrategicEvidenceRecord:
     """
     Deterministically evaluate a candidate against DiscoveryStrategyProfile.
@@ -470,6 +480,35 @@ def score_candidate_strategically(
         if isinstance(kb_prov, dict):
             kb_service_ids = list(kb_prov.get("relevant_service_ids") or [])
 
+    # Actual runtime multilingual vocabulary analysis (no double-counting of score points)
+    vocab_res = analyze_text_with_vocabulary(
+        body_text=full_text,
+        url=urls[0] if urls else "",
+        knowledge_session=knowledge_session,
+    )
+    matched_concepts_out: List[Dict[str, Any]] = [
+        {
+            "concept_id": m.concept_id,
+            "category": m.category,
+            "matched_text": m.matched_text,
+            "detected_language": m.detected_language,
+            "evidence_strength": m.evidence_strength,
+            "ambiguous": m.ambiguous,
+        }
+        for m in vocab_res.matches
+    ]
+    svc_comm_states: Dict[str, str] = {}
+    for ms in vocab_res.mapped_services:
+        svc_comm_states[ms.service_id] = ms.commercial_state
+        if ms.service_id not in kb_service_ids:
+            kb_service_ids.append(ms.service_id)
+    for nm in vocab_res.negated_matches:
+        neg_note = f"Negated concept: {nm.concept_id} ({nm.matched_text})"
+        if neg_note not in contradictory:
+            contradictory.append(neg_note)
+    if kb_prov is None and vocab_res.knowledge_provenance is not None:
+        kb_prov = vocab_res.knowledge_provenance
+
     return StrategicEvidenceRecord(
         candidate_id=candidate_id,
         strategy_id=strategy.strategy_id,
@@ -493,6 +532,10 @@ def score_candidate_strategically(
         observations_payload=[asdict(o) for o in observations],
         knowledge_provenance=kb_prov,
         relevant_service_ids=kb_service_ids,
+        matched_concepts=matched_concepts_out,
+        service_commercial_states=svc_comm_states,
+        vocabulary_version=vocab_res.vocabulary_version,
+        vocabulary_checksum=vocab_res.vocabulary_checksum,
     )
 
 
@@ -561,6 +604,22 @@ class StrategicEvidenceStore:
                 conn.execute(
                     "ALTER TABLE discovery_strategic_evidence ADD COLUMN relevant_service_ids_json TEXT NOT NULL DEFAULT '[]';"
                 )
+            if "matched_concepts_json" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE discovery_strategic_evidence ADD COLUMN matched_concepts_json TEXT NOT NULL DEFAULT '[]';"
+                )
+            if "service_commercial_states_json" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE discovery_strategic_evidence ADD COLUMN service_commercial_states_json TEXT NOT NULL DEFAULT '{}';"
+                )
+            if "vocabulary_version" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE discovery_strategic_evidence ADD COLUMN vocabulary_version TEXT NOT NULL DEFAULT '';"
+                )
+            if "vocabulary_checksum" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE discovery_strategic_evidence ADD COLUMN vocabulary_checksum TEXT NOT NULL DEFAULT '';"
+                )
 
     @staticmethod
     def _row_to_record(row: sqlite3.Row) -> StrategicEvidenceRecord:
@@ -600,6 +659,22 @@ class StrategicEvidenceStore:
                 if "relevant_service_ids_json" in row.keys()
                 else []
             ),
+            matched_concepts=(
+                json.loads(row["matched_concepts_json"] or "[]")
+                if "matched_concepts_json" in row.keys()
+                else []
+            ),
+            service_commercial_states=(
+                json.loads(row["service_commercial_states_json"] or "{}")
+                if "service_commercial_states_json" in row.keys()
+                else {}
+            ),
+            vocabulary_version=(
+                row["vocabulary_version"] if "vocabulary_version" in row.keys() and row["vocabulary_version"] else VOCABULARY_VERSION
+            ),
+            vocabulary_checksum=(
+                row["vocabulary_checksum"] if "vocabulary_checksum" in row.keys() and row["vocabulary_checksum"] else VOCABULARY_CHECKSUM
+            ),
         )
 
     def save_evaluation(self, record: StrategicEvidenceRecord) -> StrategicEvidenceRecord:
@@ -632,8 +707,10 @@ class StrategicEvidenceStore:
                     contradictory_signals_json, negative_signals_json, dimension_points_json,
                     strategic_fit_score, fit_band, evidence_confidence, evidence_coverage,
                     selection_reasons_json, exclusion_reasons_json, evaluated_at,
-                    knowledge_provenance_json, relevant_service_ids_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    knowledge_provenance_json, relevant_service_ids_json,
+                    matched_concepts_json, service_commercial_states_json,
+                    vocabulary_version, vocabulary_checksum
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(run_id, candidate_id) DO UPDATE SET
                     canonical_domain = excluded.canonical_domain,
                     query_texts_json = excluded.query_texts_json,
@@ -657,7 +734,11 @@ class StrategicEvidenceStore:
                     exclusion_reasons_json = excluded.exclusion_reasons_json,
                     evaluated_at = excluded.evaluated_at,
                     knowledge_provenance_json = excluded.knowledge_provenance_json,
-                    relevant_service_ids_json = excluded.relevant_service_ids_json;
+                    relevant_service_ids_json = excluded.relevant_service_ids_json,
+                    matched_concepts_json = excluded.matched_concepts_json,
+                    service_commercial_states_json = excluded.service_commercial_states_json,
+                    vocabulary_version = excluded.vocabulary_version,
+                    vocabulary_checksum = excluded.vocabulary_checksum;
                 """,
                 (
                     run_id,
@@ -689,6 +770,10 @@ class StrategicEvidenceStore:
                     if record.knowledge_provenance is not None
                     else None,
                     json.dumps(record.relevant_service_ids, ensure_ascii=False),
+                    json.dumps(record.matched_concepts, ensure_ascii=False),
+                    json.dumps(record.service_commercial_states, ensure_ascii=False),
+                    record.vocabulary_version,
+                    record.vocabulary_checksum,
                 ),
             )
             saved = conn.execute(

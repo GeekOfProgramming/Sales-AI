@@ -1,0 +1,334 @@
+{% extends "base.html" %}
+
+{% block title %}Strategic Discovery &amp; Evidence | Sales-AI{% endblock %}
+
+{% block content %}
+<div class="page-header" style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 1.5rem;">
+  <div>
+    <h1 class="page-title">Strategic Discovery Editor &amp; Evidence Inspector</h1>
+    <p class="page-subtitle">Configure versioned pyBIM discovery strategy, preview multilingual Dry Run queries (zero paid calls), and inspect stored strategic evidence.</p>
+  </div>
+  <div style="display: flex; gap: 0.5rem;">
+    <a href="/sales/discovery" class="btn btn-secondary">&larr; Back to Discovery</a>
+  </div>
+</div>
+
+{% if message %}
+<div class="alert alert-success" style="margin-bottom: 1rem;">{{ message }}</div>
+{% endif %}
+{% if error %}
+<div class="alert alert-danger" style="margin-bottom: 1rem;">{{ error }}</div>
+{% endif %}
+
+{% if kb_missing_notice %}
+<div class="alert alert-warning" style="margin-bottom: 1rem;">
+  <strong>Knowledge Base Prerequisite Missing:</strong> {{ kb_missing_notice }}
+  <span style="display: block; font-size: 0.85rem; margin-top: 0.25rem;">No fabricated knowledge or commercial approvals are used. Import and approve the pyBIM baseline to enable frozen Knowledge Base context.</span>
+</div>
+{% endif %}
+
+<!-- Active Provenance & Governance Banner -->
+<div class="card" style="padding: 1rem; margin-bottom: 1.25rem; display: flex; flex-wrap: wrap; gap: 1rem; justify-content: space-between; align-items: center;">
+  <div>
+    <strong>Active Strategy:</strong>
+    <span class="badge badge-success">{{ active_strategy.strategy_name }} (v{{ active_strategy.version }})</span>
+    <span style="color: var(--text-secondary); font-size: 0.85rem; margin-left: 0.5rem;">Updated by {{ active_strategy.updated_by }}</span>
+  </div>
+  <div style="font-size: 0.85rem; color: var(--text-secondary);">
+    <strong>Vocabulary:</strong> v{{ vocab_version }} ({{ vocab_concept_count }} concepts, IT/EN/DE/FR/NL, <code>{{ vocab_checksum[:12] }}</code>)
+    {% if kb_provenance %}
+      &nbsp;|&nbsp; <strong>Knowledge:</strong> <code>{{ kb_provenance.snapshot_id }}</code> (rev {{ kb_provenance.approval_revision }}, {{ kb_provenance.freshness_status }})
+    {% endif %}
+  </div>
+</div>
+
+<div style="display: grid; grid-template-columns: 1.35fr 1fr; gap: 1.25rem; align-items: start; margin-bottom: 1.5rem;">
+  <!-- Strategy Editor Card -->
+  <div class="card" style="padding: 1.25rem;">
+    <h2 style="margin-top: 0; font-size: 1.15rem;">Strategy Draft Editor (Saves New Inactive Version)</h2>
+    <p style="font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 1rem;">
+      Edits save a new immutable draft version without silently activating it. Activate explicitly from Version History.
+    </p>
+    <form method="post" action="/sales/discovery/strategy/save" id="strategy-editor-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+
+      <div style="margin-bottom: 0.85rem;">
+        <label style="display: block; font-weight: 600; margin-bottom: 0.25rem;">Strategy Name</label>
+        <input type="text" name="strategy_name" value="{{ edit_strategy.strategy_name }}" class="form-control" required style="width: 100%;">
+      </div>
+
+      <div style="margin-bottom: 0.85rem;">
+        <label style="display: block; font-weight: 600; margin-bottom: 0.25rem;">Target Industries / Company Types (comma-separated)</label>
+        <input type="text" name="target_industries" value="{{ edit_strategy.target_industries | join(', ') }}" class="form-control" style="width: 100%;">
+      </div>
+
+      <div style="margin-bottom: 0.85rem;">
+        <label style="display: block; font-weight: 600; margin-bottom: 0.25rem;">BIM / Revit / Digital Capability Signals (comma-separated)</label>
+        <textarea name="bim_signals" rows="2" class="form-control" style="width: 100%;">{{ (edit_strategy.specialization_signals.get('bim_revit', [])) | join(', ') }}</textarea>
+      </div>
+
+      <div style="margin-bottom: 0.85rem;">
+        <label style="display: block; font-weight: 600; margin-bottom: 0.25rem;">Engineering Disciplines &amp; MEP/Arch/Struct Signals (comma-separated)</label>
+        <textarea name="discipline_signals" rows="2" class="form-control" style="width: 100%;">{{ (edit_strategy.specialization_signals.get('mep_structural_arch', [])) | join(', ') }}</textarea>
+      </div>
+
+      <div style="margin-bottom: 0.85rem;">
+        <label style="display: block; font-weight: 600; margin-bottom: 0.25rem;">Optional Exclusion / Negative Terms (comma-separated; never unconditionally excludes <code>-software</code>)</label>
+        <input type="text" name="negative_keywords" value="{{ edit_strategy.negative_keywords | join(', ') }}" class="form-control" style="width: 100%;">
+      </div>
+
+      <fieldset style="border: 1px solid var(--border-color); border-radius: 6px; padding: 0.85rem; margin-bottom: 1rem;">
+        <legend style="font-size: 0.9rem; font-weight: 600; padding: 0 0.4rem;">Strategic Weights (Must Sum to Exactly 100; Nonnegative; No Auto-Normalization)</legend>
+        <div style="display: grid; grid-template-columns: repeat(2, 1fr); gap: 0.65rem;">
+          <div>
+            <label style="font-size: 0.82rem;">BIM / Revit / Digital (default 40)</label>
+            <input type="number" min="0" max="100" step="1" name="weight_bim_revit_digital_signals" value="{{ edit_strategy.weights.get('bim_revit_digital_signals', 40) }}" class="form-control weight-input" required>
+          </div>
+          <div>
+            <label style="font-size: 0.82rem;">Industry / Service Alignment (default 30)</label>
+            <input type="number" min="0" max="100" step="1" name="weight_service_industry_relevance" value="{{ edit_strategy.weights.get('service_industry_relevance', 30) }}" class="form-control weight-input" required>
+          </div>
+          <div>
+            <label style="font-size: 0.82rem;">Commercial Compatibility (default 20)</label>
+            <input type="number" min="0" max="100" step="1" name="weight_commercial_opportunity" value="{{ edit_strategy.weights.get('commercial_opportunity', 20) }}" class="form-control weight-input" required>
+          </div>
+          <div>
+            <label style="font-size: 0.82rem;">Projects / Capacity (default 5)</label>
+            <input type="number" min="0" max="100" step="1" name="weight_project_technical_capacity" value="{{ edit_strategy.weights.get('project_technical_capacity', 5) }}" class="form-control weight-input" required>
+          </div>
+          <div>
+            <label style="font-size: 0.82rem;">Contact Evidence (default 5)</label>
+            <input type="number" min="0" max="100" step="1" name="weight_business_contact_info" value="{{ edit_strategy.weights.get('business_contact_info', 5) }}" class="form-control weight-input" required>
+          </div>
+          <div>
+            <label style="font-size: 0.82rem;">Geography Score (default 0; distinct from geo filter)</label>
+            <input type="number" min="0" max="100" step="1" name="weight_geographic_relevance" value="{{ edit_strategy.weights.get('geographic_relevance', 0) }}" class="form-control weight-input" required>
+          </div>
+        </div>
+        <div id="weight-sum-indicator" style="margin-top: 0.6rem; font-size: 0.85rem; font-weight: 600;">Total Weight: 100 / 100</div>
+      </fieldset>
+
+      <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
+        <button type="submit" id="save-draft-btn" class="btn btn-primary">Save New Draft Version</button>
+      </div>
+    </form>
+
+    <form method="post" action="/sales/discovery/strategy/restore-defaults" style="margin-top: 0.75rem;">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button type="submit" class="btn btn-secondary" style="font-size: 0.85rem;">Restore Default V1 Weights &amp; Signals (Saves Draft)</button>
+    </form>
+  </div>
+
+  <!-- Version History & Dry Run Preview Card -->
+  <div style="display: flex; flex-direction: column; gap: 1.25rem;">
+    <div class="card" style="padding: 1.25rem;">
+      <h2 style="margin-top: 0; font-size: 1.1rem;">Strategy Version History ({{ versions|length }})</h2>
+      <table class="table" style="width: 100%; font-size: 0.85rem;">
+        <thead>
+          <tr>
+            <th>Ver</th>
+            <th>Weights (BIM/Ind/Com/Cap/Con/Geo)</th>
+            <th>Status</th>
+            <th>Action</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for v in versions %}
+          <tr>
+            <td><strong>v{{ v.version }}</strong></td>
+            <td>{{ v.weights.bim_revit_digital_signals }}/{{ v.weights.service_industry_relevance }}/{{ v.weights.commercial_opportunity }}/{{ v.weights.project_technical_capacity }}/{{ v.weights.business_contact_info }}/{{ v.weights.geographic_relevance }}</td>
+            <td>
+              {% if v.is_active %}
+                <span class="badge badge-success">Active</span>
+              {% else %}
+                <span class="badge badge-secondary">Saved Draft</span>
+              {% endif %}
+            </td>
+            <td>
+              {% if not v.is_active %}
+              <form method="post" action="/sales/discovery/strategy/{{ v.version }}/activate" style="display: inline;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <button type="submit" class="btn btn-secondary" style="padding: 0.2rem 0.5rem; font-size: 0.78rem;">Activate</button>
+              </form>
+              {% else %}
+                <span style="color: var(--text-secondary);">Current</span>
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+
+    <!-- Dry Run Query Preview -->
+    <div class="card" style="padding: 1.25rem;">
+      <h2 style="margin-top: 0; font-size: 1.1rem;">Dry Run &amp; Multilingual Query Preview</h2>
+      <p style="font-size: 0.82rem; color: var(--text-secondary);">Zero paid calls, zero external fetches, zero company creation.</p>
+      <form method="post" action="/sales/discovery/strategy/preview">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.65rem; margin-bottom: 0.65rem;">
+          <div>
+            <label style="font-size: 0.82rem;">Geographic Markets (comma-separated)</label>
+            <input type="text" name="markets" value="{{ preview_inputs.markets }}" class="form-control">
+          </div>
+          <div>
+            <label style="font-size: 0.82rem;">Languages (it, en, de, fr, nl)</label>
+            <input type="text" name="languages" value="{{ preview_inputs.languages }}" class="form-control">
+          </div>
+        </div>
+        <div style="display: grid; grid-template-columns: 1fr 2fr; gap: 0.65rem; margin-bottom: 0.75rem;">
+          <div>
+            <label style="font-size: 0.82rem;">Query Budget (1–20)</label>
+            <input type="number" name="max_queries" min="1" max="20" value="{{ preview_inputs.max_queries }}" class="form-control">
+          </div>
+          <div>
+            <label style="font-size: 0.82rem;">Optional Scope Exclusions</label>
+            <input type="text" name="excluded_keywords" value="{{ preview_inputs.excluded_keywords }}" class="form-control" placeholder="e.g. academy, tutorial">
+          </div>
+        </div>
+        <button type="submit" class="btn btn-primary">Generate Dry Run Query Preview</button>
+      </form>
+    </div>
+  </div>
+</div>
+
+{% if query_preview %}
+<div class="card" style="padding: 1.25rem; margin-bottom: 1.5rem;">
+  <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.75rem;">
+    <h2 style="margin: 0; font-size: 1.1rem;">
+      Dry Run Preview: {{ query_preview.queries|length }} / {{ query_preview.max_queries_budget }} Queries
+      (Deduplicated: {{ query_preview.deduplicated_count }})
+    </h2>
+    <div style="font-size: 0.82rem; color: var(--text-secondary);">
+      Strategy v{{ query_preview.strategy_version }} &middot;
+      Vocab v{{ query_preview.vocabulary_version }} &middot;
+      Fingerprint <code>{{ query_preview.preview_fingerprint }}</code>
+      {% if preview_is_stale %}
+        <span class="badge badge-warning" style="margin-left: 0.4rem;">Stale Preview (Strategy Changed)</span>
+      {% endif %}
+    </div>
+  </div>
+  <table class="table" style="width: 100%; font-size: 0.84rem;">
+    <thead>
+      <tr>
+        <th>Lang</th>
+        <th>Market</th>
+        <th>Intent &amp; Target</th>
+        <th>Generated Query</th>
+        <th>Canonical Concepts</th>
+        <th>Negatives</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for q in query_preview.queries %}
+      <tr>
+        <td><code>{{ q.language }}</code></td>
+        <td>{{ q.market }} ({{ q.country_code }})</td>
+        <td>{{ q.intent_group }}<br><span style="color: var(--text-secondary);">{{ q.target_industry }}</span></td>
+        <td><code>{{ q.query }}</code></td>
+        <td>{{ q.canonical_concepts | join(', ') }}</td>
+        <td>{{ q.negative_terms | join(' ') if q.negative_terms else '—' }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
+<!-- Strategic Evidence Inspector -->
+<div class="card" style="padding: 1.25rem;">
+  <div style="display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 0.75rem;">
+    <h2 style="margin: 0; font-size: 1.15rem;">Strategic Evidence Inspector ({{ strategic_evaluations|length }} Evaluated)</h2>
+    <span style="font-size: 0.8rem; color: var(--text-secondary);">
+      Strategic score is independent from Company Tier, Priority, and verified outsourcing demand. No automatic approval or rejection.
+    </span>
+  </div>
+  {% if strategic_evaluations %}
+  <table class="table" style="width: 100%; font-size: 0.85rem;">
+    <thead>
+      <tr>
+        <th>Candidate</th>
+        <th>Score &amp; Band</th>
+        <th>Confidence / Coverage</th>
+        <th>Entity &amp; Relationship</th>
+        <th>Evidence Details</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for ev in strategic_evaluations %}
+      <tr>
+        <td>
+          <strong>{{ ev.canonical_domain or ev.candidate_id }}</strong><br>
+          <span style="font-size: 0.78rem; color: var(--text-secondary);">Run: {{ ev.run_id }} &middot; Strategy v{{ ev.strategy_version }}</span>
+        </td>
+        <td>
+          {% if ev.is_insufficient_evidence %}
+            <span class="badge badge-secondary">Insufficient Evidence</span>
+            <div style="font-size: 0.78rem; color: var(--text-secondary);">Score {{ ev.strategic_fit_score }}/100</div>
+          {% else %}
+            <strong>{{ ev.strategic_fit_score }}/100</strong>
+            <span class="badge badge-info">{{ ev.band_label }}</span>
+          {% endif %}
+        </td>
+        <td>{{ "%.0f"|format(ev.evidence_confidence * 100) }}% conf / {{ "%.0f"|format(ev.evidence_coverage * 100) }}% cov</td>
+        <td>
+          {{ ev.entity_type }} / {{ ev.industry_classification }}<br>
+          <span style="font-size: 0.78rem; color: var(--text-secondary);">{{ ev.relationship_hypotheses | join(', ') }}</span>
+        </td>
+        <td>
+          <details>
+            <summary style="cursor: pointer;">Inspect Criteria, Concepts &amp; Services</summary>
+            <div style="padding-top: 0.5rem; font-size: 0.8rem;">
+              <div><strong>Dimension Points:</strong> {{ ev.dimension_points }}</div>
+              <div><strong>Matched Concepts:</strong>
+                {% if ev.matched_concepts %}
+                  {% for mc in ev.matched_concepts %}<code>{{ mc.concept_id }}</code> ({{ mc.detected_language }}, {{ mc.evidence_strength }}){% if not loop.last %}, {% endif %}{% endfor %}
+                {% else %}None{% endif %}
+              </div>
+              <div><strong>Relevant pyBIM Services &amp; Commercial State:</strong>
+                {% if ev.service_commercial_states %}
+                  {% for sid, cst in ev.service_commercial_states.items() %}<code>{{ sid }}</code> [{{ cst }}]{% if not loop.last %}, {% endif %}{% endfor %}
+                {% elif ev.relevant_service_ids %}
+                  {{ ev.relevant_service_ids | join(', ') }}
+                {% else %}None{% endif %}
+              </div>
+              <div><strong>Missing / Conflicting:</strong> Missing={{ ev.missing_signals | join(', ') or 'None' }}; Conflicts={{ ev.contradictory_signals | join('; ') or 'None' }}</div>
+              <div><strong>Source URLs:</strong>
+                {% for u in ev.source_urls %}<code>{{ u }}</code>{% if not loop.last %}, {% endif %}{% endfor %}
+              </div>
+            </div>
+          </details>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <div style="padding: 1rem; color: var(--text-secondary); font-size: 0.9rem;">
+    No strategic evaluations stored yet. Unassessed historical candidates display <strong>Not Evaluated</strong> rather than fabricated scores.
+  </div>
+  {% endif %}
+</div>
+
+<script>
+(function() {
+  const inputs = Array.from(document.querySelectorAll('.weight-input'));
+  const ind = document.getElementById('weight-sum-indicator');
+  const btn = document.getElementById('save-draft-btn');
+  function updateSum() {
+    let sum = 0, neg = false;
+    inputs.forEach(el => {
+      const v = parseInt(el.value, 10);
+      if (isNaN(v) || v < 0) neg = true;
+      else sum += v;
+    });
+    const ok = !neg && sum === 100;
+    ind.textContent = 'Total Weight: ' + sum + ' / 100' + (ok ? ' (Valid)' : ' (Must equal 100 with nonnegative integers)');
+    ind.style.color = ok ? '#10b981' : '#ef4444';
+    if (btn) btn.disabled = !ok;
+  }
+  inputs.forEach(el => el.addEventListener('input', updateSum));
+  updateSum();
+})();
+</script>
+{% endblock %}

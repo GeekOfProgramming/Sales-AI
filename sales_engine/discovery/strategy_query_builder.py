@@ -10,6 +10,8 @@ groups without executing any network or paid API requests.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -21,6 +23,11 @@ from sales_engine.discovery.presets import (
     get_regional_settings,
 )
 from sales_engine.discovery_v2.strategy_profile import DiscoveryStrategyProfile
+from sales_engine.knowledge.vocabulary import (
+    VOCABULARY_CHECKSUM,
+    VOCABULARY_VERSION,
+    match_concepts,
+)
 
 QUERY_INTENT_GROUPS: Tuple[str, ...] = (
     "potential_engineering_customers",
@@ -35,6 +42,7 @@ _LANGUAGE_NEGATIVE_TERMS: Dict[str, List[str]] = {
     "de": ["-kurs", "-studium", "-universitat"],
     "en": ["-course", "-tutorial", "-university"],
     "fr": ["-cours", "-formation", "-universite"],
+    "nl": ["-cursus", "-opleiding", "-universiteit"],
 }
 
 _MULTILINGUAL_TEMPLATES: Dict[str, Dict[str, List[str]]] = {
@@ -129,6 +137,29 @@ _MULTILINGUAL_TEMPLATES: Dict[str, Dict[str, List[str]]] = {
             "recrutement coordinateur BIM Revit",
         ],
     },
+    "nl": {
+        "potential_engineering_customers": [
+            "installatietechniek MEP Revit BIM ingenieursbureau",
+            "architectenbureau BIM modellering Revit",
+            "constructietechniek BIM coordinatie IFC",
+        ],
+        "technical_bim_partners": [
+            "BIM coordinatie openBIM IFC clash detectie",
+            "BIM modellering Revit uitbesteding",
+        ],
+        "project_engineering_demand": [
+            "aanbesteding BIM modellering ondersteuning",
+            "BIM capaciteitsondersteuning Revit installatietechniek",
+        ],
+        "digital_engineering_automation": [
+            "Revit API Dynamo automatisering BIM",
+            "digital engineering computational BIM",
+        ],
+        "bim_recruitment_signals": [
+            "vacature BIM Coordinator Revit",
+            "werken bij BIM Modelleur ingenieursbureau",
+        ],
+    },
 }
 
 
@@ -142,6 +173,9 @@ class PlannedStrategyQuery:
     strategy_id: str
     strategy_version: int
     priority: int
+    canonical_concepts: List[str] = field(default_factory=list)
+    target_industry: str = ""
+    negative_terms: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -157,6 +191,9 @@ class StrategyQueryPlan:
     queries: List[PlannedStrategyQuery] = field(default_factory=list)
     deduplicated_count: int = 0
     knowledge_provenance: Optional[Dict[str, Any]] = None
+    vocabulary_version: str = VOCABULARY_VERSION
+    vocabulary_checksum: str = VOCABULARY_CHECKSUM
+    preview_fingerprint: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         out = {
@@ -167,6 +204,9 @@ class StrategyQueryPlan:
             "dry_run": self.dry_run,
             "total_queries": len(self.queries),
             "deduplicated_count": self.deduplicated_count,
+            "vocabulary_version": self.vocabulary_version,
+            "vocabulary_checksum": self.vocabulary_checksum,
+            "preview_fingerprint": self.preview_fingerprint,
             "queries": [q.to_dict() for q in self.queries],
         }
         if self.knowledge_provenance is not None:
@@ -265,6 +305,15 @@ def build_strategy_query_plan(
             dedup_skipped += 1
             continue
         seen_sigs.append(sig)
+        # Actual runtime multilingual vocabulary concept extraction for query transparency
+        pos_concepts, _, _ = match_concepts(body_text=full_q, language_hint=lang)
+        matched_cids = list(dict.fromkeys(m.concept_id for m in pos_concepts))[:6]
+        t_ind = (
+            strategy.target_industries[len(candidates) % len(strategy.target_industries)]
+            if strategy.target_industries
+            else ""
+        )
+        q_negs = [tok for tok in full_q.split() if tok.startswith("-")]
         candidates.append(
             PlannedStrategyQuery(
                 query=full_q,
@@ -275,12 +324,31 @@ def build_strategy_query_plan(
                 strategy_id=strategy.strategy_id,
                 strategy_version=strategy.version,
                 priority=priority,
+                canonical_concepts=matched_cids,
+                target_industry=t_ind,
+                negative_terms=q_negs,
             )
         )
 
     kb_prov = None
     if isinstance(knowledge_context, dict):
         kb_prov = knowledge_context.get("provenance") or knowledge_context.get("frozen_ref")
+
+    fp_material = json.dumps(
+        {
+            "strategy_id": strategy.strategy_id,
+            "strategy_version": strategy.version,
+            "weights": strategy.weights,
+            "markets": eff_markets,
+            "languages": explicit_langs,
+            "excluded": hard_neg_terms,
+            "budget": budget,
+            "kb_snapshot": kb_prov.get("snapshot_id") if isinstance(kb_prov, dict) else None,
+            "vocab_checksum": VOCABULARY_CHECKSUM,
+        },
+        sort_keys=True,
+    )
+    preview_fp = hashlib.sha256(fp_material.encode("utf-8")).hexdigest()[:16]
 
     return StrategyQueryPlan(
         strategy_id=strategy.strategy_id,
@@ -291,4 +359,7 @@ def build_strategy_query_plan(
         queries=candidates,
         deduplicated_count=dedup_skipped,
         knowledge_provenance=kb_prov,
+        vocabulary_version=VOCABULARY_VERSION,
+        vocabulary_checksum=VOCABULARY_CHECKSUM,
+        preview_fingerprint=preview_fp,
     )

@@ -106,3 +106,19 @@
   - `02C` Page Selection -> `get_crawler_relevance_context` + `get_research_evidence_context`
   - `02D-01` Research Extraction -> `get_research_evidence_context`
   - `02D-02` Company Qualification -> `get_research_evidence_context` + `DiscoveryStrategyProfile`
+
+---
+
+## 6. `PHASE-02A-06` — Discovery Strategy Benchmark Contract (Prepared, Not Yet Executed)
+
+Deterministic offline benchmark contract evaluating `DiscoveryStrategyProfile` + `build_strategy_query_plan` + `score_candidate_strategically` + `VocabularyConsumerAdapter` across 10 mandatory cohorts:
+1. Multilingual discovery (`IT`, `EN`, `DE`, `FR`, `NL` + regional `de-AT`/`de-CH`/`nl-BE`).
+2. Large and small engineering firms (e.g., VINCI/Fauché vs. Lylian Ollivier/Studio Alzati).
+3. Hybrid engineering/software entities (preserving non-exclusion of engineering + software).
+4. Relevant engineering companies without explicit BIM keywords.
+5. Suppliers and manufacturers (`org.manufacturer_supplier`).
+6. Ambiguous commercial relationships (`potential_customer` vs `technical_partner` vs `potential_competitor`).
+7. Duplicate multilingual websites.
+8. Evidence-poor candidates (`Insufficient Evidence` distinct from `Low observed relevance`).
+9. Search query efficiency (deduplication, intent diversity, max 20 budget).
+10. Strategic scoring quality (40/30/20/5/5/0 weights, zero double-counting, commercial approval separation).
