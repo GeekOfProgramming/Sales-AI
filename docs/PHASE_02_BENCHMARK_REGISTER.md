@@ -139,3 +139,16 @@
 - **`PHASE-02B-02` (Next):** Fix Tecnoengineering Continue Crawl unhandled exception (`snap_660d44eecbde4f08` / `diag_17e70dd4c6`) & durable resumable frontier (`28` remaining URLs).
 - **`PHASE-02B-03`:** Verified canonical domain migration (B-HIVE `b-hive.fr` -> `b-hive.group`) preserving SSRF/robots.
 - **`PHASE-02B-04`:** Bounded JS-rendering fallback for `RENDERING_SUSPECTED` pages & multilingual crawler relevance wiring.
+
+---
+
+## 8. `PHASE-02M-01` — Multi-Provider Roadmap & `PROGET IMPIANTI` Benchmark
+
+- **Multi-Provider Roadmap:** See [PHASE_02M_MULTI_PROVIDER_ROADMAP.md](PHASE_02M_MULTI_PROVIDER_ROADMAP.md) (`02M-01` through `02M-06` covering Google Gemini, GroqCloud, OpenAI, OpenRouter, Cohere, and NVIDIA NIM).
+
+### 8.1 `PROGET IMPIANTI` Operational Benchmark (`cand:domain:progetimpianti.it`)
+- **Snapshot:** `snap_8e08eb276bd34565`
+- **Crawl & Selection:** `63` crawled, `25` selected, `38` omitted (`101,101` serialized characters: `4` `ABOUT_COMPANY`, `20` `SERVICES`, `1` `CONTACT`).
+- **Execution Outcome:** `3` planned chunks, `0` completed; **HTTP 503** with `Cooldown=True`.
+- **Financial State:** Confirmed cost `USD 0.000000`; Uncertain exposure `USD 0.009604`; Full estimate `USD 0.027826`.
+- **Selection Quality Observation:** `20` `SERVICES` slots were consumed by repeated geographic service pages, while high-value `PROJECTS`, `CERTIFICATIONS`, and `CAREERS` pages were omitted — motivating geographic/template deduplication and category quota balancing alongside multi-provider manual fallback (`PHASE-02M`).
