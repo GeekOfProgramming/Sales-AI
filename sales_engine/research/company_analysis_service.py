@@ -1112,6 +1112,25 @@ def execute_company_analysis(
     # Hard architectural ceilings to prevent runaway execution
     MAX_ALLOWED_CHUNKS = 5
     MAX_TOTAL_OUTPUT_TOKENS = 12_500  # 5 calls * 2,500 max output tokens
+    RESEARCH_MAX_OUTPUT_TOKENS = 2500
+    _SERIALIZED_13_FIELD_SCHEMA_CHARS = len(
+        json.dumps(LEAD_REGISTER_13_FIELDS_SCHEMA, separators=(",", ":"))
+    )
+
+    def estimate_research_request_tokens(
+        user_prompt: str,
+        system_prompt: str = "",
+        response_schema: Optional[Dict[str, Any]] = None,
+        max_output_tokens: int = RESEARCH_MAX_OUTPUT_TOKENS,
+    ) -> Tuple[int, int]:
+        schema_chars = (
+            _SERIALIZED_13_FIELD_SCHEMA_CHARS
+            if response_schema is LEAD_REGISTER_13_FIELDS_SCHEMA
+            else (len(json.dumps(response_schema, separators=(",", ":"))) if response_schema else 0)
+        )
+        total_chars = len(user_prompt or "") + len(system_prompt or "") + schema_chars
+        est_input_tokens = math.ceil(total_chars / 4.0) + 250
+        return est_input_tokens, int(max_output_tokens)
     SCHEMA_VERSION = "2.1.0"
     PROMPT_VERSION = "2.1.0"
 
@@ -1238,11 +1257,24 @@ def execute_company_analysis(
                 diag_msgs.append(f"Reached output token ceiling ({MAX_TOTAL_OUTPUT_TOKENS}).")
                 break
 
+            user_prompt = (
+                f"Analyze the following official website documents for '{snapshot.company_name}' "
+                f"(domain: {snapshot.canonical_domain}) [Chunk {c['chunk_index']}/{len(chunks)}] "
+                f"and extract the 13 Lead Register fields in JSON:\n\n"
+                f"{c['text']}\n\n"
+                f"Output valid JSON conforming to the schema."
+            )
+
             # Durable Pre-Dispatch Adaptive Budget Check (exact integer micro-USD)
-            est_chunk_inp = int(len(c["text"]) / 4.0) + 500
+            est_chunk_inp, est_chunk_out = estimate_research_request_tokens(
+                user_prompt=user_prompt,
+                system_prompt=system_prompt,
+                response_schema=LEAD_REGISTER_13_FIELDS_SCHEMA,
+                max_output_tokens=RESEARCH_MAX_OUTPUT_TOKENS,
+            )
             est_chunk_micro = calculate_cost_micro_usd(
                 input_tokens=est_chunk_inp,
-                output_tokens=1500,
+                output_tokens=est_chunk_out,
                 provider=pid,
                 model=effective_model,
             )
@@ -1257,7 +1289,7 @@ def execute_company_analysis(
                 overall_status = "RESEARCH_BUDGET_EXHAUSTED"
                 diag_msgs.append(
                     f"Aborting before chunk {c['chunk_index']}: historical exposure cannot be bounded safely "
-                    f"(LEGACY_UNBOUNDED_EXPOSURE). Explicit review and reconciliation required."
+                    f"(LEGACY_UNBOUNDED_EXHAUSTED). Explicit review and reconciliation required."
                 )
                 break
             if (
@@ -1276,14 +1308,6 @@ def execute_company_analysis(
                     f"ceiling=${pre_bstatus['authorized_cap_usd']:.6f} ({cycle.budget_level})."
                 )
                 break
-
-            user_prompt = (
-                f"Analyze the following official website documents for '{snapshot.company_name}' "
-                f"(domain: {snapshot.canonical_domain}) [Chunk {c['chunk_index']}/{len(chunks)}] "
-                f"and extract the 13 Lead Register fields in JSON:\n\n"
-                f"{c['text']}\n\n"
-                f"Output valid JSON conforming to the schema."
-            )
 
             def _retry_budget_check(
                 _next_attempt_num: int,
@@ -1469,7 +1493,7 @@ def execute_company_analysis(
                 model=effective_model,
                 response_schema=LEAD_REGISTER_13_FIELDS_SCHEMA,
                 temperature=0.0,
-                max_output_tokens=2500,
+                max_output_tokens=RESEARCH_MAX_OUTPUT_TOKENS,
                 timeout_seconds=90.0,
                 metadata={
                     "retry_budget_check": _retry_budget_check,
@@ -1849,9 +1873,13 @@ def estimate_analysis_preflight(
     chunks, eligible_pages, _ = partition_snapshot_into_chunks(snapshot, chunk_size_chars=chunk_size_chars, use_page_selection=True)
     total_chars = sum(len(c["text"]) for c in chunks)
 
-    # Conservative token estimation: ~4 chars per token
-    estimated_input_tokens = total_chars // 4
-    estimated_output_tokens = 1200 * max(1, len(chunks))
+    # Conservative token estimation aligned with actual payload & reservations
+    schema_chars = len(json.dumps(LEAD_REGISTER_13_FIELDS_SCHEMA, separators=(",", ":")))
+    estimated_input_tokens = 0
+    estimated_output_tokens = 0
+    for c in chunks:
+        estimated_input_tokens += math.ceil((len(c["text"]) + 1250 + schema_chars) / 4.0) + 250
+        estimated_output_tokens += 2500
 
     estimated_cost = calculate_cost(
         input_tokens=estimated_input_tokens,

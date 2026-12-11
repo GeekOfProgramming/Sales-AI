@@ -610,6 +610,9 @@ class OpenAIProvider(BaseLLMProvider):
         resp = None
         latency_ms = 0.0
         potential_usage_seen = False
+        last_provider_failure = None
+        last_retry_after_seconds: Optional[float] = None
+        last_provider_req_id: Optional[str] = None
 
         def _extract_provider_request_id(http_resp: Optional[httpx.Response]) -> Optional[str]:
             if http_resp is None or not hasattr(http_resp, "headers"):
@@ -696,27 +699,51 @@ class OpenAIProvider(BaseLLMProvider):
                 if callable(attempt_reserve_fn):
                     res_ok, active_res_id, res_status = attempt_reserve_fn(attempt)
                     if not res_ok:
-                        cooldown_reg.release_probe_without_cooldown(scope_key)
-                        probe_settled = True
                         exh_code = (
                             res_status.get("budget_exhaustion_reason")
                             if isinstance(res_status, dict) and res_status.get("budget_exhaustion_reason")
                             else "RESEARCH_BUDGET_EXHAUSTED"
                         )
-                        err = LLMProviderUnavailableError(
-                            message=f"Gemini attempt {attempt} blocked before dispatch: {exh_code}.",
-                            provider=self._provider_id,
-                            task_id=request.task_id,
-                        )
-                        _attach_diag(
-                            err,
-                            category="FINANCIAL_BUDGET_EXHAUSTED",
-                            attempts_made=attempt - 1,
-                            exhaustion_reason=exh_code,
-                            cooldown_active=False,
-                            next_eligible=None,
-                            uncertain=False,
-                        )
+                        if attempt > 1 and last_provider_failure is not None:
+                            eff_cd = max(policy.cooldown_seconds, last_retry_after_seconds or 0.0)
+                            next_utc = cooldown_reg.record_cooldown(scope_key, eff_cd, last_provider_failure.category)
+                            probe_settled = True
+                            err = LLMProviderUnavailableError(
+                                message=(
+                                    f"Gemini retry {attempt} blocked after {last_provider_failure.category}: "
+                                    f"{exh_code}."
+                                ),
+                                provider=self._provider_id,
+                                task_id=request.task_id,
+                            )
+                            _attach_diag(
+                                err,
+                                category=last_provider_failure.category,
+                                attempts_made=attempt - 1,
+                                exhaustion_reason=exh_code,
+                                cooldown_active=bool(next_utc),
+                                next_eligible=next_utc,
+                                uncertain=last_provider_failure.uncertain_execution,
+                                retry_after_seconds=last_retry_after_seconds,
+                                provider_request_id=last_provider_req_id,
+                            )
+                        else:
+                            cooldown_reg.release_probe_without_cooldown(scope_key)
+                            probe_settled = True
+                            err = LLMProviderUnavailableError(
+                                message=f"Gemini attempt {attempt} blocked before dispatch: {exh_code}.",
+                                provider=self._provider_id,
+                                task_id=request.task_id,
+                            )
+                            _attach_diag(
+                                err,
+                                category="FINANCIAL_BUDGET_EXHAUSTED",
+                                attempts_made=attempt - 1,
+                                exhaustion_reason=exh_code,
+                                cooldown_active=False,
+                                next_eligible=None,
+                                uncertain=False,
+                            )
                         if isinstance(res_status, dict):
                             err.reliability_diagnostics["budget_status"] = res_status
                         raise err
@@ -731,6 +758,9 @@ class OpenAIProvider(BaseLLMProvider):
                     t1 = self._monotonic()
                 except (httpx.TimeoutException, httpx.NetworkError) as e:
                     cls = classify_gemini_transport_exception(e)
+                    last_provider_failure = cls
+                    last_retry_after_seconds = None
+                    last_provider_req_id = None
                     if active_res_id and callable(attempt_settle_fn):
                         if cls.potential_usage_incurred or cls.uncertain_execution:
                             attempt_settle_fn(active_res_id, "UNCERTAIN_USAGE", {"reason": cls.category})
@@ -908,6 +938,9 @@ class OpenAIProvider(BaseLLMProvider):
 
                 cls = classify_gemini_http_failure(resp)
                 req_id_hdr = _extract_provider_request_id(resp)
+                last_provider_failure = cls
+                last_retry_after_seconds = cls.retry_after_seconds
+                last_provider_req_id = req_id_hdr
                 if active_res_id and callable(attempt_settle_fn):
                     if cls.potential_usage_incurred or cls.uncertain_execution:
                         attempt_settle_fn(active_res_id, "UNCERTAIN_USAGE", {"reason": cls.category})

@@ -126,6 +126,9 @@ def test_gemini_503_retry_recovers_on_transient_overload(tmp_path):
         model=DEFAULT_GEMINI_MODEL,
         max_budget_usd=0.20,
     )
+    bstore = store.get_budget_store()
+    cyc = bstore.get_or_create_active_cycle("cand:acme:recover")
+    bstore.upgrade_cycle_budget(cyc.cycle_id, new_level="EXTENDED", operator_id="owner", reason="Allow 503 retry")
 
     with patch("time.sleep", return_value=None):
         result = execute_company_analysis(

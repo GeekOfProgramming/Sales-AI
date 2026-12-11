@@ -366,7 +366,7 @@ def test_05_failed_503_retains_exposure_across_resume_and_never_auto_upgrades(tm
         return httpx.Response(503, json={"error": {"message": "Overloaded"}})
 
     gw = _make_gw(h503, max_attempts=5, cooldown_seconds=0.0)
-    # Chunk est is ~$0.0042 -> $0.010 STANDARD allows 2 attempts ($0.0084), blocks attempt 3 pre-dispatch!
+    # Chunk est includes 2500 max_output_tokens + schema (~$0.0071) -> $0.010 STANDARD allows 1 attempt, blocks attempt 2 pre-dispatch!
     rec1 = execute_company_analysis(
         snapshot=snap,
         candidate_id="cand:503dur",
@@ -378,7 +378,7 @@ def test_05_failed_503_retains_exposure_across_resume_and_never_auto_upgrades(tm
         inter_chunk_delay_seconds=0.0,
     )
     assert rec1.status == "RESEARCH_BUDGET_EXHAUSTED"
-    assert calls["n"] == 2
+    assert calls["n"] == 1
     assert rec1.budget_level == "STANDARD"
     assert rec1.budget_status["budget_exhaustion_reason"] == "RESEARCH_BUDGET_EXHAUSTED"
     assert rec1.budget_status["next_eligible_budget_tier"] == "EXTENDED"

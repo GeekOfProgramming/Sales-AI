@@ -340,6 +340,10 @@ def test_02_global_ledger_linked_retries_and_global_exhaustion(ui_env, monkeypat
     reg.register(prov)
     gw = LLMProviderGateway(config=GatewayConfig(default_provider="gemini", enabled=True), registry=reg)
 
+    bstore_ok = snap_store.get_budget_store()
+    cyc_ok = bstore_ok.get_or_create_active_cycle(cid1)
+    bstore_ok.upgrade_cycle_budget(cyc_ok.cycle_id, new_level="EXTENDED", operator_id="owner", reason="Allow 503 retry")
+
     rec = execute_company_analysis(
         snapshot=snap,
         candidate_id=cid1,

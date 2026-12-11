@@ -428,3 +428,141 @@ def test_05_transport_exception_and_non_gemini_provider_behavior():
         oa_prov.generate(oa_req)
     assert oa_calls["n"] == 1
     assert not hasattr(oa_exc.value, "reliability_diagnostics")
+
+
+def test_06_attempt_reserve_denial_after_503_preserves_cooldown():
+    """
+    Mission 2 edge case:
+    - attempt_reserve_fn(1) denial (before any HTTP) -> NO cooldown.
+    - attempt_reserve_fn(2) denial AFTER attempt 1 HTTP 503 -> MUST preserve cooldown & 503 signal.
+    """
+    clock = _FakeClock()
+    reg = GeminiCooldownRegistry(monotonic_fn=clock.monotonic, now_utc_fn=clock.now_utc)
+    calls = {"n": 0}
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(503, headers={"Retry-After": "40"}, json={"error": {"message": "503"}})
+
+    prov = OpenAIProvider(
+        provider_id="gemini",
+        api_key="k-edge",
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+        allowed_hosts={"generativelanguage.googleapis.com"},
+        default_model="gemini-3.5-flash-lite",
+        transport=httpx.MockTransport(handler),
+        retry_policy=_policy(cooldown_seconds=60.0),
+        cooldown_registry=reg,
+        monotonic_fn=clock.monotonic,
+        sleep_fn=lambda s: clock.advance(s),
+    )
+
+    # Case A: attempt 1 reserve denial -> no HTTP, no cooldown
+    with pytest.raises(LLMProviderUnavailableError) as exc_a:
+        prov.generate(
+            _make_req(
+                attempt_reserve_fn=lambda a: (False, None, {"budget_exhaustion_reason": "RESEARCH_BUDGET_EXHAUSTED"}),
+            )
+        )
+    assert calls["n"] == 0
+    assert exc_a.value.reliability_diagnostics["cooldown_active"] is False
+    assert exc_a.value.reliability_diagnostics["error_classification"] == "FINANCIAL_BUDGET_EXHAUSTED"
+
+    # Case B: attempt 1 succeeds reserve -> HTTP 503 -> retry_budget_check passes -> attempt 2 reserve_fn denies
+    with pytest.raises(LLMProviderUnavailableError) as exc_b:
+        prov.generate(
+            _make_req(
+                attempt_reserve_fn=lambda a: (
+                    (True, "res_1", {}) if a == 1 else (False, None, {"budget_exhaustion_reason": "GLOBAL_BUDGET_EXHAUSTED"})
+                ),
+                attempt_settle_fn=lambda *_: None,
+                retry_budget_check=lambda _next: True,
+            )
+        )
+    assert calls["n"] == 1
+    diag_b = exc_b.value.reliability_diagnostics
+    assert diag_b["error_classification"] == "TRANSIENT_PROVIDER_UNAVAILABLE"
+    assert diag_b["retry_exhaustion_reason"] == "GLOBAL_BUDGET_EXHAUSTED"
+    assert diag_b["cooldown_active"] is True
+    assert diag_b["retry_after_seconds"] == 40.0
+    scope = build_cooldown_scope_key("gemini", "gemini-3.5-flash-lite", "k-edge")
+    assert reg.get_status(scope)["cooldown_active"] is True
+
+
+def test_07_research_and_global_reservations_cover_full_payload_and_2500_output_cap(tmp_path: Path, monkeypatch):
+    """
+    Mission 1: Research-cycle reservation and global BudgetLedger reservation both
+    cover actual max_tokens=2500 + full system_prompt + user_prompt + JSON schema.
+    """
+    import json
+    from sales_engine.llm_gateway.budget_ledger import BudgetLedger, BudgetPolicyConfig
+    from sales_engine.research.company_analysis_service import LEAD_REGISTER_13_FIELDS_SCHEMA
+
+    monkeypatch.setenv("GEMINI_API_KEY", "k-cost")
+    monkeypatch.setenv("SALESAI_BUDGET_ENABLED", "1")
+    monkeypatch.setenv("SALESAI_LLM_USAGE_DB", str(tmp_path / "llm_usage.db"))
+    clock = _FakeClock()
+    reg = GeminiCooldownRegistry(monotonic_fn=clock.monotonic, now_utc_fn=clock.now_utc)
+    monkeypatch.setattr("sales_engine.llm_gateway.gemini_reliability.GLOBAL_GEMINI_COOLDOWN", reg)
+
+    captured_payloads: List[Dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_payloads.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(503, json={"error": {"message": "503"}})
+
+    store = ResearchSnapshotStore(db_path=tmp_path / "rc.sqlite3")
+    snap = store.create_snapshot(
+        candidate_id="cand:domain:loarchi.com",
+        canonical_domain="loarchi.com",
+        company_name="LYLIAN OLLIVIER",
+        research_status="complete",
+        pages=[
+            PageEvidence(
+                evidence_id="ev_1",
+                snapshot_id="snap_loarchi",
+                requested_url="https://loarchi.com/",
+                resolved_url="https://loarchi.com/",
+                page_type="OTHER",
+                http_status=200,
+                retrieval_status="FETCH_SUCCESS",
+                retrieved_at=clock.now_utc().isoformat(),
+                title="Loarchi",
+                meta_description="",
+                content_sha256="abc",
+                cleaned_text="A" * 5559,
+            )
+        ],
+    )
+    gw, _ = build_analysis_gateway(
+        provider_id="gemini",
+        model="gemini-3.5-flash-lite",
+        api_key="k-cost",
+        transport=httpx.MockTransport(handler),
+    )
+    ledger = BudgetLedger(db_path=str(tmp_path / "llm_usage.db"), config=BudgetPolicyConfig(enabled=True))
+    rec = execute_company_analysis(
+        snapshot=snap,
+        candidate_id="cand:domain:loarchi.com",
+        snapshot_store=store,
+        provider_id="gemini",
+        model="gemini-3.5-flash-lite",
+        api_key="k-cost",
+        require_auth=False,
+        gateway_override=gw,
+        global_budget_ledger=ledger,
+        operator_id="hamid",
+    )
+    assert len(captured_payloads) == 1
+    assert captured_payloads[0]["max_tokens"] == 2500
+    assert captured_payloads[0]["response_format"]["json_schema"]["schema"] == LEAD_REGISTER_13_FIELDS_SCHEMA
+
+    bstore = store.get_budget_store()
+    st = bstore.get_cycle_status(rec.cycle_id)
+    # 5559 + ~1250 sys/wrap + 4747 schema = ~11556 chars -> ~3140 in + 2500 out -> 942 + 6250 = ~7192 micro-USD
+    assert st["unsettled_potential_micro_usd"] >= 7000
+    import sqlite3
+    with sqlite3.connect(str(tmp_path / "llm_usage.db")) as conn:
+        row = conn.execute("SELECT input_tokens_cap, output_tokens_cap, reserved_usd FROM llm_reservations").fetchone()
+        assert row[1] == 2500
+        assert abs(round(row[2] * 1_000_000) - st["unsettled_potential_micro_usd"]) <= 1
