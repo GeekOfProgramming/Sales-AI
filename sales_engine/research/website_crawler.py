@@ -303,6 +303,7 @@ class WebsiteCrawlerV2:
         canonical_domain: str,
         company_name: str,
         resume_snapshot_id: Optional[str] = None,
+        knowledge_context: Optional[Any] = None,
     ) -> CrawlSummary:
         """
         Executes complete or bounded crawl of the company's verified domain.
@@ -311,6 +312,11 @@ class WebsiteCrawlerV2:
         preserving all existing hydrated pages.
         """
         clean_domain = canonicalize_domain(canonical_domain)
+        self._last_knowledge_provenance = (
+            knowledge_context.provenance.model_dump()
+            if hasattr(knowledge_context, "provenance")
+            else (knowledge_context.get("provenance") if isinstance(knowledge_context, dict) else None)
+        )
         start_time = time.time()
         start_iso = datetime.now(timezone.utc).isoformat()
 

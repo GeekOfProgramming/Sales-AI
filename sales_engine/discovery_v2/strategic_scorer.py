@@ -159,6 +159,8 @@ class StrategicEvidenceRecord:
     observations_payload: List[Dict[str, Any]] = field(default_factory=list)
     exclusion_reasons: List[str] = field(default_factory=list)
     evaluated_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    knowledge_provenance: Optional[Dict[str, Any]] = None
+    relevant_service_ids: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -202,6 +204,7 @@ def score_candidate_strategically(
     observations: Sequence[StrategicObservation],
     strategy: DiscoveryStrategyProfile,
     target_markets: Optional[Sequence[str]] = None,
+    knowledge_context: Optional[Dict[str, Any]] = None,
 ) -> StrategicEvidenceRecord:
     """
     Deterministically evaluate a candidate against DiscoveryStrategyProfile.
@@ -460,6 +463,13 @@ def score_candidate_strategically(
     if not observations or (total_score == 0 and not negative_signals and entity_type == "company" and not contradictory):
         selection_reasons.append("Insufficient observed evidence (kept separate from negative fit)")
 
+    kb_prov = None
+    kb_service_ids: List[str] = []
+    if isinstance(knowledge_context, dict):
+        kb_prov = knowledge_context.get("provenance") or knowledge_context.get("frozen_ref")
+        if isinstance(kb_prov, dict):
+            kb_service_ids = list(kb_prov.get("relevant_service_ids") or [])
+
     return StrategicEvidenceRecord(
         candidate_id=candidate_id,
         strategy_id=strategy.strategy_id,
@@ -481,6 +491,8 @@ def score_candidate_strategically(
         selection_reasons=selection_reasons,
         canonical_domain=clean_domain,
         observations_payload=[asdict(o) for o in observations],
+        knowledge_provenance=kb_prov,
+        relevant_service_ids=kb_service_ids,
     )
 
 
@@ -537,6 +549,18 @@ class StrategicEvidenceStore:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_dse_strat ON discovery_strategic_evidence(strategy_id, strategy_version);"
             )
+            # Additive idempotent provenance columns (PHASE-02K-04)
+            existing_cols = {
+                r[1] for r in conn.execute("PRAGMA table_info(discovery_strategic_evidence);").fetchall()
+            }
+            if "knowledge_provenance_json" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE discovery_strategic_evidence ADD COLUMN knowledge_provenance_json TEXT;"
+                )
+            if "relevant_service_ids_json" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE discovery_strategic_evidence ADD COLUMN relevant_service_ids_json TEXT NOT NULL DEFAULT '[]';"
+                )
 
     @staticmethod
     def _row_to_record(row: sqlite3.Row) -> StrategicEvidenceRecord:
@@ -566,6 +590,16 @@ class StrategicEvidenceStore:
             selection_reasons=json.loads(row["selection_reasons_json"] or "[]"),
             exclusion_reasons=json.loads(row["exclusion_reasons_json"] or "[]"),
             evaluated_at=row["evaluated_at"],
+            knowledge_provenance=(
+                json.loads(row["knowledge_provenance_json"])
+                if "knowledge_provenance_json" in row.keys() and row["knowledge_provenance_json"]
+                else None
+            ),
+            relevant_service_ids=(
+                json.loads(row["relevant_service_ids_json"] or "[]")
+                if "relevant_service_ids_json" in row.keys()
+                else []
+            ),
         )
 
     def save_evaluation(self, record: StrategicEvidenceRecord) -> StrategicEvidenceRecord:
@@ -597,8 +631,9 @@ class StrategicEvidenceStore:
                     matched_signals_json, weak_signals_json, missing_signals_json,
                     contradictory_signals_json, negative_signals_json, dimension_points_json,
                     strategic_fit_score, fit_band, evidence_confidence, evidence_coverage,
-                    selection_reasons_json, exclusion_reasons_json, evaluated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    selection_reasons_json, exclusion_reasons_json, evaluated_at,
+                    knowledge_provenance_json, relevant_service_ids_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(run_id, candidate_id) DO UPDATE SET
                     canonical_domain = excluded.canonical_domain,
                     query_texts_json = excluded.query_texts_json,
@@ -620,7 +655,9 @@ class StrategicEvidenceStore:
                     evidence_coverage = excluded.evidence_coverage,
                     selection_reasons_json = excluded.selection_reasons_json,
                     exclusion_reasons_json = excluded.exclusion_reasons_json,
-                    evaluated_at = excluded.evaluated_at;
+                    evaluated_at = excluded.evaluated_at,
+                    knowledge_provenance_json = excluded.knowledge_provenance_json,
+                    relevant_service_ids_json = excluded.relevant_service_ids_json;
                 """,
                 (
                     run_id,
@@ -648,6 +685,10 @@ class StrategicEvidenceStore:
                     json.dumps(record.selection_reasons, ensure_ascii=False),
                     json.dumps(record.exclusion_reasons, ensure_ascii=False),
                     record.evaluated_at,
+                    json.dumps(record.knowledge_provenance, ensure_ascii=False)
+                    if record.knowledge_provenance is not None
+                    else None,
+                    json.dumps(record.relevant_service_ids, ensure_ascii=False),
                 ),
             )
             saved = conn.execute(

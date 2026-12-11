@@ -156,9 +156,10 @@ class StrategyQueryPlan:
     dry_run: bool
     queries: List[PlannedStrategyQuery] = field(default_factory=list)
     deduplicated_count: int = 0
+    knowledge_provenance: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out = {
             "strategy_id": self.strategy_id,
             "strategy_version": self.strategy_version,
             "scope_id": self.scope_id,
@@ -168,6 +169,9 @@ class StrategyQueryPlan:
             "deduplicated_count": self.deduplicated_count,
             "queries": [q.to_dict() for q in self.queries],
         }
+        if self.knowledge_provenance is not None:
+            out["knowledge_provenance"] = self.knowledge_provenance
+        return out
 
 
 def _token_signature(query: str) -> Set[str]:
@@ -198,6 +202,7 @@ def build_strategy_query_plan(
     scope_id: Optional[str] = None,
     dry_run: bool = True,
     include_optional_negatives: bool = True,
+    knowledge_context: Optional[Dict[str, Any]] = None,
 ) -> StrategyQueryPlan:
     """
     Deterministically build a bounded, deduplicated Brave query plan
@@ -273,6 +278,10 @@ def build_strategy_query_plan(
             )
         )
 
+    kb_prov = None
+    if isinstance(knowledge_context, dict):
+        kb_prov = knowledge_context.get("provenance") or knowledge_context.get("frozen_ref")
+
     return StrategyQueryPlan(
         strategy_id=strategy.strategy_id,
         strategy_version=strategy.version,
@@ -281,4 +290,5 @@ def build_strategy_query_plan(
         dry_run=dry_run,
         queries=candidates,
         deduplicated_count=dedup_skipped,
+        knowledge_provenance=kb_prov,
     )

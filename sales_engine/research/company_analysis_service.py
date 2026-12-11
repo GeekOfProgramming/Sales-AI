@@ -936,6 +936,7 @@ def execute_company_analysis(
     operator_id: str = "operator",
     uncertain_replay_approval: Optional[Dict[str, str]] = None,
     global_budget_ledger: Optional[Any] = None,
+    knowledge_session: Optional[Any] = None,
 ) -> CompanyAnalysisRecord:
     """
     Analyzes an existing immutable ResearchSnapshot using the LLM Gateway.
@@ -951,6 +952,16 @@ def execute_company_analysis(
     analysis_id = f"an_{uuid.uuid4().hex[:12]}"
     pid = provider_id.lower()
     effective_model = model or (DEFAULT_GEMINI_MODEL if pid == "gemini" else "default")
+
+    # Optional frozen knowledge context binding (PHASE-02K-04; zero prompt/payload mutation)
+    kb_prov_tag = ""
+    if knowledge_session is not None and hasattr(knowledge_session, "get_research_context"):
+        kb_rctx = knowledge_session.get_research_context(max_services=10)
+        kb_prov = kb_rctx.provenance
+        kb_prov_tag = (
+            f" KnowledgeRef: snapshot={kb_prov.snapshot_id}, rev={kb_prov.approval_revision}, "
+            f"freshness={kb_prov.freshness_status}, services={len(kb_rctx.bounded_relevant_services)}/{kb_rctx.total_catalog_services}."
+        )
 
     # 0. Validate Candidate and Snapshot Ownership (Fail-closed)
     if snapshot.candidate_id != candidate_id:
@@ -1812,6 +1823,7 @@ def execute_company_analysis(
         f"Completed: {completed_chunks_count}/{len(chunks)} chunks (resumed {resumed_chunks_count}, pending {pending_chunks_count}). "
         f"Coverage: {covered_pages_count}/{len(eligible_pages)} pages ({coverage_pct}%). "
         f"Omitted: {len(omitted_reasons)} pages. Status: {overall_status}."
+        f"{kb_prov_tag}"
     )
     if diag_msgs:
         summary_diag += " Diagnostics: " + "; ".join(diag_msgs)
