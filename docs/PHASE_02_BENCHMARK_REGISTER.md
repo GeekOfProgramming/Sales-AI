@@ -179,7 +179,16 @@
     6. Embedded multi-part public suffix list limitations.
     7. Local browser rendering disabled pending OS/proxy connection-time DNS-pinning guard.
     8. Historical uncertain financial exposure and replay restrictions (`02R-02E` / Commit 69).
-- **`PHASE-02C-02` (Next — Operator Page Selection Controls & Selector Acceptance):** Manual include/exclude controls, explainable page ranking, reversible selection overrides (`SelectionOverrideContract`), preview token/cost recalculation, selection versioning, safe handling of invalid content, and authenticated functional UI QA — followed by **`PHASE-02M-02`** (Unified Six-Provider Gateway).
+- **`PHASE-02C-02` (Completed — Operator Page Selection Controls & Selector Acceptance):**
+  - **Confirmed `02C-01` Defects Fixed:**
+    1. *Coverage Inflation:* `map_page_to_field_coverage()` previously added `company_name`, `official_website`, and `priority_*` unconditionally/broadly, inflating synthetic predicted coverage (`12/13` on `542` chars). Fixed by separating `EXPLICIT_FACT`, `BODY_SUPPORTED_POTENTIAL`, `URL_TITLE_POTENTIAL`, `OPERATOR_APPROVED`, `CONTRADICTORY_POTENTIAL`, and `MISSING`, counting only body-supported/approved evidence in `covered_fields_count`.
+    2. *Near-Duplicate Project-Name Preservation:* Added `_PROJECT_ENTITY_RE` / `_EXPLICIT_CLIENT_PROJECT_RE` anchors (`anchors["projects_and_clients"]`) so template-similar project pages with distinct project names, clients, or locations are **never** collapsed as near-duplicates.
+  - **Operator Controls, Versioning & Execution Parity:**
+    - Additive `research_page_selections` table in `ResearchSnapshotStore` (bound to `candidate_id`, `snapshot_id`, `snapshot_checksum`, `evidence_ids`, `content_fingerprints`, `selection_policy_version`, `selection_plan_fingerprint`, `knowledge_provenance`, `operator_id`; zero GET-side DB mutations).
+    - Authenticated + CSRF-protected `POST /sales/candidates/{candidate_id}/research/selection` (`save` / `restore` / `clear`) enforces extraction-quality eligibility (blocks `TITLE_ONLY`/`EMPTY_BODY`/external URLs), candidate/snapshot ownership, governance blocks, and hard page/char limits with zero budget reservations.
+    - `execute_company_analysis` loads active saved selections and revalidates `expected_selection_fingerprint` + `snapshot_checksum` immediately before dispatch (fail-closed on stale/tampered/0-page selections with 0 nonces consumed, 0 budget reservations, 0 provider calls).
+  - **Remaining Limitations:** Authenticated functional UI QA was verified via FastAPI `TestClient` (not a real Chromium browser); all prior Phase 2 carry-forward items (Discovery `5x5`/multilingual/reason wording, alias-aware DNC/Discovery/outreach, process-local crawl locks, embedded PSL, disabled browser rendering, historical uncertain exposures) and `PHASE_02M_MULTI_PROVIDER_ROADMAP.md` remain retained.
+- **`PHASE-02M-02` (Next — Unified Six-Provider LLM Gateway):** Reuse existing `OpenAIProvider`, `CohereProvider`, `ProviderRegistry`, `TaskRouter`, `ModelCatalog`, `RuntimeGuard`, and `BudgetLedger`; retain provider entitlement and commercial-use verification gates.
 
 ---
 

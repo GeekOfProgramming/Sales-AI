@@ -790,6 +790,8 @@ def execute_company_analysis(
     uncertain_replay_approval: Optional[Dict[str, str]] = None,
     global_budget_ledger: Optional[Any] = None,
     knowledge_session: Optional[Any] = None,
+    selection_overrides: Optional[Any] = None,
+    expected_selection_fingerprint: Optional[str] = None,
 ) -> CompanyAnalysisRecord:
     """
     Analyzes an existing immutable ResearchSnapshot using the LLM Gateway.
@@ -848,16 +850,85 @@ def execute_company_analysis(
         store.save_analysis_record(rec)
         return rec
 
-    # 1B. Content Extraction Quality & AI Eligibility Gate (PHASE-02B-01)
+    # 1B. Content Extraction Quality, Saved Selection & Pre-Dispatch Fingerprint Gate (PHASE-02B-01 / 02C-02)
     # Fail closed BEFORE creating/consuming budget cycles, auth nonces, reservations,
-    # or dispatching provider calls when no meaningful eligible body content exists.
+    # or dispatching provider calls when selection is stale, invalid, or yields 0 usable pages.
+    effective_overrides = selection_overrides
+    if effective_overrides is None and hasattr(store, "get_active_page_selection"):
+        saved_sel = store.get_active_page_selection(
+            candidate_id,
+            snapshot.snapshot_id,
+            expected_snapshot_checksum=snapshot.content_checksum,
+        )
+        if saved_sel:
+            if saved_sel.get("is_stale"):
+                rec = CompanyAnalysisRecord(
+                    analysis_id=analysis_id,
+                    candidate_id=candidate_id,
+                    snapshot_id=snapshot.snapshot_id,
+                    provider=pid,
+                    model=effective_model,
+                    created_at=now_iso,
+                    status="FAILED",
+                    proposed_fields={},
+                    diagnostic_info="Saved page selection is stale (snapshot checksum changed). Review and re-save selection before analyzing.",
+                )
+                store.save_analysis_record(rec)
+                return rec
+            if saved_sel.get("selection_mode") == "MANUAL_OVERRIDE":
+                from sales_engine.research.intelligent_page_selector import SelectionOverrideContract
+                effective_overrides = SelectionOverrideContract(
+                    selected_evidence_ids=list(saved_sel.get("selected_evidence_ids") or []),
+                    selection_mode="MANUAL_OVERRIDE",
+                    override_actor=saved_sel.get("operator_id"),
+                )
+
+    _, _, sel_meta = select_pages_for_analysis(
+        snapshot,
+        knowledge_session=knowledge_session,
+        overrides=effective_overrides,
+    )
+    if not sel_meta.get("is_valid_selection", True):
+        err_txt = "; ".join(sel_meta.get("validation_errors") or ["Invalid page selection."])
+        rec = CompanyAnalysisRecord(
+            analysis_id=analysis_id,
+            candidate_id=candidate_id,
+            snapshot_id=snapshot.snapshot_id,
+            provider=pid,
+            model=effective_model,
+            created_at=now_iso,
+            status="FAILED",
+            proposed_fields={},
+            diagnostic_info=f"Operator page selection validation failed: {err_txt}. Zero budget reservations or provider calls were made.",
+        )
+        store.save_analysis_record(rec)
+        return rec
+
+    if expected_selection_fingerprint and sel_meta.get("selection_plan_fingerprint") != expected_selection_fingerprint:
+        rec = CompanyAnalysisRecord(
+            analysis_id=analysis_id,
+            candidate_id=candidate_id,
+            snapshot_id=snapshot.snapshot_id,
+            provider=pid,
+            model=effective_model,
+            created_at=now_iso,
+            status="FAILED",
+            proposed_fields={},
+            diagnostic_info=(
+                "Selection plan fingerprint mismatch (stale or tampered selection). "
+                "Refresh Research Review preview before dispatching analysis. Zero budget reservations or provider calls were made."
+            ),
+        )
+        store.save_analysis_record(rec)
+        return rec
+
     chunks, eligible_pages, omitted_reasons = partition_snapshot_into_chunks(
         snapshot,
         chunk_size_chars=chunk_size_chars,
         knowledge_session=knowledge_session,
+        overrides=effective_overrides,
     )
     if not chunks:
-        _, _, sel_meta = select_pages_for_analysis(snapshot)
         eq_sum = sel_meta.get("extraction_quality_summary", {})
         rec = CompanyAnalysisRecord(
             analysis_id=analysis_id,
@@ -872,6 +943,7 @@ def execute_company_analysis(
                 f"Insufficient usable content for AI analysis: "
                 f"retrieved={eq_sum.get('pages_retrieved', 0)}, "
                 f"usable={eq_sum.get('usable_content_pages', 0)}, "
+                f"selected={sel_meta.get('selected_pages_count', 0)}, "
                 f"title_only_or_failed={eq_sum.get('title_only_or_failed_pages', 0)}, "
                 f"needs_recovery={eq_sum.get('needs_recovery_pages', 0)}. "
                 f"Zero budget reservations or provider calls were made."

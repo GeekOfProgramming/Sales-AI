@@ -6168,16 +6168,39 @@ async def candidate_research_view(
             latest_analysis = None
             latest_successful_analysis = None
 
-    # Preflight estimation and server-side operator authorization token for next LLM analysis (P1-B)
+    # Preflight estimation and server-side operator authorization token for next LLM analysis (P1-B / PHASE-02C-02)
     analysis_preflight = None
     analysis_auth_token = None
+    active_page_selection = None
     est_next_attempt_micro = 0
     if latest_snapshot and latest_snapshot.pages_succeeded > 0:
         try:
             from sales_engine.research.company_analysis_service import estimate_analysis_preflight
+            from sales_engine.research.intelligent_page_selector import SelectionOverrideContract
             from sales_engine.research.pricing_config import generate_analysis_auth_token
             from sales_engine.research.research_budget import calculate_cost_micro_usd
-            analysis_preflight = estimate_analysis_preflight(latest_snapshot, provider_id="gemini", model="gemini-3.5-flash-lite")
+            active_page_selection = snap_store.get_active_page_selection(
+                candidate_id,
+                latest_snapshot.snapshot_id,
+                expected_snapshot_checksum=latest_snapshot.content_checksum,
+            )
+            sel_overrides = None
+            if (
+                active_page_selection
+                and not active_page_selection.get("is_stale")
+                and active_page_selection.get("selection_mode") == "MANUAL_OVERRIDE"
+            ):
+                sel_overrides = SelectionOverrideContract(
+                    selected_evidence_ids=list(active_page_selection.get("selected_evidence_ids") or []),
+                    selection_mode="MANUAL_OVERRIDE",
+                    override_actor=active_page_selection.get("operator_id"),
+                )
+            analysis_preflight = estimate_analysis_preflight(
+                latest_snapshot,
+                provider_id="gemini",
+                model="gemini-3.5-flash-lite",
+                overrides=sel_overrides,
+            )
             chunks_planned = max(1, int(analysis_preflight.get("chunks_count", 1) or 1))
             avg_chunk_chars = int(analysis_preflight.get("total_context_chars", 0) or 0) // chunks_planned
             est_next_attempt_micro = calculate_cost_micro_usd(
@@ -6419,6 +6442,7 @@ async def candidate_research_view(
             "finalization_checks": finalization_checks,
             "analysis_preflight": analysis_preflight,
             "analysis_auth_token": analysis_auth_token,
+            "active_page_selection": active_page_selection,
             "budget_view": budget_view,
             "frontier_view": frontier_view,
             "domain_migration_view": domain_migration_view,
@@ -6675,6 +6699,105 @@ def _check_research_governance_block(svcs: Dict[str, Any], cand: Any) -> Optiona
     return None
 
 
+@router.post("/candidates/{candidate_id}/research/selection")
+async def save_research_page_selection_action(
+    candidate_id: str,
+    snapshot_id: str = Form(...),
+    action: str = Form("save"),  # "save" | "restore" | "clear"
+    selected_evidence_ids: Optional[List[str]] = Form(None),
+    csrf: None = Depends(validate_csrf),
+    operator: OperatorUser = Depends(require_authenticated_operator),
+):
+    """
+    PHASE-02C-02: Authenticated, CSRF-protected operator page selection persistence.
+    Zero financial reservations, zero provider calls. Enforces snapshot ownership,
+    extraction-quality eligibility, governance blocks, and hard page/char limits.
+    """
+    from sales_engine.research.research_store import ResearchSnapshotStore
+    from sales_engine.research.intelligent_page_selector import (
+        SelectionOverrideContract,
+        run_intelligent_page_selection,
+        validate_operator_selection_request,
+    )
+
+    svcs = get_console_services()
+    cand = svcs["cand_store"].get_by_id(candidate_id)
+    if not cand:
+        raise HTTPException(status_code=404, detail="Candidate not found")
+
+    gov_block = _check_research_governance_block(svcs, cand)
+    if gov_block is not None:
+        return gov_block
+
+    snap_store = ResearchSnapshotStore()
+    snap = snap_store.get_snapshot_by_id(snapshot_id)
+    if not snap or snap.candidate_id != candidate_id:
+        return RedirectResponse(
+            f"/sales/candidates/{candidate_id}/research?error={quote('Snapshot not found or does not belong to this candidate.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    act = (action or "save").strip().lower()
+    if act == "restore":
+        _, _, meta = run_intelligent_page_selection(snap)
+        snap_store.save_page_selection(
+            candidate_id=candidate_id,
+            snapshot_id=snap.snapshot_id,
+            snapshot_checksum=snap.content_checksum,
+            selection_mode="RECOMMENDED_RESTORED",
+            selected_evidence_ids=meta["selected_evidence_ids"],
+            excluded_evidence_ids=[],
+            content_fingerprints=meta["content_fingerprints"],
+            selection_policy_version=meta["selection_policy_version"],
+            selection_plan_fingerprint=meta["selection_plan_fingerprint"],
+            knowledge_provenance=meta.get("knowledge_provenance"),
+            operator_id=operator.username,
+        )
+        return RedirectResponse(
+            f"/sales/candidates/{candidate_id}/research?message={quote('Restored automatic recommended page selection.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    chosen_ids = [] if act == "clear" else [str(x).strip() for x in (selected_evidence_ids or []) if str(x).strip()]
+    ok, errs = validate_operator_selection_request(snap, chosen_ids)
+    if not ok:
+        return RedirectResponse(
+            f"/sales/candidates/{candidate_id}/research?error={quote('Selection rejected: ' + '; '.join(errs))}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    ov = SelectionOverrideContract(
+        selected_evidence_ids=chosen_ids,
+        selection_mode="MANUAL_OVERRIDE",
+        override_actor=operator.username,
+    )
+    _, _, meta = run_intelligent_page_selection(snap, overrides=ov)
+    all_ev_ids = [p.evidence_id for p in snap.pages]
+    excluded_ids = [eid for eid in all_ev_ids if eid not in set(chosen_ids)]
+    snap_store.save_page_selection(
+        candidate_id=candidate_id,
+        snapshot_id=snap.snapshot_id,
+        snapshot_checksum=snap.content_checksum,
+        selection_mode="MANUAL_OVERRIDE",
+        selected_evidence_ids=chosen_ids,
+        excluded_evidence_ids=excluded_ids,
+        content_fingerprints=meta["content_fingerprints"],
+        selection_policy_version=meta["selection_policy_version"],
+        selection_plan_fingerprint=meta["selection_plan_fingerprint"],
+        knowledge_provenance=meta.get("knowledge_provenance"),
+        operator_id=operator.username,
+    )
+    msg = (
+        "Cleared page selection (0 pages selected; analysis disabled until at least 1 eligible page is selected)."
+        if not chosen_ids
+        else f"Saved operator page selection ({len(chosen_ids)} page(s), {meta['selected_chars']} body chars)."
+    )
+    return RedirectResponse(
+        f"/sales/candidates/{candidate_id}/research?message={quote(msg)}",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
 @router.post("/candidates/{candidate_id}/analyze")
 async def analyze_candidate_snapshot_action(
     candidate_id: str,
@@ -6685,6 +6808,7 @@ async def analyze_candidate_snapshot_action(
     operator_confirmed: Optional[str] = Form(None),
     replay_approval_id: Optional[str] = Form(None),
     replay_approval_nonce: Optional[str] = Form(None),
+    selection_plan_fingerprint: Optional[str] = Form(None),
     operator: OperatorUser = Depends(require_authenticated_operator),
     csrf: None = Depends(validate_csrf),
 ):
@@ -6792,6 +6916,7 @@ async def analyze_candidate_snapshot_action(
             max_approved_budget_usd=max_budget,
             operator_id=operator.username,
             uncertain_replay_approval=replay_approval_payload,
+            expected_selection_fingerprint=(selection_plan_fingerprint.strip() if selection_plan_fingerprint else None),
         )
     finally:
         _ANALYSIS_SUBMISSION_LOCKS.discard(lock_key)

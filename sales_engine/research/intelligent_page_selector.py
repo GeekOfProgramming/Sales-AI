@@ -29,7 +29,7 @@ from sales_engine.research.multilingual_prioritizer import (
 from sales_engine.research.page_classifier import PageCategory, classify_page
 
 
-SELECTION_POLICY_VERSION = "2.2.0"
+SELECTION_POLICY_VERSION = "2.3.0"
 
 RESEARCH_13_FIELDS: Tuple[str, ...] = (
     "company_name",
@@ -110,11 +110,22 @@ _DISCIPLINE_LABELS: Dict[str, re.Pattern] = {
 }
 
 
+_PROJECT_ENTITY_RE = re.compile(
+    r"\b(?:Ospedale|Hospital|Krankenhaus|Hôpital|Ziekenhuis|Ponte|Bridge|Brücke|Pont|Tunnel|Stazione|Station|Aeroporto|Airport|Data\s*Center|Torre|Tower|Campus|Stadio|Stadium|Linea|Metro|Autostrada|Porto|Port)\s+[A-ZÀ-Ý][A-Za-zÀ-ÿ0-9'\-]{2,}(?:\s+[A-ZÀ-Ý][A-Za-zÀ-ÿ0-9'\-]{2,})?\b"
+)
+_EXPLICIT_CLIENT_PROJECT_RE = re.compile(
+    r"\b(?:cliente|committente|client|auftraggeber|progetto|project|projekt|projet)\s*[:\-]\s*([A-ZÀ-Ý][A-Za-zÀ-ÿ0-9&.,'\-\s]{3,40})",
+    re.IGNORECASE,
+)
+
+
 @dataclass
 class SelectionOverrideContract:
-    """Prepared operator selection override contract for PHASE-02C-02."""
+    """Operator selection override & persistence contract (PHASE-02C-02)."""
     force_include_urls: List[str] = field(default_factory=list)
     force_exclude_urls: List[str] = field(default_factory=list)
+    selected_evidence_ids: Optional[List[str]] = None
+    selection_mode: str = "AUTOMATIC"  # "AUTOMATIC" | "MANUAL_OVERRIDE" | "RECOMMENDED_RESTORED"
     selection_version: str = SELECTION_POLICY_VERSION
     override_actor: Optional[str] = None
 
@@ -123,8 +134,20 @@ class SelectionOverrideContract:
 # 1. Multi-Label Semantic Classification (IT / EN / DE / FR / NL)
 # ---------------------------------------------------------------------------
 
-def _extract_factual_anchors(body_text: str, structured_data: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Set[str]]:
+def _extract_factual_anchors(
+    body_text: str,
+    structured_data: Optional[List[Dict[str, Any]]] = None,
+    title: Optional[str] = None,
+) -> Dict[str, Set[str]]:
     text = body_text or ""
+    project_entities: Set[str] = set()
+    for m in _PROJECT_ENTITY_RE.findall(text):
+        project_entities.add(re.sub(r"\s+", " ", m).strip().lower())
+    for m in _EXPLICIT_CLIENT_PROJECT_RE.findall(text):
+        cleaned = re.sub(r"\s+", " ", m).strip(" .,;:-").lower()
+        if len(cleaned) >= 4:
+            project_entities.add(cleaned)
+
     anchors: Dict[str, Set[str]] = {
         "emails": {m.lower() for m in _EMAIL_RE.findall(text)},
         "phones": {re.sub(r"\s+", "", m) for m in _PHONE_RE.findall(text)},
@@ -132,6 +155,7 @@ def _extract_factual_anchors(body_text: str, structured_data: Optional[List[Dict
         "certifications": {re.sub(r"\s+", " ", m).strip().upper() for m in _CERT_RE.findall(text)},
         "disciplines": {lbl for lbl, pat in _DISCIPLINE_LABELS.items() if pat.search(text)},
         "scale_signals": {re.sub(r"\s+", " ", m).strip().lower() for m in _SCALE_RE.findall(text)},
+        "projects_and_clients": project_entities,
     }
     if structured_data:
         for item in structured_data:
@@ -413,42 +437,88 @@ def deduplicate_eligible_pages(
 # 3. Field-Level Evidence Coverage Matrix (13 Fields + 7 Future Qual Categories)
 # ---------------------------------------------------------------------------
 
-def map_page_to_field_coverage(item: Dict[str, Any]) -> Tuple[Set[str], Set[str]]:
-    """Map a classified eligible page to supported 13-field slots & future 02D-02 categories."""
+def map_page_to_field_coverage(item: Dict[str, Any]) -> Tuple[Dict[str, str], Set[str]]:
+    """
+    Map a classified eligible page to 13-field evidence tiers & future 02D-02 categories.
+    Distinguishes:
+      - EXPLICIT_FACT (regex/structured anchor in body: email, phone, legal ID, cert, explicit address)
+      - BODY_SUPPORTED_POTENTIAL (substantive body signals for the field)
+      - URL_TITLE_POTENTIAL (weak URL/title hint only — never counted as body-supported coverage!)
+    Fixes 02C-01 coverage inflation where company_name/official_website/priority_* were over-counted.
+    """
     cls = item["classification"]
     labels = set(cls["labels"])
     anchors = cls["anchors"]
     body = item["body"]
-    fields: Set[str] = {"official_website", "company_name"}
+    structured = getattr(item["page"], "structured_data", None) or []
+    field_tiers: Dict[str, str] = {}
     qual_cats: Set[str] = set()
 
-    if anchors["legal_ids"] or "COMPANY_IDENTITY" in labels:
-        fields.add("legal_identity")
+    # company_name: only when legal form or JSON-LD Organization.name appears in body/structured data
+    has_org_ld = any(isinstance(s, dict) and s.get("name") for s in structured)
+    if has_org_ld or _LEGAL_FORM_RE.search(body):
+        field_tiers["company_name"] = "EXPLICIT_FACT" if has_org_ld else "BODY_SUPPORTED_POTENTIAL"
+    elif getattr(item["page"], "title", None):
+        field_tiers["company_name"] = "URL_TITLE_POTENTIAL"
+
+    # official_website: URL_TITLE_POTENTIAL unless JSON-LD url or explicit domain appears in body
+    has_url_ld = any(isinstance(s, dict) and s.get("url") for s in structured)
+    if has_url_ld:
+        field_tiers["official_website"] = "EXPLICIT_FACT"
+    else:
+        field_tiers["official_website"] = "URL_TITLE_POTENTIAL"
+
+    if anchors["legal_ids"]:
+        field_tiers["legal_identity"] = "EXPLICIT_FACT"
         qual_cats.add("company_type")
-    if _ADDRESS_RE.search(body) or "CONTACT" in labels:
-        fields.add("geographic_location")
+    elif _LEGAL_FORM_RE.search(body):
+        field_tiers["legal_identity"] = "BODY_SUPPORTED_POTENTIAL"
+        qual_cats.add("company_type")
+
+    if _ADDRESS_RE.search(body):
+        field_tiers["geographic_location"] = "EXPLICIT_FACT"
+    elif "CONTACT" in labels:
+        field_tiers["geographic_location"] = "BODY_SUPPORTED_POTENTIAL"
+
     if anchors["phones"]:
-        fields.add("telephone_numbers")
+        field_tiers["telephone_numbers"] = "EXPLICIT_FACT"
     if anchors["emails"]:
-        fields.add("contact_email_addresses")
-    if "SERVICES" in labels or anchors["disciplines"] or cls["matched_concepts"]:
-        fields.add("business_activities")
-        fields.add("priority_level")
-        fields.add("priority_rationale")
+        field_tiers["contact_email_addresses"] = "EXPLICIT_FACT"
+
+    if anchors["disciplines"] or len(cls["matched_concepts"]) >= 2:
+        field_tiers["business_activities"] = "BODY_SUPPORTED_POTENTIAL"
         qual_cats.add("engineering_disciplines")
         qual_cats.add("commercial_compatibility")
-    if "TEAM" in labels or _LEADERSHIP_RE.search(body):
-        fields.add("responsible_person")
+    elif "SERVICES" in labels and len(body) >= 120:
+        field_tiers["business_activities"] = "BODY_SUPPORTED_POTENTIAL"
+        qual_cats.add("engineering_disciplines")
+
+    if _LEADERSHIP_RE.search(body):
+        field_tiers["responsible_person"] = "BODY_SUPPORTED_POTENTIAL"
         qual_cats.add("scale_and_capacity")
-    if "ABOUT_COMPANY" in labels or "PROJECTS" in labels or "CERTIFICATIONS" in labels:
-        fields.add("descriptions_and_notes")
+
+    if ("ABOUT_COMPANY" in labels or "PROJECTS" in labels or "CERTIFICATIONS" in labels) and len(body) >= 100:
+        field_tiers["descriptions_and_notes"] = "BODY_SUPPORTED_POTENTIAL"
         qual_cats.add("company_type")
+
     if "CAREERS" in labels:
-        fields.add("job_advertisement_links")
+        field_tiers["job_advertisement_links"] = "BODY_SUPPORTED_POTENTIAL"
         qual_cats.add("scale_and_capacity")
-    if "PROJECTS" in labels or "CLIENTS_REFERENCES" in labels or "CERTIFICATIONS" in labels:
-        fields.add("other_links_and_references")
+
+    if anchors["projects_and_clients"] or anchors["certifications"] or "CLIENTS_REFERENCES" in labels:
+        field_tiers["other_links_and_references"] = "EXPLICIT_FACT" if (anchors["projects_and_clients"] or anchors["certifications"]) else "BODY_SUPPORTED_POTENTIAL"
         qual_cats.add("project_complexity")
+    elif "PROJECTS" in labels:
+        field_tiers["other_links_and_references"] = "BODY_SUPPORTED_POTENTIAL"
+        qual_cats.add("project_complexity")
+
+    # priority_level & priority_rationale require BOTH engineering/service AND project/scale/BIM context
+    has_eng_context = bool(anchors["disciplines"] or cls["matched_concepts"])
+    has_depth_context = bool(anchors["scale_signals"] or anchors["projects_and_clients"] or anchors["certifications"] or "PROJECTS" in labels or "BIM" in labels)
+    if has_eng_context and has_depth_context:
+        field_tiers["priority_level"] = "BODY_SUPPORTED_POTENTIAL"
+        field_tiers["priority_rationale"] = "BODY_SUPPORTED_POTENTIAL"
+
     if anchors["scale_signals"]:
         qual_cats.add("scale_and_capacity")
     if "BIM" in labels:
@@ -456,7 +526,7 @@ def map_page_to_field_coverage(item: Dict[str, Any]) -> Tuple[Set[str], Set[str]
     if "REVIT" in labels:
         qual_cats.add("revit_digital_capabilities")
 
-    return fields, qual_cats
+    return field_tiers, qual_cats
 
 
 # ---------------------------------------------------------------------------
@@ -545,8 +615,11 @@ def run_intelligent_page_selection(
             "classification": cls,
             "unique_evidence_retained": [],
         }
-        f_cov, q_cov = map_page_to_field_coverage(item)
-        item["field_coverage"] = f_cov
+        f_tiers, q_cov = map_page_to_field_coverage(item)
+        item["field_tiers"] = f_tiers
+        item["field_coverage"] = {
+            k for k, tier in f_tiers.items() if tier in ("EXPLICIT_FACT", "BODY_SUPPORTED_POTENTIAL")
+        }
         item["qual_coverage"] = q_cov
         eligible_items.append(item)
 
@@ -561,21 +634,21 @@ def run_intelligent_page_selection(
         pc = it["classification"]["primary_category"]
         discovered_category_counts[pc] = discovered_category_counts.get(pc, 0) + 1
 
-    # Step 3: Greedy Marginal-Value Minimum-Sufficient Selection
-    selected_items: List[Dict[str, Any]] = []
+    # Step 3: Recommended Greedy Marginal-Value Selection (always computed for reversibility!)
+    recommended_items: List[Dict[str, Any]] = []
     remaining_pool = list(deduped_items)
     covered_fields: Set[str] = set()
     covered_qual_cats: Set[str] = set()
     seen_anchors: Set[str] = set()
-    current_chars = 0
+    rec_chars = 0
 
-    # Check legal ID contradiction across all deduped pages (for coverage visibility)
     all_legal_ids: Set[str] = set()
     for it in deduped_items:
         all_legal_ids.update(it["classification"]["anchors"]["legal_ids"])
     legal_id_contradiction = len(all_legal_ids) > 1
 
-    while remaining_pool and len(selected_items) < max_total_pages:
+    rec_omitted: Dict[str, str] = {}
+    while remaining_pool and len(recommended_items) < max_total_pages:
         best_idx: Optional[int] = None
         best_score = -10_000.0
         best_reasons: List[str] = []
@@ -587,7 +660,6 @@ def run_intelligent_page_selection(
             new_qual = it["qual_coverage"] - covered_qual_cats
             new_anchors = _anchor_union(cls["anchors"]) - seen_anchors
 
-            # Base marginal value
             score = 0.0
             reasons: List[str] = []
 
@@ -596,8 +668,6 @@ def run_intelligent_page_selection(
                 reasons.append("operator_force_include")
 
             if new_fields:
-                # Prioritize uncovered fields (slightly higher weight if not yet operator-approved,
-                # while still preserving identity/context fields!)
                 unapproved_new = new_fields - approved_set
                 score += len(unapproved_new) * 28.0 + len(new_fields - unapproved_new) * 14.0
                 reasons.append(f"new_fields:{','.join(sorted(new_fields)[:4])}")
@@ -614,21 +684,18 @@ def run_intelligent_page_selection(
                 score += 20.0
                 reasons.append("retained_unique_near_dup_facts")
 
-            # Engineering & pyBIM service relevance (NO BIM keyword required!)
             if cls["matched_concepts"]:
                 score += min(25.0, len(cls["matched_concepts"]) * 5.0)
                 reasons.append(f"concepts:{len(cls['matched_concepts'])}")
             if cls["pybim_service_ids"]:
                 score += min(15.0, len(cls["pybim_service_ids"]) * 3.0)
 
-            # High-value core categories boost
             lbls = set(cls["labels"])
             if "SERVICES" in lbls or "ABOUT_COMPANY" in lbls or "CONTACT" in lbls:
                 score += 10.0
             if "PROJECTS" in lbls or "CERTIFICATIONS" in lbls or "CAREERS" in lbls or "CLIENTS_REFERENCES" in lbls:
                 score += 12.0
 
-            # Demote excessive privacy boilerplate & generic news
             if cls["is_privacy_boilerplate"]:
                 score -= 45.0
                 reasons.append("privacy_boilerplate_demoted")
@@ -636,7 +703,6 @@ def run_intelligent_page_selection(
                 score -= 35.0
                 reasons.append("generic_news_demoted")
 
-            # Deterministic tie-breaking: higher score, then lexical URL
             if score > best_score or (score == best_score and best_idx is not None and url < remaining_pool[best_idx]["url"]):
                 best_score = score
                 best_idx = idx
@@ -648,8 +714,6 @@ def run_intelligent_page_selection(
         chosen = remaining_pool.pop(best_idx)
         p_len = len(chosen["body"])
 
-        # Minimum-sufficient stopping rule: do NOT blindly fill max_total_pages with
-        # zero-marginal-value / boilerplate / generic-news pages once core evidence is covered
         chosen_new_fields = chosen["field_coverage"] - covered_fields
         chosen_new_qual = chosen["qual_coverage"] - covered_qual_cats
         chosen_new_anchors = _anchor_union(chosen["classification"]["anchors"]) - seen_anchors
@@ -664,68 +728,175 @@ def run_intelligent_page_selection(
                 and best_score >= 25.0
             )
         )
-        if stop_on_marginal_redundancy and selected_items and not has_marginal_value:
-            omitted_pages_reasons[chosen["url"]] = (
+        if stop_on_marginal_redundancy and recommended_items and not has_marginal_value:
+            rec_omitted[chosen["url"]] = (
                 "Redundant low-marginal-value page (minimum sufficient evidence already covered)"
             )
             continue
 
-        if current_chars + p_len > max_total_chars and selected_items:
-            omitted_pages_reasons[chosen["url"]] = f"Exceeded AI context character ceiling ({max_total_chars} chars)"
+        if rec_chars + p_len > max_total_chars and recommended_items:
+            rec_omitted[chosen["url"]] = f"Exceeded AI context character ceiling ({max_total_chars} chars)"
             continue
 
         chosen["selection_score"] = round(best_score, 2)
         chosen["contribution_reasons"] = best_reasons or ["core_evidence"]
-        selected_items.append(chosen)
-        current_chars += p_len
+        recommended_items.append(chosen)
+        rec_chars += p_len
         covered_fields.update(chosen["field_coverage"])
         covered_qual_cats.update(chosen["qual_coverage"])
         seen_anchors.update(_anchor_union(chosen["classification"]["anchors"]))
 
-    # Any leftovers beyond max_total_pages
     for leftover in remaining_pool:
-        omitted_pages_reasons[leftover["url"]] = f"Exceeded max AI page selection limit ({max_total_pages} pages)"
+        rec_omitted[leftover["url"]] = f"Exceeded max AI page selection limit ({max_total_pages} pages)"
+
+    recommended_ev_ids = {it["page"].evidence_id for it in recommended_items}
+
+    # Step 3B: Apply explicit operator manual selection if provided (strictly validated; zero silent adds/removes!)
+    selection_mode = "AUTOMATIC"
+    validation_errors: List[str] = []
+    if overrides is not None and overrides.selected_evidence_ids is not None:
+        selection_mode = overrides.selection_mode or "MANUAL_OVERRIDE"
+        eligible_by_ev_id = {it["page"].evidence_id: it for it in eligible_items}
+        selected_items: List[Dict[str, Any]] = []
+        seen_manual_ids: Set[str] = set()
+        current_chars = 0
+        for ev_id in overrides.selected_evidence_ids:
+            if ev_id in seen_manual_ids:
+                continue
+            seen_manual_ids.add(ev_id)
+            if ev_id not in eligible_by_ev_id:
+                validation_errors.append(
+                    f"Evidence ID '{ev_id}' is not an AI-eligible page in snapshot '{getattr(snapshot, 'snapshot_id', '')}'."
+                )
+                continue
+            it = eligible_by_ev_id[ev_id]
+            it.setdefault("contribution_reasons", ["operator_manual_selection"])
+            if "operator_manual_selection" not in it["contribution_reasons"]:
+                it["contribution_reasons"] = ["operator_manual_selection"] + list(it["contribution_reasons"])
+            selected_items.append(it)
+            current_chars += len(it["body"])
+
+        if len(selected_items) > max_total_pages:
+            validation_errors.append(
+                f"Manual selection ({len(selected_items)} pages) exceeds hard limit of {max_total_pages} pages."
+            )
+        if current_chars > max_total_chars:
+            validation_errors.append(
+                f"Manual selection ({current_chars} chars) exceeds hard character limit of {max_total_chars} chars."
+            )
+
+        selected_ev_id_set = {it["page"].evidence_id for it in selected_items}
+        # Any eligible page not in manual selection is explicitly marked operator-excluded
+        for it in eligible_items:
+            if it["page"].evidence_id not in selected_ev_id_set:
+                omitted_pages_reasons[it["url"]] = (
+                    omitted_pages_reasons.get(it["url"]) or "Excluded by operator manual selection"
+                )
+            else:
+                # Manually re-included page (e.g. previously omitted near-dup) is removed from omitted reasons
+                omitted_pages_reasons.pop(it["url"], None)
+    else:
+        selected_items = recommended_items
+        current_chars = rec_chars
+        omitted_pages_reasons.update(rec_omitted)
 
     selected_pages = [it["page"] for it in selected_items]
+    selected_ev_ids_ordered = [it["page"].evidence_id for it in selected_items]
+    selected_ev_id_set = set(selected_ev_ids_ordered)
     selected_category_counts: Dict[str, int] = {}
+    covered_qual_cats_final: Set[str] = set()
     for it in selected_items:
         pc = it["classification"]["primary_category"]
         selected_category_counts[pc] = selected_category_counts.get(pc, 0) + 1
+        covered_qual_cats_final.update(it["qual_coverage"])
 
     missing_mandatory = [
         cat for cat in ("SERVICES", "ABOUT_COMPANY", "CONTACT")
         if discovered_category_counts.get(cat, 0) == 0
     ]
 
-    # Build 13-field coverage summary (clearly separating POTENTIAL vs VERIFIED/APPROVED)
+    # Build 13-field coverage summary distinguishing EXPLICIT_FACT / BODY_SUPPORTED_POTENTIAL / URL_TITLE_POTENTIAL / OPERATOR_APPROVED / MISSING
     field_coverage_matrix: Dict[str, Dict[str, Any]] = {}
     for f_name in RESEARCH_13_FIELDS:
-        supporting_urls = [it["url"] for it in selected_items if f_name in it["field_coverage"]]
+        explicit_urls = [it["url"] for it in selected_items if it["field_tiers"].get(f_name) == "EXPLICIT_FACT"]
+        body_pot_urls = [it["url"] for it in selected_items if it["field_tiers"].get(f_name) == "BODY_SUPPORTED_POTENTIAL"]
+        url_pot_urls = [it["url"] for it in selected_items if it["field_tiers"].get(f_name) == "URL_TITLE_POTENTIAL"]
+        supporting_urls = explicit_urls + body_pot_urls
         if f_name == "legal_identity" and legal_id_contradiction:
             f_status = "CONTRADICTORY_POTENTIAL"
         elif f_name in approved_set:
             f_status = "OPERATOR_APPROVED"
-        elif supporting_urls:
-            f_status = "POTENTIAL_EVIDENCE"
+        elif explicit_urls:
+            f_status = "EXPLICIT_FACT"
+        elif body_pot_urls:
+            f_status = "BODY_SUPPORTED_POTENTIAL"
+        elif url_pot_urls:
+            f_status = "URL_TITLE_POTENTIAL"
         else:
             f_status = "MISSING"
         field_coverage_matrix[f_name] = {
             "status": f_status,
-            "supporting_urls": supporting_urls,
+            "supporting_urls": supporting_urls or url_pot_urls,
+            "is_body_supported": f_status in ("EXPLICIT_FACT", "BODY_SUPPORTED_POTENTIAL", "OPERATOR_APPROVED", "CONTRADICTORY_POTENTIAL"),
             "is_verified": f_name in approved_set,
         }
 
     missing_evidence_fields = [
-        f for f, info in field_coverage_matrix.items() if info["status"] == "MISSING"
+        f for f, info in field_coverage_matrix.items() if not info["is_body_supported"]
     ]
 
-    # Deterministic selection plan fingerprint (for stale/incompatible plan detection)
+    # Build full inspector list for Operator Selection UI (All / Selected / Omitted + expandable text preview)
+    eligible_lookup_by_ev = {it["page"].evidence_id: it for it in eligible_items}
+    all_pages_inspector: List[Dict[str, Any]] = []
+    for p in snapshot.pages:
+        p_url = p.resolved_url or p.requested_url
+        it = eligible_lookup_by_ev.get(p.evidence_id)
+        if it is not None:
+            is_sel = p.evidence_id in selected_ev_id_set
+            b_len = len(it["body"])
+            all_pages_inspector.append({
+                "evidence_id": p.evidence_id,
+                "url": p_url,
+                "title": p.title or "Untitled",
+                "is_ai_eligible": True,
+                "is_selected": is_sel,
+                "is_recommended": p.evidence_id in recommended_ev_ids,
+                "quality_status": it["quality"]["quality_status"],
+                "category": it["classification"]["primary_category"],
+                "labels": it["classification"]["labels"],
+                "chars": b_len,
+                "est_tokens": max(1, b_len // 4),
+                "reason": ", ".join(it.get("contribution_reasons") or []) if is_sel else omitted_pages_reasons.get(p_url, "Omitted"),
+                "unique_evidence_retained": it["unique_evidence_retained"],
+                "text_preview": it["body"][:500],
+            })
+        else:
+            q_info = assess_page_evidence_quality(p) if p.retrieval_status == "FETCH_SUCCESS" else {"quality_status": p.retrieval_status}
+            all_pages_inspector.append({
+                "evidence_id": p.evidence_id,
+                "url": p_url,
+                "title": p.title or "Untitled",
+                "is_ai_eligible": False,
+                "is_selected": False,
+                "is_recommended": False,
+                "quality_status": q_info["quality_status"],
+                "category": (p.page_type or "OTHER").upper(),
+                "labels": [],
+                "chars": len((p.cleaned_text or "").strip()),
+                "est_tokens": 0,
+                "reason": omitted_pages_reasons.get(p_url, f"Ineligible ({q_info['quality_status']})"),
+                "unique_evidence_retained": [],
+                "text_preview": (p.cleaned_text or "").strip()[:300],
+            })
+
+    # Deterministic selection plan fingerprint (provider-independent, for stale/tampered detection)
     plan_payload = {
         "policy_version": SELECTION_POLICY_VERSION,
+        "selection_mode": selection_mode,
         "snapshot_id": getattr(snapshot, "snapshot_id", ""),
         "snapshot_checksum": getattr(snapshot, "content_checksum", ""),
         "knowledge_provenance": intel_ctx.provenance,
-        "selected": [(it["url"], it["content_hash"]) for it in selected_items],
+        "selected": [(it["page"].evidence_id, it["url"], it["content_hash"]) for it in selected_items],
     }
     plan_fingerprint = hashlib.sha256(
         str(sorted(plan_payload.items())).encode("utf-8")
@@ -733,12 +904,19 @@ def run_intelligent_page_selection(
 
     selection_metadata: Dict[str, Any] = {
         "selection_policy_version": SELECTION_POLICY_VERSION,
+        "selection_mode": selection_mode,
         "selection_plan_fingerprint": plan_fingerprint,
+        "validation_errors": validation_errors,
+        "is_valid_selection": len(validation_errors) == 0,
         "snapshot_id": getattr(snapshot, "snapshot_id", ""),
         "snapshot_checksum": getattr(snapshot, "content_checksum", ""),
         "knowledge_provenance": intel_ctx.provenance,
+        "selected_evidence_ids": selected_ev_ids_ordered,
+        "recommended_evidence_ids": sorted(recommended_ev_ids),
+        "content_fingerprints": {it["page"].evidence_id: it["content_hash"] for it in selected_items},
         "total_snapshot_pages": len(snapshot.pages),
         "valid_pages_count": len(deduped_items),
+        "eligible_pages_total": len(eligible_items),
         "selected_pages_count": len(selected_pages),
         "omitted_pages_count": len(omitted_pages_reasons),
         "selected_chars": current_chars,
@@ -754,15 +932,18 @@ def run_intelligent_page_selection(
             "needs_recovery_pages": needs_recovery_pages,
             "actual_body_chars": current_chars,
             "quality_counts": quality_counts,
-            "has_usable_content": len(selected_pages) > 0,
+            "has_usable_content": len(selected_pages) > 0 and len(validation_errors) == 0,
         },
         "field_coverage_matrix": field_coverage_matrix,
-        "covered_fields_count": sum(1 for v in field_coverage_matrix.values() if v["status"] != "MISSING"),
+        "covered_fields_count": sum(1 for v in field_coverage_matrix.values() if v["is_body_supported"]),
+        "url_title_only_fields_count": sum(1 for v in field_coverage_matrix.values() if v["status"] == "URL_TITLE_POTENTIAL"),
         "missing_evidence_fields": missing_evidence_fields,
-        "future_qualification_coverage": sorted(covered_qual_cats),
+        "future_qualification_coverage": sorted(covered_qual_cats_final),
         "duplicate_groups": duplicate_groups,
+        "all_pages_inspector": all_pages_inspector,
         "selected_pages_preview": [
             {
+                "evidence_id": it["page"].evidence_id,
                 "url": it["url"],
                 "title": it["page"].title or "Untitled",
                 "category": it["classification"]["primary_category"],
@@ -783,6 +964,49 @@ def run_intelligent_page_selection(
     }
 
     return selected_pages, omitted_pages_reasons, selection_metadata
+
+
+def validate_operator_selection_request(
+    snapshot: Any,
+    selected_evidence_ids: List[str],
+    *,
+    max_total_pages: int = 25,
+    max_total_chars: int = 160_000,
+) -> Tuple[bool, List[str]]:
+    """
+    Strictly validate an operator's manual page selection against the snapshot.
+    Blocks: unknown evidence IDs, external URLs, TITLE_ONLY/EMPTY_BODY/FETCH_FAILED
+    pages, and hard page/character ceilings.
+    """
+    errors: List[str] = []
+    pages_by_ev = {p.evidence_id: p for p in snapshot.pages}
+    seen: Set[str] = set()
+    total_chars = 0
+
+    for raw_id in selected_evidence_ids:
+        ev_id = str(raw_id or "").strip()
+        if not ev_id or ev_id in seen:
+            continue
+        seen.add(ev_id)
+        if ev_id.startswith(("http://", "https://")) or ev_id not in pages_by_ev:
+            errors.append(f"Invalid or external evidence identifier rejected: '{ev_id}'.")
+            continue
+        p = pages_by_ev[ev_id]
+        if p.retrieval_status != "FETCH_SUCCESS":
+            errors.append(f"Page '{ev_id}' cannot be selected: retrieval status is {p.retrieval_status}.")
+            continue
+        q = assess_page_evidence_quality(p)
+        if not q.get("is_ai_eligible"):
+            errors.append(f"Page '{ev_id}' cannot be selected: extraction quality is {q['quality_status']}.")
+            continue
+        total_chars += len((p.cleaned_text or "").strip())
+
+    if len(seen) > max_total_pages:
+        errors.append(f"Selected page count ({len(seen)}) exceeds hard limit of {max_total_pages} pages.")
+    if total_chars > max_total_chars:
+        errors.append(f"Selected content size ({total_chars} chars) exceeds hard limit of {max_total_chars} chars.")
+
+    return len(errors) == 0, errors
 
 
 def validate_selection_plan_freshness(

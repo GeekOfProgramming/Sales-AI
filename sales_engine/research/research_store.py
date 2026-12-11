@@ -412,6 +412,27 @@ class ResearchSnapshotStore:
 
                 CREATE INDEX IF NOT EXISTS idx_crawl_runs_candidate
                     ON crawl_continuation_runs (candidate_id, started_at DESC);
+
+                CREATE TABLE IF NOT EXISTS research_page_selections (
+                    selection_id TEXT PRIMARY KEY,
+                    candidate_id TEXT NOT NULL,
+                    snapshot_id TEXT NOT NULL,
+                    snapshot_checksum TEXT NOT NULL,
+                    selection_mode TEXT NOT NULL,
+                    selected_evidence_ids_json TEXT NOT NULL,
+                    excluded_evidence_ids_json TEXT NOT NULL,
+                    content_fingerprints_json TEXT NOT NULL,
+                    selection_policy_version TEXT NOT NULL,
+                    selection_plan_fingerprint TEXT NOT NULL,
+                    knowledge_provenance_json TEXT,
+                    operator_id TEXT NOT NULL,
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (snapshot_id) REFERENCES research_snapshots(snapshot_id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_page_selections_cand_snap
+                    ON research_page_selections (candidate_id, snapshot_id, is_active, created_at DESC);
             """)
             conn.commit()
 
@@ -1693,3 +1714,122 @@ class ResearchSnapshotStore:
                     reclaimed += 1
             conn.commit()
         return reclaimed
+
+    # ------------------------------------------------------------------
+    # PHASE-02C-02: Versioned Operator Page Selection Persistence
+    # ------------------------------------------------------------------
+
+    def save_page_selection(
+        self,
+        *,
+        candidate_id: str,
+        snapshot_id: str,
+        snapshot_checksum: str,
+        selection_mode: str,
+        selected_evidence_ids: List[str],
+        excluded_evidence_ids: List[str],
+        content_fingerprints: Dict[str, str],
+        selection_policy_version: str,
+        selection_plan_fingerprint: str,
+        knowledge_provenance: Optional[Dict[str, Any]],
+        operator_id: str,
+    ) -> str:
+        """Atomically persist a versioned operator page selection (never mutates on GET)."""
+        selection_id = f"psel_{uuid.uuid4().hex[:14]}"
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute(
+                """
+                UPDATE research_page_selections
+                SET is_active = 0
+                WHERE candidate_id = ? AND snapshot_id = ? AND is_active = 1;
+                """,
+                (candidate_id, snapshot_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO research_page_selections (
+                    selection_id, candidate_id, snapshot_id, snapshot_checksum,
+                    selection_mode, selected_evidence_ids_json, excluded_evidence_ids_json,
+                    content_fingerprints_json, selection_policy_version,
+                    selection_plan_fingerprint, knowledge_provenance_json,
+                    operator_id, is_active, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?);
+                """,
+                (
+                    selection_id,
+                    candidate_id,
+                    snapshot_id,
+                    snapshot_checksum,
+                    selection_mode,
+                    json.dumps(list(selected_evidence_ids), ensure_ascii=False),
+                    json.dumps(list(excluded_evidence_ids), ensure_ascii=False),
+                    json.dumps(dict(content_fingerprints), ensure_ascii=False),
+                    selection_policy_version,
+                    selection_plan_fingerprint,
+                    json.dumps(knowledge_provenance, ensure_ascii=False) if knowledge_provenance is not None else None,
+                    operator_id,
+                    now_iso,
+                ),
+            )
+            conn.commit()
+        return selection_id
+
+    def get_active_page_selection(
+        self,
+        candidate_id: str,
+        snapshot_id: str,
+        *,
+        expected_snapshot_checksum: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Read-only lookup of the active saved operator selection for (candidate_id, snapshot_id)."""
+        with self._get_connection() as conn:
+            tbl = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='research_page_selections';"
+            ).fetchone()
+            if not tbl:
+                return None
+            row = conn.execute(
+                """
+                SELECT * FROM research_page_selections
+                WHERE candidate_id = ? AND snapshot_id = ? AND is_active = 1
+                ORDER BY created_at DESC
+                LIMIT 1;
+                """,
+                (candidate_id, snapshot_id),
+            ).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["selected_evidence_ids"] = json.loads(d.get("selected_evidence_ids_json") or "[]")
+        d["excluded_evidence_ids"] = json.loads(d.get("excluded_evidence_ids_json") or "[]")
+        d["content_fingerprints"] = json.loads(d.get("content_fingerprints_json") or "{}")
+        d["knowledge_provenance"] = json.loads(d["knowledge_provenance_json"]) if d.get("knowledge_provenance_json") else None
+        is_stale = bool(expected_snapshot_checksum and d.get("snapshot_checksum") != expected_snapshot_checksum)
+        d["is_stale"] = is_stale
+        return d
+
+    def list_page_selections(self, candidate_id: str, snapshot_id: str) -> List[Dict[str, Any]]:
+        """Return historical saved selections for reversibility & audit."""
+        with self._get_connection() as conn:
+            tbl = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='research_page_selections';"
+            ).fetchone()
+            if not tbl:
+                return []
+            rows = conn.execute(
+                """
+                SELECT * FROM research_page_selections
+                WHERE candidate_id = ? AND snapshot_id = ?
+                ORDER BY created_at DESC;
+                """,
+                (candidate_id, snapshot_id),
+            ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["selected_evidence_ids"] = json.loads(d.get("selected_evidence_ids_json") or "[]")
+            d["excluded_evidence_ids"] = json.loads(d.get("excluded_evidence_ids_json") or "[]")
+            out.append(d)
+        return out

@@ -240,6 +240,9 @@
         <input type="hidden" name="snapshot_id" value="{{ snapshot.snapshot_id }}">
         <input type="hidden" name="auth_token" value="{{ analysis_auth_token }}">
         <input type="hidden" name="operator_confirmed" value="1">
+        {% if analysis_preflight and analysis_preflight.selection_metadata %}
+        <input type="hidden" name="selection_plan_fingerprint" value="{{ analysis_preflight.selection_metadata.selection_plan_fingerprint }}">
+        {% endif %}
         {% if active_replay_approval %}
         <input type="hidden" name="replay_approval_id" value="{{ active_replay_approval.approval_id }}">
         <input type="hidden" name="replay_approval_nonce" value="{{ active_replay_approval.nonce }}">
@@ -599,6 +602,9 @@
         <span style="font-weight: 700; color: var(--text-primary);">🧠 Evidence-Aware AI Selection:</span>
         <span class="badge" style="background-color: #0284c7; color: #fff;">{{ sm.selected_pages_count }} Selected for Gemini</span>
         <span class="badge" style="background-color: #64748b; color: #fff;">{{ sm.omitted_pages_count }} Omitted</span>
+        {% if sm.selection_mode %}
+        <span class="badge" style="background-color: {% if sm.selection_mode == 'MANUAL_OVERRIDE' %}#7c3aed{% else %}#334155{% endif %}; color: #fff;">Mode: {{ sm.selection_mode }}</span>
+        {% endif %}
         {% if sm.covered_fields_count is defined %}
         <span class="badge" style="background-color: #0f766e; color: #fff;" title="Predicted potential evidence coverage (not verified until operator approval)">Predicted 13-Field Coverage: {{ sm.covered_fields_count }}/13</span>
         {% endif %}
@@ -621,11 +627,78 @@
       {% endif %}
     </div>
 
-    <!-- Collapsible Inspection Drawer -->
+    <!-- Collapsible Inspection Drawer + Operator Page Selection Controls (PHASE-02C-02) -->
     <details style="margin-top: 0.6rem;">
       <summary style="cursor: pointer; color: var(--border-focus); font-weight: 600; user-select: none;">
-        🔍 Inspect AI Page Selection Breakdown ({{ sm.selected_pages_count }} selected, {{ sm.omitted_pages_count }} omitted) ▾
+        🔍 Inspect &amp; Edit AI Page Selection ({{ sm.selected_pages_count }} selected, {{ sm.omitted_pages_count }} omitted) ▾
       </summary>
+      {% if sm.all_pages_inspector and snapshot %}
+      <form method="POST" action="/sales/candidates/{{ candidate.candidate_id }}/research/selection" style="margin-top: 0.5rem; background-color: var(--bg-hover); padding: 0.75rem; border-radius: 4px; border: 1px solid var(--border-color);" id="formOperatorPageSelection">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="snapshot_id" value="{{ snapshot.snapshot_id }}">
+        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.5rem;">
+          <div style="display: flex; gap: 0.35rem; align-items: center;">
+            <button type="button" class="btn btn-secondary" style="font-size: 0.72rem; padding: 0.2rem 0.5rem;" onclick="filterSelectionRows('all')">All ({{ sm.all_pages_inspector|length }})</button>
+            <button type="button" class="btn btn-secondary" style="font-size: 0.72rem; padding: 0.2rem 0.5rem;" onclick="filterSelectionRows('selected')">Selected ({{ sm.selected_pages_count }})</button>
+            <button type="button" class="btn btn-secondary" style="font-size: 0.72rem; padding: 0.2rem 0.5rem;" onclick="filterSelectionRows('omitted')">Omitted ({{ sm.omitted_pages_count }})</button>
+          </div>
+          <div style="display: flex; gap: 0.4rem; align-items: center;">
+            <button type="submit" name="action" value="save" class="btn btn-primary" style="font-size: 0.74rem; padding: 0.25rem 0.65rem;">💾 Save Selection</button>
+            <button type="submit" name="action" value="restore" class="btn btn-secondary" style="font-size: 0.74rem; padding: 0.25rem 0.65rem;">↩️ Restore Recommended</button>
+            <button type="submit" name="action" value="clear" class="btn btn-secondary" style="font-size: 0.74rem; padding: 0.25rem 0.65rem;">🗑️ Clear Selection</button>
+          </div>
+        </div>
+        <div style="max-height: 260px; overflow-y: auto;">
+          <table class="table" style="font-size: 0.75rem; margin-bottom: 0;">
+            <thead>
+              <tr>
+                <th style="width: 30px;">Use</th>
+                <th>ID / Labels</th>
+                <th>URL / Preview / Reason</th>
+                <th>Chars / Est. Tok</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for row in sm.all_pages_inspector %}
+              <tr class="sel-inspector-row" data-sel-state="{{ 'selected' if row.is_selected else 'omitted' }}">
+                <td>
+                  {% if row.is_ai_eligible %}
+                  <input type="checkbox" name="selected_evidence_ids" value="{{ row.evidence_id }}" {% if row.is_selected %}checked{% endif %}>
+                  {% else %}
+                  <input type="checkbox" disabled title="Ineligible: {{ row.quality_status }}">
+                  {% endif %}
+                </td>
+                <td>
+                  <code>{{ row.evidence_id }}</code>
+                  {% if not row.is_ai_eligible %}<span class="badge" style="background-color: #b91c1c; color: #fff; font-size: 0.65rem;">{{ row.quality_status }}</span>{% endif %}
+                  {% if row.labels %}<div style="font-size: 0.67rem; color: #475569;">{{ row.labels|join(', ') }}</div>{% endif %}
+                </td>
+                <td style="word-break: break-all;">
+                  <code>{{ row.url }}</code><br>
+                  <span style="color: var(--text-secondary);">{{ row.reason }}</span>
+                  {% if row.text_preview %}
+                  <details style="margin-top: 0.2rem;">
+                    <summary style="cursor: pointer; font-size: 0.68rem; color: #0369a1;">Preview text</summary>
+                    <div style="font-size: 0.7rem; color: #334155; padding: 0.25rem; background: #fff; border: 1px solid #e2e8f0; border-radius: 3px; white-space: pre-wrap;">{{ row.text_preview }}</div>
+                  </details>
+                  {% endif %}
+                </td>
+                <td>{{ row.chars }} / ~{{ row.est_tokens }}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </form>
+      <script>
+        function filterSelectionRows(mode) {
+          document.querySelectorAll('.sel-inspector-row').forEach(function(tr) {
+            var st = tr.getAttribute('data-sel-state');
+            tr.style.display = (mode === 'all' || mode === st) ? '' : 'none';
+          });
+        }
+      </script>
+      {% endif %}
       <div style="margin-top: 0.5rem; display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; background-color: var(--bg-hover); padding: 0.75rem; border-radius: 4px; border: 1px solid var(--border-color);">
         <!-- Column 1: Selected Pages -->
         <div>
