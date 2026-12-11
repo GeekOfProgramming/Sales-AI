@@ -117,10 +117,25 @@
 
 ---
 
-## 7. `PHASE-02B-01` — Intelligent Crawler Foundation & Extraction Quality (Next Mission)
+## 7. `PHASE-02B-01` — Intelligent Crawler Foundation & Extraction Quality (Completed)
 
-1. Separate HTTP `FETCH_SUCCESS` from extraction quality (`EMPTY_BODY` / `TITLE_ONLY` — Studio Alzati).
-2. Prevent false duplicate `content_sha256` discards on failed/title-only extraction.
-3. Fix Tecnoengineering Continue Crawl unhandled exception (`diag_17e70dd4c6`) & durable frontier (`28` remaining URLs).
-4. Add verified canonical domain migration (B-HIVE `b-hive.fr` -> `b-hive.group`) preserving SSRF/robots.
-5. Bounded JS-rendering fallback & multilingual crawler relevance wiring.
+### 7.1 Synthetic Studio Alzati-Style Reproduction (Before vs After)
+> **Scope Note:** Real website `studioalzati.it` (`snap_90aea3f7e0564fe3`, `cyc_ad615ae7b508`) had `compressed_raw_html=None`, so no live crawl or JS-rendering assumption is made for the original site. The table below records the deterministic **synthetic Studio Alzati-style fixture** (8 HTTP 200 pages with empty `<body>` and title-only HTML: 5 sharing identical `<title>` + 3 distinct `<title>`s):
+
+| Metric | Before (`v2.0`) | After (`PHASE-02B-01` / `v2.1`) |
+| :--- | :--- | :--- |
+| HTTP retrieval status | 8 `FETCH_SUCCESS` | 8 `FETCH_SUCCESS` (preserved) |
+| Extraction quality status | None (treated as valid text) | 8 `TITLE_ONLY` (`is_ai_eligible=False`, `needs_recovery=True`) |
+| False exact-duplicate discards | **5** (title hash collisions) | **0** (non-eligible pages never hash-deduplicated as duplicates) |
+| AI-eligible pages / chunks | **3** pages (`88` body chars / `483` serialized chars) | **0** pages / **0** chunks (`has_usable_content=False`) |
+| Gemini dispatch / budget impact | Dispatched to Gemini (wasted spend) | **Blocked pre-dispatch** (0 Gemini calls, 0 budget cycles, 0 reservations, 0 consumed nonces) |
+
+### 7.2 Retained Unresolved Discovery Findings (`PHASE-02A-06` -> `PHASE-02F` Acceptance Requirements)
+1. **5x5 intent starvation:** Default 5-query budget starves `project_partner` / `bim_outsourcing` / `strategic_alliance` intents unless budget/allocation is updated in `PHASE-02F`.
+2. **Multilingual scoring imbalance:** Non-English (DE/FR/NL/IT) profiles score lower than English equivalents on identical capabilities due to remaining English-weighted signals; retain as `PHASE-02F` acceptance item.
+3. **Negative vs insufficient evidence wording:** Ensure reason strings explicitly separate hard negative exclusions from insufficient evidence in `PHASE-02F`.
+
+### 7.3 Next Missions (Crawler & Discovery Roadmap)
+- **`PHASE-02B-02` (Next):** Fix Tecnoengineering Continue Crawl unhandled exception (`snap_660d44eecbde4f08` / `diag_17e70dd4c6`) & durable resumable frontier (`28` remaining URLs).
+- **`PHASE-02B-03`:** Verified canonical domain migration (B-HIVE `b-hive.fr` -> `b-hive.group`) preserving SSRF/robots.
+- **`PHASE-02B-04`:** Bounded JS-rendering fallback for `RENDERING_SUSPECTED` pages & multilingual crawler relevance wiring.

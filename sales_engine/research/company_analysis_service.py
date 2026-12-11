@@ -395,25 +395,53 @@ def select_pages_for_analysis(
         (selected_pages, omitted_pages_reasons, selection_summary_metadata)
     """
     from sales_engine.research.page_classifier import PageCategory, classify_page
+    from sales_engine.research.content_extraction import assess_page_evidence_quality
 
     omitted_pages_reasons: Dict[str, str] = {}
     seen_content_hashes: Set[str] = set()
     category_grouped: Dict[str, List[Any]] = {cat.value: [] for cat in PageCategory}
 
-    # Step 1: Filter invalid, empty, or duplicate pages from snapshot
+    pages_retrieved = 0
+    title_only_or_failed_pages = 0
+    valid_duplicate_pages = 0
+    needs_recovery_pages = 0
+    quality_counts: Dict[str, int] = {}
+
+    # Step 1: Filter invalid, non-eligible, empty, or valid-duplicate pages from snapshot
     valid_pages: List[Any] = []
     for p in snapshot.pages:
         target_url = p.requested_url or p.resolved_url
         if p.retrieval_status != "FETCH_SUCCESS":
             omitted_pages_reasons[target_url] = f"Retrieval status was {p.retrieval_status}"
             continue
-        body = (p.cleaned_text or "").strip()
-        if not body:
-            omitted_pages_reasons[target_url] = "Page cleaned text content is empty"
+
+        pages_retrieved += 1
+        q = assess_page_evidence_quality(p)
+        q_status = q["quality_status"]
+        quality_counts[q_status] = quality_counts.get(q_status, 0) + 1
+        if q.get("needs_recovery"):
+            needs_recovery_pages += 1
+
+        if not q.get("is_ai_eligible"):
+            title_only_or_failed_pages += 1
+            reason_detail = (q.get("decision_reasons") or ["Insufficient usable body content"])[0]
+            omitted_pages_reasons[target_url] = f"Extraction quality {q_status}: {reason_detail}"
             continue
 
-        c_hash = p.content_sha256 or hashlib.sha256(body.encode("utf-8")).hexdigest()
+        body = (p.cleaned_text or "").strip()
+        if not body:
+            title_only_or_failed_pages += 1
+            omitted_pages_reasons[target_url] = "Extraction quality EMPTY_BODY: Page cleaned text content is empty"
+            continue
+
+        c_hash = (
+            q.get("body_content_sha256")
+            or getattr(p, "body_content_sha256", None)
+            or p.content_sha256
+            or hashlib.sha256(body.encode("utf-8")).hexdigest()
+        )
         if c_hash in seen_content_hashes:
+            valid_duplicate_pages += 1
             omitted_pages_reasons[target_url] = "Exact duplicate page content"
             continue
         seen_content_hashes.add(c_hash)
@@ -551,6 +579,17 @@ def select_pages_for_analysis(
         "discovered_category_counts": discovered_category_counts,
         "selected_category_counts": selected_category_counts,
         "missing_mandatory_categories": missing_mandatory,
+        "extraction_quality_summary": {
+            "pages_retrieved": pages_retrieved,
+            "usable_content_pages": len(valid_pages),
+            "selected_usable_pages": len(selected_pages),
+            "title_only_or_failed_pages": title_only_or_failed_pages,
+            "valid_duplicate_pages": valid_duplicate_pages,
+            "needs_recovery_pages": needs_recovery_pages,
+            "actual_body_chars": current_chars,
+            "quality_counts": quality_counts,
+            "has_usable_content": len(selected_pages) > 0,
+        },
         "selected_pages_preview": [
             {
                 "url": p.resolved_url or p.requested_url,
@@ -587,22 +626,35 @@ def partition_snapshot_into_chunks(
     if use_page_selection:
         eligible_pages, omitted_pages_reasons, _ = select_pages_for_analysis(snapshot)
     else:
+        from sales_engine.research.content_extraction import assess_page_evidence_quality
+
         eligible_pages: List[Any] = []
         omitted_pages_reasons: Dict[str, str] = {}
         seen_content_hashes: Set[str] = set()
 
         for p in snapshot.pages:
+            target_url = p.requested_url or p.resolved_url
             if p.retrieval_status != "FETCH_SUCCESS":
-                omitted_pages_reasons[p.requested_url or p.resolved_url] = f"Retrieval status was {p.retrieval_status}"
+                omitted_pages_reasons[target_url] = f"Retrieval status was {p.retrieval_status}"
+                continue
+            q = assess_page_evidence_quality(p)
+            if not q.get("is_ai_eligible"):
+                reason_detail = (q.get("decision_reasons") or ["Insufficient usable body content"])[0]
+                omitted_pages_reasons[target_url] = f"Extraction quality {q['quality_status']}: {reason_detail}"
                 continue
             body = (p.cleaned_text or "").strip()
             if not body:
-                omitted_pages_reasons[p.resolved_url] = "Page cleaned text content is empty"
+                omitted_pages_reasons[target_url] = "Extraction quality EMPTY_BODY: Page cleaned text content is empty"
                 continue
 
-            c_hash = p.content_sha256 or hashlib.sha256(body.encode("utf-8")).hexdigest()
+            c_hash = (
+                q.get("body_content_sha256")
+                or getattr(p, "body_content_sha256", None)
+                or p.content_sha256
+                or hashlib.sha256(body.encode("utf-8")).hexdigest()
+            )
             if c_hash in seen_content_hashes:
-                omitted_pages_reasons[p.resolved_url] = "Exact duplicate page content"
+                omitted_pages_reasons[target_url] = "Exact duplicate page content"
                 continue
             seen_content_hashes.add(c_hash)
             eligible_pages.append(p)
@@ -995,6 +1047,38 @@ def execute_company_analysis(
         store.save_analysis_record(rec)
         return rec
 
+    # 1B. Content Extraction Quality & AI Eligibility Gate (PHASE-02B-01)
+    # Fail closed BEFORE creating/consuming budget cycles, auth nonces, reservations,
+    # or dispatching provider calls when no meaningful eligible body content exists.
+    chunks, eligible_pages, omitted_reasons = partition_snapshot_into_chunks(snapshot, chunk_size_chars=chunk_size_chars)
+    if not chunks:
+        _, _, sel_meta = select_pages_for_analysis(snapshot)
+        eq_sum = sel_meta.get("extraction_quality_summary", {})
+        rec = CompanyAnalysisRecord(
+            analysis_id=analysis_id,
+            candidate_id=candidate_id,
+            snapshot_id=snapshot.snapshot_id,
+            provider=pid,
+            model=effective_model,
+            created_at=now_iso,
+            status="FAILED",
+            proposed_fields={},
+            diagnostic_info=(
+                f"Insufficient usable content for AI analysis: "
+                f"retrieved={eq_sum.get('pages_retrieved', 0)}, "
+                f"usable={eq_sum.get('usable_content_pages', 0)}, "
+                f"title_only_or_failed={eq_sum.get('title_only_or_failed_pages', 0)}, "
+                f"needs_recovery={eq_sum.get('needs_recovery_pages', 0)}. "
+                f"Zero budget reservations or provider calls were made."
+            ),
+            analyzed_pages_count=0,
+            chunks_count=0,
+            omitted_pages_count=len(omitted_reasons),
+            omitted_pages_reasons=omitted_reasons,
+        )
+        store.save_analysis_record(rec)
+        return rec
+
     # 2. Durable Research Budget Cycle & Server-side Operator Authorization Check
     budget_store = store.get_budget_store()
     cycle = budget_store.get_or_create_active_cycle(candidate_id, operator_id=operator_id)
@@ -1081,27 +1165,7 @@ def execute_company_analysis(
             store.save_analysis_record(rec)
             return rec
 
-    # 4. Multi-pass Chunking: Partition all eligible pages (P0-B)
-    chunks, eligible_pages, omitted_reasons = partition_snapshot_into_chunks(snapshot, chunk_size_chars=chunk_size_chars)
-
-    if not chunks:
-        rec = CompanyAnalysisRecord(
-            analysis_id=analysis_id,
-            candidate_id=candidate_id,
-            snapshot_id=snapshot.snapshot_id,
-            provider=pid,
-            model=effective_model,
-            created_at=now_iso,
-            status="FAILED",
-            proposed_fields={},
-            diagnostic_info="No eligible pages with readable text found in snapshot.",
-            analyzed_pages_count=0,
-            chunks_count=0,
-            omitted_pages_count=len(snapshot.pages),
-            omitted_pages_reasons=omitted_reasons,
-        )
-        store.save_analysis_record(rec)
-        return rec
+    # 4. Multi-pass Chunking: chunks already partitioned and verified non-empty in Step 1B
 
     system_prompt = (
         "You are an expert, meticulous engineering CRM research analyst for pyBIM. "
@@ -1903,6 +1967,11 @@ def estimate_analysis_preflight(
     planned_chunks_count = len(chunks)
     capped_chunks_count = min(planned_chunks_count, 5)  # MAX_ALLOWED_CHUNKS = 5
     will_omit_chunks = planned_chunks_count > capped_chunks_count
+    actual_body_chars = int(selection_meta.get("selected_chars", 0))
+    eq_summary = dict(selection_meta.get("extraction_quality_summary") or {})
+    eq_summary["serialized_prompt_chars"] = total_chars
+    eq_summary["actual_body_chars"] = actual_body_chars
+    selection_meta["extraction_quality_summary"] = eq_summary
 
     return {
         "provider": pid,
@@ -1914,6 +1983,10 @@ def estimate_analysis_preflight(
         "will_omit_chunks": will_omit_chunks,
         "omitted_chunks_count": max(0, planned_chunks_count - capped_chunks_count),
         "total_context_chars": total_chars,
+        "actual_body_chars": actual_body_chars,
+        "serialized_prompt_chars": total_chars,
+        "has_usable_content": len(eligible_pages) > 0,
+        "extraction_quality_summary": eq_summary,
         "estimated_input_tokens": estimated_input_tokens,
         "estimated_output_tokens": estimated_output_tokens,
         "estimated_cost_usd": estimated_cost,

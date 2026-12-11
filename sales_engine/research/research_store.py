@@ -48,6 +48,10 @@ class PageEvidence:
     forms: List[Dict[str, Any]] = field(default_factory=list)
     structured_data: List[Dict[str, Any]] = field(default_factory=list)
     error_message: Optional[str] = None
+    extraction_quality_status: Optional[str] = None
+    extraction_quality_json: Optional[Dict[str, Any]] = None
+    body_content_sha256: Optional[str] = None
+    raw_response_sha256: Optional[str] = None
 
 
 @dataclass
@@ -223,6 +227,10 @@ class ResearchSnapshotStore:
                     forms_json TEXT,
                     structured_data_json TEXT,
                     error_message TEXT,
+                    extraction_quality_status TEXT,
+                    extraction_quality_json TEXT,
+                    body_content_sha256 TEXT,
+                    raw_response_sha256 TEXT,
                     FOREIGN KEY (snapshot_id) REFERENCES research_snapshots(snapshot_id) ON DELETE CASCADE,
                     UNIQUE(snapshot_id, evidence_id)
                 );
@@ -334,6 +342,17 @@ class ResearchSnapshotStore:
                 conn.execute("ALTER TABLE company_analysis_records ADD COLUMN provider_calls_count INTEGER DEFAULT 0;")
             if "omitted_pages_reasons_json" not in cols_analysis:
                 conn.execute("ALTER TABLE company_analysis_records ADD COLUMN omitted_pages_reasons_json TEXT;")
+
+            # Additive idempotent migration for page_evidences extraction quality metadata (PHASE-02B-01)
+            cols_pages = {r[1] for r in conn.execute("PRAGMA table_info(page_evidences);").fetchall()}
+            if "extraction_quality_status" not in cols_pages:
+                conn.execute("ALTER TABLE page_evidences ADD COLUMN extraction_quality_status TEXT;")
+            if "extraction_quality_json" not in cols_pages:
+                conn.execute("ALTER TABLE page_evidences ADD COLUMN extraction_quality_json TEXT;")
+            if "body_content_sha256" not in cols_pages:
+                conn.execute("ALTER TABLE page_evidences ADD COLUMN body_content_sha256 TEXT;")
+            if "raw_response_sha256" not in cols_pages:
+                conn.execute("ALTER TABLE page_evidences ADD COLUMN raw_response_sha256 TEXT;")
             conn.commit()
 
             # Execute transactional migration for analysis_chunk_checkpoints schema & constraints
@@ -555,8 +574,10 @@ class ResearchSnapshotStore:
                         requested_url, resolved_url, page_type, http_status,
                         retrieval_status, retrieved_at, title, meta_description,
                         content_sha256, cleaned_text, compressed_raw_html,
-                        links_json, forms_json, structured_data_json, error_message
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                        links_json, forms_json, structured_data_json, error_message,
+                        extraction_quality_status, extraction_quality_json,
+                        body_content_sha256, raw_response_sha256
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """,
                     (
                         page_id,
@@ -578,6 +599,10 @@ class ResearchSnapshotStore:
                         json.dumps(p.forms, ensure_ascii=False),
                         json.dumps(p.structured_data, ensure_ascii=False),
                         p.error_message,
+                        p.extraction_quality_status,
+                        json.dumps(p.extraction_quality_json, ensure_ascii=False) if p.extraction_quality_json is not None else None,
+                        p.body_content_sha256,
+                        p.raw_response_sha256,
                     ),
                 )
             conn.commit()
@@ -1189,6 +1214,14 @@ class ResearchSnapshotStore:
                 except Exception:
                     pass
 
+            pr_keys = set(pr.keys())
+            eq_json_val = None
+            if "extraction_quality_json" in pr_keys and pr["extraction_quality_json"]:
+                try:
+                    eq_json_val = json.loads(pr["extraction_quality_json"])
+                except Exception:
+                    eq_json_val = None
+
             pages.append(
                 PageEvidence(
                     snapshot_id=sid,
@@ -1208,6 +1241,10 @@ class ResearchSnapshotStore:
                     forms=forms_list,
                     structured_data=structured_list,
                     error_message=pr["error_message"],
+                    extraction_quality_status=pr["extraction_quality_status"] if "extraction_quality_status" in pr_keys else None,
+                    extraction_quality_json=eq_json_val,
+                    body_content_sha256=pr["body_content_sha256"] if "body_content_sha256" in pr_keys else None,
+                    raw_response_sha256=pr["raw_response_sha256"] if "raw_response_sha256" in pr_keys else None,
                 )
             )
 

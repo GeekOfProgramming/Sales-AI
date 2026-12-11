@@ -231,7 +231,8 @@
       {% set is_budget_blocked = (budget_view and budget_view.budget_exhaustion_reason) %}
       {% set is_uncertain_blocked = (budget_view and budget_view.uncertain_replay_state and budget_view.uncertain_replay_state.blocked and not active_replay_approval) %}
       {% set is_cooldown_blocked = (budget_view and budget_view.cooldown_active) %}
-      {% set analyze_blocked = is_budget_blocked or is_uncertain_blocked or is_cooldown_blocked %}
+      {% set is_no_usable_content = (analysis_preflight is not none and analysis_preflight.has_usable_content is defined and not analysis_preflight.has_usable_content) %}
+      {% set analyze_blocked = is_budget_blocked or is_uncertain_blocked or is_cooldown_blocked or is_no_usable_content %}
       <form method="POST" action="/sales/candidates/{{ candidate.candidate_id }}/analyze" style="display: inline-block;" id="formAnalyzeLLM" onsubmit="return confirm('Confirm Authorized Paid LLM Analysis?\n\nProvider: {{ analysis_preflight.provider|default("gemini")|upper }}\nModel: {{ analysis_preflight.model|default("gemini-3.5-flash-lite") }}\nSnapshot: {{ snapshot.snapshot_id }}\nEligible Pages: {{ analysis_preflight.eligible_pages_count|default(snapshot.pages_succeeded) }}\nChunks: {{ analysis_preflight.chunks_count|default(1) }}\nEstimated Tokens: ~{{ analysis_preflight.estimated_input_tokens|default(0) }} in / {{ analysis_preflight.estimated_output_tokens|default(1200) }} out\nHypothetical Commercial-Rate Estimate: ~${{ analysis_preflight.estimated_cost_usd|default(0.0) }} (API billing tier: Not verified)\n{% if budget_view %}Active Budget Tier: {{ budget_view.budget_level }} (${{ "%.3f"|format(budget_view.authorized_cap_usd) }} ceiling | Available: ${{ "%.6f"|format(budget_view.available_budget_usd) }} | Next Attempt Est: ~${{ "%.6f"|format(budget_view.estimated_next_attempt_usd) }})\n{% endif %}{% if active_replay_approval %}\nBOUND UNCERTAIN REPLAY APPROVAL: {{ active_replay_approval.approval_id }} (Attempt: {{ active_replay_approval.uncertain_reservation_id }}).\n{% elif chunk_stats and chunk_stats.uncertain > 0 %}\nNOTICE: {{ chunk_stats.uncertain }} chunk(s) previously timed out. Retrying an uncertain chunk may cause duplicate provider processing or billing.\n{% endif %}\nServer Authorization Token verified.');">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <input type="hidden" name="provider" value="gemini">
@@ -253,6 +254,8 @@
           ⛔ Blocked: Uncertain Replay Approval Required
           {% elif is_cooldown_blocked %}
           ⏳ Blocked: Gemini Cooldown Active
+          {% elif is_no_usable_content %}
+          ⛔ Blocked: No Usable Content Extracted
           {% endif %}
         </button>
         {% elif chunk_stats and chunk_stats.can_resume %}
@@ -282,7 +285,7 @@
     <div>
       Provider: <strong>Google Gemini (gemini-3.5-flash-lite)</strong> | Mode: <strong>Fail-Closed / No Silent Fallback</strong>
       {% if analysis_preflight %}
-      | AI Selection: <strong>{{ analysis_preflight.eligible_pages_count }} of {{ snapshot.pages_succeeded if snapshot else '?' }} pages (~{{ analysis_preflight.total_context_chars }} chars)</strong>
+      | AI Selection: <strong>{{ analysis_preflight.eligible_pages_count }} of {{ snapshot.pages_succeeded if snapshot else '?' }} pages ({{ analysis_preflight.actual_body_chars|default(analysis_preflight.total_context_chars) }} body chars / {{ analysis_preflight.serialized_prompt_chars|default(analysis_preflight.total_context_chars) }} prompt chars)</strong>
       | Preflight Estimate: <strong>~{{ analysis_preflight.estimated_input_tokens }} in / {{ analysis_preflight.estimated_output_tokens }} out (~${{ analysis_preflight.estimated_cost_usd }})</strong> | Tier: <strong>Not verified</strong>
       {% if analysis_preflight.will_omit_chunks %}
       | <span class="badge" style="background-color: #b45309; color: #fff;">Notice: 5-call ceiling active; {{ analysis_preflight.omitted_chunks_count }} chunks omitted</span>
@@ -494,8 +497,25 @@
 
   {% if analysis_preflight and analysis_preflight.selection_metadata %}
   {% set sm = analysis_preflight.selection_metadata %}
-  <!-- AI Page Selection Compact Summary & Collapsible Inspection -->
+  {% set eq = sm.extraction_quality_summary if sm.extraction_quality_summary is defined else None %}
+  <!-- AI Page Selection & Extraction Quality Summary -->
   <div style="margin-top: 0.75rem; padding-top: 0.75rem; border-top: 1px dashed var(--border-color); font-size: 0.82rem;">
+    {% if eq %}
+    <div style="display: flex; align-items: center; flex-wrap: wrap; gap: 0.45rem; margin-bottom: 0.5rem;">
+      <span style="font-weight: 700; color: var(--text-primary);">📄 Extraction Quality:</span>
+      <span class="badge" style="background-color: #334155; color: #fff;">Retrieved: {{ eq.pages_retrieved }}</span>
+      <span class="badge" style="background-color: {% if eq.usable_content_pages > 0 %}#15803d{% else %}#b91c1c{% endif %}; color: #fff;">Usable Content: {{ eq.usable_content_pages }}</span>
+      <span class="badge" style="background-color: {% if eq.title_only_or_failed_pages > 0 %}#b45309{% else %}#64748b{% endif %}; color: #fff;">Title-Only / Failed: {{ eq.title_only_or_failed_pages }}</span>
+      <span class="badge" style="background-color: #64748b; color: #fff;">Valid Duplicates: {{ eq.valid_duplicate_pages }}</span>
+      <span class="badge" style="background-color: {% if eq.needs_recovery_pages > 0 %}#d97706{% else %}#64748b{% endif %}; color: #fff;">Needs Recovery: {{ eq.needs_recovery_pages }}</span>
+      <span class="badge" style="background-color: #f1f5f9; color: #334155; border: 1px solid #cbd5e1;">Body: {{ eq.actual_body_chars }} chars &bull; Prompt: {{ eq.serialized_prompt_chars|default(0) }} chars</span>
+    </div>
+    {% if not eq.has_usable_content %}
+    <div style="margin-bottom: 0.6rem; padding: 0.55rem 0.75rem; border-radius: 4px; background-color: #fef2f2; border: 1px solid #fca5a5; color: #991b1b;">
+      <strong>⚠️ Insufficient Usable Content:</strong> HTTP retrieval succeeded for {{ eq.pages_retrieved }} page(s), but 0 pages contain usable body text ({{ eq.title_only_or_failed_pages }} title-only/empty/boilerplate/failed, {{ eq.needs_recovery_pages }} needing recovery). Paid AI analysis is blocked to prevent wasted spend; inspect omitted reasons below or recover content before retrying.
+    </div>
+    {% endif %}
+    {% endif %}
     <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem;">
       <div style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
         <span style="font-weight: 700; color: var(--text-primary);">🧠 Evidence-Aware AI Selection:</span>

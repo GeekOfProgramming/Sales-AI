@@ -51,6 +51,10 @@ from sales_engine.research.page_classifier import (
     PageClassification,
     classify_page,
 )
+from sales_engine.research.content_extraction import (
+    ExtractionQualityStatus,
+    extract_html_content_with_quality,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -462,9 +466,21 @@ class WebsiteCrawlerV2:
                 raw_bytes_len = len(fetch_res.raw_html.encode("utf-8")) if fetch_res.raw_html else 0
                 total_bytes += raw_bytes_len
 
-                # Record page evidence
+                # Record page evidence with separated body/raw/quality identity (PHASE-02B-01)
                 ev_id = f"EV_{len(page_evidences) + 1:02d}"
-                c_hash = hashlib.sha256((fetch_res.text_content or "").encode("utf-8")).hexdigest()
+                eq_status = getattr(fetch_res, "extraction_quality_status", None)
+                eq_json = getattr(fetch_res, "extraction_quality_json", None)
+                body_sha = getattr(fetch_res, "body_content_sha256", None)
+                raw_sha = getattr(fetch_res, "raw_response_sha256", None)
+                if body_sha:
+                    c_hash = body_sha
+                elif eq_status and eq_status != ExtractionQualityStatus.CONTENT_VALID.value:
+                    # Non-eligible pages must never collide as exact duplicates across distinct URLs
+                    c_hash = hashlib.sha256(
+                        f"non_eligible:{eq_status}:{cur_url}:{raw_sha or ''}".encode("utf-8")
+                    ).hexdigest()
+                else:
+                    c_hash = hashlib.sha256((fetch_res.text_content or "").encode("utf-8")).hexdigest()
                 pe = PageEvidence(
                     snapshot_id="",
                     evidence_id=ev_id,
@@ -483,6 +499,10 @@ class WebsiteCrawlerV2:
                     forms=fetch_res.forms,
                     structured_data=fetch_res.structured_data,
                     error_message=fetch_res.error_message,
+                    extraction_quality_status=eq_status,
+                    extraction_quality_json=eq_json,
+                    body_content_sha256=body_sha,
+                    raw_response_sha256=raw_sha,
                 )
                 page_evidences.append(pe)
 
@@ -702,65 +722,28 @@ class WebsiteCrawlerV2:
                 res.raw_html = html_text
                 res.http_status = getattr(resp, "status", 200)
 
-                soup = BeautifulSoup(html_text, "html.parser")
+                report = extract_html_content_with_quality(
+                    html_text,
+                    url=res.url,
+                    http_status=res.http_status,
+                )
+                res.structured_data.extend(report.structured_data)
+                res.forms.extend(report.forms)
+                res.links.extend(report.links)
+                res.title = report.title
+                res.meta_description = report.meta_description
+                res.text_content = report.extracted_body_text
+                res.extraction_quality_status = report.quality_status.value
+                res.extraction_quality_json = report.to_metadata_dict()
+                res.body_content_sha256 = report.body_content_sha256
+                res.raw_response_sha256 = report.raw_response_sha256
 
-                # Extract JSON-LD
-                for s in soup.find_all("script", type="application/ld+json"):
-                    if s.string:
-                        try:
-                            parsed_json = json.loads(s.string)
-                            if isinstance(parsed_json, list):
-                                res.structured_data.extend(parsed_json)
-                            elif isinstance(parsed_json, dict):
-                                res.structured_data.append(parsed_json)
-                        except Exception:
-                            pass
-
-                # Extract forms
-                for f in soup.find_all("form"):
-                    action = f.get("action", "")
-                    method = f.get("method", "GET").upper()
-                    fields_list = [
-                        inp.get("name")
-                        for inp in f.find_all(["input", "textarea", "select"])
-                        if inp.get("name")
-                    ]
-                    res.forms.append({"action": action, "method": method, "fields": fields_list})
-
-                # Extract anchor links
-                for a in soup.find_all("a", href=True):
-                    href = a["href"].strip()
-                    link_text = re.sub(r"\s+", " ", a.get_text()).strip()
-                    if href and not href.startswith("javascript:"):
-                        res.links.append({"text": link_text, "href": href})
-
-                # Clean DOM: decompose non-content tags
-                for tag in soup(["script", "style", "noscript", "svg", "header", "footer", "nav"]):
-                    # Note: keep header/footer in soup for link extraction if done earlier, but clean non-content
-                    pass
-                for tag in soup(["script", "style", "noscript", "svg"]):
-                    tag.decompose()
-
-                if soup.title and soup.title.string:
-                    res.title = re.sub(r"\s+", " ", soup.title.string).strip()
-
-                meta_desc = soup.find("meta", attrs={"name": re.compile(r"description", re.I)})
-                if meta_desc and meta_desc.get("content"):
-                    res.meta_description = re.sub(r"\s+", " ", meta_desc["content"]).strip()
-
-                # Preserve element boundaries by using separator=" " and normalize whitespace
-                raw_text = soup.get_text(separator=" ", strip=True)
-                res.text_content = re.sub(r"[ \t]+", " ", raw_text).strip()
-
-                # Extract headings for classification
-                headings = [h.get_text(strip=True) for h in soup.find_all(["h1", "h2", "h3"])]
-
-                # Re-classify with full DOM context (title, headings, text)
+                # Re-classify with full DOM context (title, headings, body text)
                 refined_class = classify_page(
                     url=res.url,
                     title=res.title,
                     cleaned_text=res.text_content,
-                    headings=headings,
+                    headings=report.headings,
                 )
                 res.page_type = refined_class.category.value
 
