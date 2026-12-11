@@ -109,16 +109,18 @@
 
 ---
 
-## 6. `PHASE-02A-06` — Discovery Strategy Benchmark Contract (Prepared, Not Yet Executed)
+## 6. `PHASE-02A-06` — Discovery Strategy Benchmark (Executed on Synthetic/Documented Fixtures)
 
-Deterministic offline benchmark contract evaluating `DiscoveryStrategyProfile` + `build_strategy_query_plan` + `score_candidate_strategically` + `VocabularyConsumerAdapter` across 10 mandatory cohorts:
-1. Multilingual discovery (`IT`, `EN`, `DE`, `FR`, `NL` + regional `de-AT`/`de-CH`/`nl-BE`).
-2. Large and small engineering firms (e.g., VINCI/Fauché vs. Lylian Ollivier/Studio Alzati).
-3. Hybrid engineering/software entities (preserving non-exclusion of engineering + software).
-4. Relevant engineering companies without explicit BIM keywords.
-5. Suppliers and manufacturers (`org.manufacturer_supplier`).
-6. Ambiguous commercial relationships (`potential_customer` vs `technical_partner` vs `potential_competitor`).
-7. Duplicate multilingual websites.
-8. Evidence-poor candidates (`Insufficient Evidence` distinct from `Low observed relevance`).
-9. Search query efficiency (deduplication, intent diversity, max 20 budget).
-10. Strategic scoring quality (40/30/20/5/5/0 weights, zero double-counting, commercial approval separation).
+- **Report:** [PHASE_02A_06_DISCOVERY_BENCHMARK.md](file:///C:/Sales-AI-Dev/SalesAI/docs/PHASE_02A_06_DISCOVERY_BENCHMARK.md) (`sales_engine/discovery_v2/strategy_benchmark.py`, `v1.0.0`, `24` fixtures).
+- **Measured Un-Tuned Results:** `TP=16, FP=0, TN=4, FN=0, NA=4` (`Precision=1.0, Recall=1.0` at `>=40`), `EN=90 / DE=82 / NL=82`, `DEDUP_DELTA=0`, `20/20` 5-language queries (`9` deduplicated, no `-software`).
+- **Observed Quality Limitations:** (1) Multi-market `5x5` query plan exhausts `20`-query cap on first 2 intent groups; (2) IT/EN-heavy legacy scorer keywords give lower scores to `DE`/`NL` firms (`bm_03=46`); (3) `score=0` negative-evidence fixtures (`bm_11`, `bm_15`) share the `"Insufficient observed evidence"` reason string.
+
+---
+
+## 7. `PHASE-02B-01` — Intelligent Crawler Foundation & Extraction Quality (Next Mission)
+
+1. Separate HTTP `FETCH_SUCCESS` from extraction quality (`EMPTY_BODY` / `TITLE_ONLY` — Studio Alzati).
+2. Prevent false duplicate `content_sha256` discards on failed/title-only extraction.
+3. Fix Tecnoengineering Continue Crawl unhandled exception (`diag_17e70dd4c6`) & durable frontier (`28` remaining URLs).
+4. Add verified canonical domain migration (B-HIVE `b-hive.fr` -> `b-hive.group`) preserving SSRF/robots.
+5. Bounded JS-rendering fallback & multilingual crawler relevance wiring.
