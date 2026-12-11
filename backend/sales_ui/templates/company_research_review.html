@@ -598,7 +598,13 @@
       <div style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
         <span style="font-weight: 700; color: var(--text-primary);">🧠 Evidence-Aware AI Selection:</span>
         <span class="badge" style="background-color: #0284c7; color: #fff;">{{ sm.selected_pages_count }} Selected for Gemini</span>
-        <span class="badge" style="background-color: #64748b; color: #fff;">{{ sm.omitted_pages_count }} Omitted (Noise / Budget Caps)</span>
+        <span class="badge" style="background-color: #64748b; color: #fff;">{{ sm.omitted_pages_count }} Omitted</span>
+        {% if sm.covered_fields_count is defined %}
+        <span class="badge" style="background-color: #0f766e; color: #fff;" title="Predicted potential evidence coverage (not verified until operator approval)">Predicted 13-Field Coverage: {{ sm.covered_fields_count }}/13</span>
+        {% endif %}
+        {% if sm.duplicate_groups %}
+        <span class="badge" style="background-color: #475569; color: #fff;">Duplicate Groups: {{ sm.duplicate_groups|length }}</span>
+        {% endif %}
         {% if sm.selected_category_counts %}
           {% for cat, cnt in sm.selected_category_counts.items() %}
             <span class="badge" style="background-color: #f1f5f9; color: #334155; border: 1px solid #cbd5e1;">{{ cat }}: {{ cnt }}</span>
@@ -636,10 +642,21 @@
               <tbody>
                 {% for sp in sm.selected_pages_preview %}
                 <tr>
-                  <td style="padding: 0.25rem 0.5rem;"><span class="badge" style="font-size: 0.7rem; background-color: #e0f2fe; color: #0369a1;">{{ sp.category }}</span></td>
+                  <td style="padding: 0.25rem 0.5rem;">
+                    <span class="badge" style="font-size: 0.7rem; background-color: #e0f2fe; color: #0369a1;">{{ sp.category }}</span>
+                    {% if sp.labels %}
+                      <div style="margin-top: 0.2rem; font-size: 0.68rem; color: #475569;">{{ sp.labels|join(', ') }}</div>
+                    {% endif %}
+                  </td>
                   <td style="padding: 0.25rem 0.5rem; word-break: break-all;">
                     <code>{{ sp.url }}</code><br>
                     <span style="color: var(--text-secondary);">{{ sp.title }}</span>
+                    {% if sp.contribution_reasons %}
+                    <div style="font-size: 0.68rem; color: #0f766e;">+ {{ sp.contribution_reasons|join(' · ') }}</div>
+                    {% endif %}
+                    {% if sp.unique_evidence_retained %}
+                    <div style="font-size: 0.68rem; color: #b45309;">Retained unique facts: {{ sp.unique_evidence_retained|join(', ') }}</div>
+                    {% endif %}
                   </td>
                   <td style="padding: 0.25rem 0.5rem;">{{ sp.chars }}</td>
                 </tr>

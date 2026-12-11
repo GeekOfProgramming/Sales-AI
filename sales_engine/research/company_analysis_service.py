@@ -380,251 +380,52 @@ def select_pages_for_analysis(
     max_projects: int = 3,
     max_total_chars: int = 160_000,
     max_total_pages: int = 25,
+    knowledge_session: Optional[Any] = None,
+    approved_fields: Optional[Dict[str, Any]] = None,
+    overrides: Optional[Any] = None,
 ) -> Tuple[List[Any], Dict[str, str], Dict[str, Any]]:
     """
-    Evidence-Aware AI Page Selection Algorithm.
-    Separates the crawling budget from the AI analysis budget.
-
-    Priorities:
-    - P1: Home, All unique SERVICES (including subpages), All ABOUT_COMPANY, All CONTACT.
-    - P2: All BIM_CAPABILITIES.
-    - P3: At most `max_projects` representative PROJECT pages (skipping index/catalogs if detail exists).
-    - P4: TEAM, CAREERS, LEGAL, OTHER up to remaining character / page ceiling.
-
-    Returns:
-        (selected_pages, omitted_pages_reasons, selection_summary_metadata)
+    PHASE-02C-01: Evidence-Aware Intelligent AI Page Selection Algorithm.
+    Delegates to run_intelligent_page_selection() for multi-label IT/EN/DE/FR/NL
+    classification, safe exact & near-duplicate detection with unique-fact
+    preservation, 13-field evidence coverage, and minimum-sufficient selection.
+    Preserves all 02B-01 extraction quality gates and Commit 69 cost parity.
     """
-    from sales_engine.research.page_classifier import PageCategory, classify_page
-    from sales_engine.research.content_extraction import assess_page_evidence_quality
+    from sales_engine.research.intelligent_page_selector import run_intelligent_page_selection
 
-    omitted_pages_reasons: Dict[str, str] = {}
-    seen_content_hashes: Set[str] = set()
-    category_grouped: Dict[str, List[Any]] = {cat.value: [] for cat in PageCategory}
-
-    pages_retrieved = 0
-    title_only_or_failed_pages = 0
-    valid_duplicate_pages = 0
-    needs_recovery_pages = 0
-    quality_counts: Dict[str, int] = {}
-
-    # Step 1: Filter invalid, non-eligible, empty, or valid-duplicate pages from snapshot
-    valid_pages: List[Any] = []
-    for p in snapshot.pages:
-        target_url = p.requested_url or p.resolved_url
-        if p.retrieval_status != "FETCH_SUCCESS":
-            omitted_pages_reasons[target_url] = f"Retrieval status was {p.retrieval_status}"
-            continue
-
-        pages_retrieved += 1
-        q = assess_page_evidence_quality(p)
-        q_status = q["quality_status"]
-        quality_counts[q_status] = quality_counts.get(q_status, 0) + 1
-        if q.get("needs_recovery"):
-            needs_recovery_pages += 1
-
-        if not q.get("is_ai_eligible"):
-            title_only_or_failed_pages += 1
-            reason_detail = (q.get("decision_reasons") or ["Insufficient usable body content"])[0]
-            omitted_pages_reasons[target_url] = f"Extraction quality {q_status}: {reason_detail}"
-            continue
-
-        body = (p.cleaned_text or "").strip()
-        if not body:
-            title_only_or_failed_pages += 1
-            omitted_pages_reasons[target_url] = "Extraction quality EMPTY_BODY: Page cleaned text content is empty"
-            continue
-
-        c_hash = (
-            q.get("body_content_sha256")
-            or getattr(p, "body_content_sha256", None)
-            or p.content_sha256
-            or hashlib.sha256(body.encode("utf-8")).hexdigest()
-        )
-        if c_hash in seen_content_hashes:
-            valid_duplicate_pages += 1
-            omitted_pages_reasons[target_url] = "Exact duplicate page content"
-            continue
-        seen_content_hashes.add(c_hash)
-        valid_pages.append(p)
-
-    # Step 2: Categorize each page using PageClassifier
-    for p in valid_pages:
-        pt = (p.page_type or "").upper()
-        # If page_type is not already a valid PageCategory, re-classify
-        if pt not in [c.value for c in PageCategory]:
-            cls = classify_page(
-                url=p.resolved_url or p.requested_url,
-                title=p.title,
-                cleaned_text=p.cleaned_text,
-            )
-            cat_name = cls.category.value
-            p.page_type = cat_name
-        else:
-            cat_name = pt
-
-        if cat_name in category_grouped:
-            category_grouped[cat_name].append(p)
-        else:
-            category_grouped[PageCategory.OTHER.value].append(p)
-
-    # Record discovered category counts
-    discovered_category_counts = {k: len(v) for k, v in category_grouped.items()}
-
-    # Step 3: Prioritized Selection
-    selected_pages: List[Any] = []
-    current_chars = 0
-
-    def try_add_page(page: Any) -> bool:
-        nonlocal current_chars
-        p_len = len(page.cleaned_text or "")
-        if len(selected_pages) >= max_total_pages:
-            omitted_pages_reasons[page.resolved_url or page.requested_url] = (
-                f"Exceeded max AI page selection limit ({max_total_pages} pages)"
-            )
-            return False
-        if current_chars + p_len > max_total_chars and selected_pages:
-            omitted_pages_reasons[page.resolved_url or page.requested_url] = (
-                f"Exceeded AI context character ceiling ({max_total_chars} chars)"
-            )
-            return False
-        selected_pages.append(page)
-        current_chars += p_len
-        return True
-
-    # Section 2 Requirement: Minimum Evidence Coverage for Mandatory Categories.
-    # Under tight character budgets, guarantee at least 1 core page each for ABOUT_COMPANY,
-    # SERVICES, and CONTACT when available, so voluminous Services subpages cannot crowd out
-    # About or Contact.
-    about_pool = category_grouped[PageCategory.ABOUT_COMPANY.value]
-    services_pool = category_grouped[PageCategory.SERVICES.value]
-    contact_pool = category_grouped[PageCategory.CONTACT.value]
-
-    # Step 3A: Add primary anchor page for each mandatory category first
-    if about_pool:
-        try_add_page(about_pool[0])
-    if services_pool:
-        try_add_page(services_pool[0])
-    if contact_pool:
-        try_add_page(contact_pool[0])
-
-    # Step 3B: Fill remaining P1 pages (all unique Services subpages, additional About & Contact)
-    for p in about_pool[1:]:
-        try_add_page(p)
-
-    for p in services_pool[1:]:
-        try_add_page(p)
-
-    for p in contact_pool[1:]:
-        try_add_page(p)
-
-    # P2: BIM_CAPABILITIES
-    for p in category_grouped[PageCategory.BIM_CAPABILITIES.value]:
-        try_add_page(p)
-
-    # P3: PROJECTS (Cap at max_projects)
-    project_pages = category_grouped[PageCategory.PROJECTS.value]
-    # Distinguish index/catalogs from project details: paths with more slashes/slugs are detail pages
-    detail_projects = []
-    index_projects = []
-    for prj in project_pages:
-        path = (prj.resolved_url or "").strip("/").split("/")
-        if len(path) > 3 or (len(path) == 3 and path[-1] not in ("projects", "progetti", "portfolio")):
-            detail_projects.append(prj)
-        else:
-            index_projects.append(prj)
-
-    # Prefer detail projects first
-    ordered_projects = detail_projects + index_projects
-    accepted_projects = 0
-    for prj in ordered_projects:
-        if accepted_projects < max_projects:
-            if try_add_page(prj):
-                accepted_projects += 1
-        else:
-            omitted_pages_reasons[prj.resolved_url or prj.requested_url] = (
-                f"Project portfolio cap enforced ({max_projects} representative projects max)"
-            )
-
-    # P4: TEAM, CAREERS, LEGAL, OTHER (if budget permits)
-    p4_pool = (
-        category_grouped[PageCategory.TEAM.value]
-        + category_grouped[PageCategory.CAREERS.value]
-        + category_grouped[PageCategory.LEGAL.value]
-        + category_grouped[PageCategory.OTHER.value]
+    return run_intelligent_page_selection(
+        snapshot,
+        max_total_chars=max_total_chars,
+        max_total_pages=max_total_pages,
+        knowledge_session=knowledge_session,
+        approved_fields=approved_fields,
+        overrides=overrides,
     )
-    for p in p4_pool:
-        try_add_page(p)
-
-    # Category breakdown of selected pages
-    selected_category_counts: Dict[str, int] = {}
-    for p in selected_pages:
-        pt = (p.page_type or "OTHER").upper()
-        selected_category_counts[pt] = selected_category_counts.get(pt, 0) + 1
-
-    # Check for missing high-value categories
-    missing_mandatory = []
-    if discovered_category_counts.get(PageCategory.SERVICES.value, 0) == 0:
-        missing_mandatory.append("SERVICES")
-    if discovered_category_counts.get(PageCategory.ABOUT_COMPANY.value, 0) == 0:
-        missing_mandatory.append("ABOUT_COMPANY")
-    if discovered_category_counts.get(PageCategory.CONTACT.value, 0) == 0:
-        missing_mandatory.append("CONTACT")
-
-    selection_metadata = {
-        "total_snapshot_pages": len(snapshot.pages),
-        "valid_pages_count": len(valid_pages),
-        "selected_pages_count": len(selected_pages),
-        "omitted_pages_count": len(omitted_pages_reasons),
-        "selected_chars": current_chars,
-        "discovered_category_counts": discovered_category_counts,
-        "selected_category_counts": selected_category_counts,
-        "missing_mandatory_categories": missing_mandatory,
-        "extraction_quality_summary": {
-            "pages_retrieved": pages_retrieved,
-            "usable_content_pages": len(valid_pages),
-            "selected_usable_pages": len(selected_pages),
-            "title_only_or_failed_pages": title_only_or_failed_pages,
-            "valid_duplicate_pages": valid_duplicate_pages,
-            "needs_recovery_pages": needs_recovery_pages,
-            "actual_body_chars": current_chars,
-            "quality_counts": quality_counts,
-            "has_usable_content": len(selected_pages) > 0,
-        },
-        "selected_pages_preview": [
-            {
-                "url": p.resolved_url or p.requested_url,
-                "title": p.title or "Untitled",
-                "category": (p.page_type or "OTHER").upper(),
-                "chars": len(p.cleaned_text or ""),
-            }
-            for p in selected_pages
-        ],
-        "omitted_pages_preview": [
-            {
-                "url": url,
-                "reason": reason,
-            }
-            for url, reason in omitted_pages_reasons.items()
-        ],
-    }
-
-    return selected_pages, omitted_pages_reasons, selection_metadata
 
 
 def partition_snapshot_into_chunks(
     snapshot: ResearchSnapshot,
     chunk_size_chars: int = 40_000,
     use_page_selection: bool = True,
+    knowledge_session: Optional[Any] = None,
+    approved_fields: Optional[Dict[str, Any]] = None,
+    overrides: Optional[Any] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Any], Dict[str, str]]:
     """
     Partitions pages of a snapshot into bounded chunks.
-    When use_page_selection=True (default), applies the Evidence-Aware AI Page Selection
-    Algorithm to filter noise, cap project catalogs, and prioritize Services/BIM/About/Contact.
+    When use_page_selection=True (default), applies the Evidence-Aware Intelligent AI Page Selection
+    Algorithm to filter noise, deduplicate redundant pages, maximize 13-field evidence coverage,
+    and guarantee exact preview/execution parity under equivalent frozen inputs.
     Returns:
       (chunks, eligible_pages, omitted_pages_reasons)
     """
     if use_page_selection:
-        eligible_pages, omitted_pages_reasons, _ = select_pages_for_analysis(snapshot)
+        eligible_pages, omitted_pages_reasons, _ = select_pages_for_analysis(
+            snapshot,
+            knowledge_session=knowledge_session,
+            approved_fields=approved_fields,
+            overrides=overrides,
+        )
     else:
         from sales_engine.research.content_extraction import assess_page_evidence_quality
 
@@ -1050,7 +851,11 @@ def execute_company_analysis(
     # 1B. Content Extraction Quality & AI Eligibility Gate (PHASE-02B-01)
     # Fail closed BEFORE creating/consuming budget cycles, auth nonces, reservations,
     # or dispatching provider calls when no meaningful eligible body content exists.
-    chunks, eligible_pages, omitted_reasons = partition_snapshot_into_chunks(snapshot, chunk_size_chars=chunk_size_chars)
+    chunks, eligible_pages, omitted_reasons = partition_snapshot_into_chunks(
+        snapshot,
+        chunk_size_chars=chunk_size_chars,
+        knowledge_session=knowledge_session,
+    )
     if not chunks:
         _, _, sel_meta = select_pages_for_analysis(snapshot)
         eq_sum = sel_meta.get("extraction_quality_summary", {})
@@ -1935,18 +1740,32 @@ def estimate_analysis_preflight(
     provider_id: str = "gemini",
     model: Optional[str] = None,
     chunk_size_chars: int = 40_000,
+    knowledge_session: Optional[Any] = None,
+    approved_fields: Optional[Dict[str, Any]] = None,
+    overrides: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
-    P1-B: Calculates official pre-inference token and cost estimates based on
-    all eligible snapshot pages and model-specific pricing configuration.
-    Includes Evidence-Aware AI Page Selection breakdown and category inventory.
+    P1-B / PHASE-02C-01: Calculates official pre-inference token and cost estimates
+    using the exact Commit 69 estimator and intelligent page selection plan.
     """
     pid = (provider_id or "gemini").lower()
     target_model = model or (DEFAULT_GEMINI_MODEL if pid == "gemini" else "default")
     pricing = get_model_pricing(pid, target_model)
 
-    selected_pages, omitted, selection_meta = select_pages_for_analysis(snapshot)
-    chunks, eligible_pages, _ = partition_snapshot_into_chunks(snapshot, chunk_size_chars=chunk_size_chars, use_page_selection=True)
+    selected_pages, omitted, selection_meta = select_pages_for_analysis(
+        snapshot,
+        knowledge_session=knowledge_session,
+        approved_fields=approved_fields,
+        overrides=overrides,
+    )
+    chunks, eligible_pages, _ = partition_snapshot_into_chunks(
+        snapshot,
+        chunk_size_chars=chunk_size_chars,
+        use_page_selection=True,
+        knowledge_session=knowledge_session,
+        approved_fields=approved_fields,
+        overrides=overrides,
+    )
     total_chars = sum(len(c["text"]) for c in chunks)
 
     # Conservative token estimation aligned with actual payload & reservations

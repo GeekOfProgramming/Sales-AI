@@ -161,7 +161,25 @@
     - *Proget Impianti-style:* Repeated geographic service slugs (`/servizi-milano`..`/servizi-brescia`) are demoted once >=3 exist so `/progetti`, `/certificazioni`, and `/lavora-con-noi` are not starved.
     - *B-HIVE-style:* Approved canonical domain scope and destination `robots.txt`/SSRF rules preserved.
   - **Retained Governance Acceptance Items (from `02B-03`):** Alias-aware DNC/suppression, duplicate Discovery prevention, prior outreach history matching, and commercial restrictions across historical and approved aliases remain tracked as explicit Phase 2 acceptance requirements.
-- **`PHASE-02C-01` (Next — Intelligent Page Selection & Field-Level Evidence Coverage):** Semantic/multilingual deduplication, multi-label classification, minimum sufficient evidence, pyBIM relevance, field coverage, operator page inclusion/exclusion, transparent discard reasons, and budget-aware page selection. Can proceed safely with browser rendering disabled.
+- **`PHASE-02C-01` (Completed — Intelligent Page Selection, Content Deduplication & Field-Level Evidence Coverage):**
+  - **Implemented Selection Algorithm (`sales_engine/research/intelligent_page_selector.py`, wired into `company_analysis_service.py`):** Multi-label IT/EN/DE/FR/NL classification grounded in body evidence (`VocabularyConsumerAdapter`, 55 concepts, 62 services), deterministic exact + near-duplicate detection (4-word Jaccard + geo-template rule with multilingual safety and unique-fact preservation), 13-field + 7 future `02D-02` qualification coverage matrix (separating `POTENTIAL_EVIDENCE` from `OPERATOR_APPROVED`), greedy minimum-sufficient selection, and deterministic `selection_plan_fingerprint` freshness validation with exact preview/execution parity (Commit 69 cost estimator preserved).
+  - **Synthetic Six-Company Benchmark Results (Controlled Synthetic Fixtures — Not Claimed as Live Improvement):**
+    - *Proget Impianti-style (20 geo-service pages + projects + certifications + careers + contact + about):* Legacy rigid selector filled `25/25` slots (including redundant geo-service templates) -> `02C-01` collapses redundant geo-templates (retaining any with unique facts), cuts selected pages and input tokens substantially, and ensures `PROJECTS`, `CERTIFICATIONS`, `CAREERS`, `CONTACT`, and `ABOUT_COMPANY` are all covered.
+    - *GE-Group-style:* BIM/MEP/mechanical/electrical service pages beat generic news; generic news demoted/omitted once core coverage is met.
+    - *Tecnoengineering-style:* Clients/references & legal ID facts selected while privacy-heavy GDPR boilerplate is demoted.
+    - *EI BIM Project-style:* Avoids all-`SERVICES` selection when identity/contact evidence exists.
+    - *Lylian Ollivier-style:* French multi-label (`ABOUT_COMPANY`, `SERVICES`, `PROJECTS`, `CONTACT`) classified accurately across languages.
+    - *Studio Alzati-style:* 02B-01 gate retained — title-only pages remain ineligible (`0` selected, `0` paid calls).
+  - **Retained Unresolved Phase 2 Items (Carry-Forward):**
+    1. Discovery query-budget imbalance (`5x5` intent starvation -> `02F`).
+    2. Multilingual Discovery scoring imbalance -> `02F`.
+    3. Negative vs insufficient evidence wording -> `02F`.
+    4. Alias-aware DNC/suppression, duplicate Discovery prevention, and prior outreach history matching across domain aliases.
+    5. Process-local crawl concurrency lock limits (single-process local server).
+    6. Embedded multi-part public suffix list limitations.
+    7. Local browser rendering disabled pending OS/proxy connection-time DNS-pinning guard.
+    8. Historical uncertain financial exposure and replay restrictions (`02R-02E` / Commit 69).
+- **`PHASE-02C-02` (Next — Operator Page Selection Controls & Selector Acceptance):** Manual include/exclude controls, explainable page ranking, reversible selection overrides (`SelectionOverrideContract`), preview token/cost recalculation, selection versioning, safe handling of invalid content, and authenticated functional UI QA — followed by **`PHASE-02M-02`** (Unified Six-Provider Gateway).
 
 ---
 
