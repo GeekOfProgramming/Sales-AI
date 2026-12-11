@@ -144,8 +144,12 @@
     4. *Redundant/unsafe snapshot replacement* on 0-new-page continuations.
   - **Synthetic Tecnoengineering-Style Results:** 18/19 retrieved + 1 HTTP 404 + 28 remaining frontier URLs -> `+20` continuation succeeds cleanly (`38` total retrieved, `8` remaining, child snapshot preserves `parent_snapshot_id`, 404 stays `TERMINAL_FAILURE` and is not auto-retried, second `+20` exhausts remaining `8` URLs cleanly into `frontier_exhausted`).
   - **Remaining Limitations:** Execution lock (`acquire_crawl_lock`) is process-local (appropriate for single-process local Sales-AI; multi-process deployment would require distributed locking); stale SQLite `RUNNING` runs are reclaimed after timeout on restart.
-- **`PHASE-02B-03` (Next):** Canonical Domain Resolution & Verified Website Migration (B-HIVE `cand:domain:b-hive.fr` -> `b-hive.group`, cross-domain scope rejection, 0 retrieved pages; preserve company identity, restrictions, aliases, and research history).
-- **`PHASE-02B-04`:** Bounded JS-rendering fallback for `RENDERING_SUSPECTED` pages & multilingual crawler relevance wiring.
+- **`PHASE-02B-03` (Completed — Canonical Domain Resolution & Verified Website Migration):**
+  - **Synthetic B-HIVE-Style Reproduction (`synth-bhive.fr` -> `synth-bhive.group`, mocked DNS & HTTP; no live crawl claimed):**
+    - *Before:* Cross-domain redirect blocked with generic 0-page error and no structured review workflow; naive suffix matching risked deceptive host acceptance; exclusions did not check approved aliases.
+    - *After:* Cross-domain redirect (`HTTP 301`) is safely blocked without fetching the destination and automatically recorded as a `PROPOSED` migration (`DomainMigrationStore`). Weak evidence (name/address/branding alone) or contradictions are rejected; target-domain collisions enter `COLLISION_PENDING` without silent merge. After explicit authenticated operator approval with strong legal/VAT corroboration, `synth-bhive.fr` is preserved as `HISTORICAL_ALIAS`, `synth-bhive.group` becomes `ACTIVE_CANONICAL`, stable `candidate_id` / `official_website` / snapshots / checkpoints / cumulative budget cycles / alias-aware exclusions remain intact, and a subsequent crawl runs cleanly against `synth-bhive.group` with independent `robots.txt` and SSRF enforcement.
+  - **Remaining Limitations:** Multi-part public suffix coverage uses an embedded deterministic list (no live PSL download); any future target-side verification fetch remains explicitly separate and operator-authorized.
+- **`PHASE-02B-04` (Next):** Bounded JS-rendering fallback for `RENDERING_SUSPECTED` pages (Studio Alzati recovery interface), multilingual URL prioritization, knowledge-based page relevance, and meaningful content recovery.
 
 ---
 

@@ -172,15 +172,17 @@ class ExcludedCompaniesStore:
         candidate_id: Optional[str] = None,
         company_domain: Optional[str] = None,
         company_name: Optional[str] = None,
+        domain_aliases: Optional[List[str]] = None,
     ) -> bool:
         """
-        Fast lookup: returns True if an ACTIVE exclusion exists for this candidate, domain, or name.
+        Fast lookup: returns True if an ACTIVE exclusion exists for this candidate, domain, alias, or name.
         Safe against public shared hosting domains.
         """
         record = self.get_active_exclusion(
             candidate_id=candidate_id,
             company_domain=company_domain,
             company_name=company_name,
+            domain_aliases=domain_aliases,
         )
         return record is not None
 
@@ -189,13 +191,23 @@ class ExcludedCompaniesStore:
         candidate_id: Optional[str] = None,
         company_domain: Optional[str] = None,
         company_name: Optional[str] = None,
+        domain_aliases: Optional[List[str]] = None,
     ) -> Optional[ExcludedCompanyRecord]:
         """
-        Resolves the ACTIVE exclusion record matching candidate_id, canonical_domain, or company_name.
+        Resolves the ACTIVE exclusion record matching candidate_id, canonical_domain,
+        any historical/approved domain alias, or company_name.
         """
         clean_cid = candidate_id.strip() if candidate_id else None
         clean_dom = company_domain.strip().lower() if company_domain else None
         clean_name = company_name.strip().lower() if company_name else None
+        all_domains: List[str] = []
+        if clean_dom:
+            all_domains.append(clean_dom)
+        for al in (domain_aliases or []):
+            if al and str(al).strip():
+                al_clean = str(al).strip().lower()
+                if al_clean not in all_domains:
+                    all_domains.append(al_clean)
 
         with self._get_connection() as conn:
             # 1. Match by candidate_id
@@ -207,14 +219,15 @@ class ExcludedCompaniesStore:
                 if row:
                     return self._row_to_record(row)
 
-            # 2. Match by canonical domain (safe only if not shared hosting)
-            if clean_dom and self._is_safe_domain(clean_dom):
-                row = conn.execute(
-                    "SELECT * FROM excluded_companies WHERE canonical_domain = ? AND exclusion_status = 'ACTIVE' LIMIT 1",
-                    (clean_dom,),
-                ).fetchone()
-                if row:
-                    return self._row_to_record(row)
+            # 2. Match by canonical domain or any approved/historical alias (safe only if not shared hosting)
+            for dom in all_domains:
+                if dom and self._is_safe_domain(dom):
+                    row = conn.execute(
+                        "SELECT * FROM excluded_companies WHERE canonical_domain = ? AND exclusion_status = 'ACTIVE' LIMIT 1",
+                        (dom,),
+                    ).fetchone()
+                    if row:
+                        return self._row_to_record(row)
 
             # 3. Match by exact normalized company name
             if clean_name:

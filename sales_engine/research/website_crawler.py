@@ -68,6 +68,11 @@ from sales_engine.research.crawl_frontier import (
     release_crawl_lock,
     sanitize_diagnostic_message,
 )
+from sales_engine.research.domain_migration import (
+    classify_redirect_relationship,
+    is_authorized_crawl_host,
+    strip_www_prefix,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -115,28 +120,40 @@ DISALLOWED_EXTENSIONS = (
 class SafeDomainRedirectHandler(SafeRedirectHandler):
     """
     Enhanced redirect handler that enforces:
-    1. Base SafeRedirectHandler SSRF and IP safety checks.
-    2. Strict authorized domain / subdomain boundary enforcement.
+    1. Base SafeRedirectHandler SSRF, loop, port, credential, and IP safety checks.
+    2. Strict registrable-domain + authorized host boundary enforcement (no naive suffix matching).
+    3. Records valid public cross-domain redirects for operator review without auto-expanding scope.
     """
     def __init__(self, authorized_domain: str, max_redirects: int = 3):
         super().__init__(max_redirects=max_redirects)
-        self.authorized_domain = canonicalize_domain(authorized_domain)
+        self.authorized_domain = strip_www_prefix(authorized_domain) or canonicalize_domain(authorized_domain)
+        self.observed_cross_domain_redirect: Optional[Dict[str, Any]] = None
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         orig_url = req.get_full_url()
         resolved_url = urllib.parse.urljoin(orig_url, newurl)
 
-        # 1. Enforce domain boundary first (before external DNS network lookups)
-        parsed = urllib.parse.urlsplit(resolved_url)
-        host = (parsed.hostname or "").lower()
-        if host != self.authorized_domain and not host.endswith("." + self.authorized_domain):
+        # 1. Check relationship using safe registrable-domain comparison
+        rel = classify_redirect_relationship(orig_url, resolved_url, self.authorized_domain, validate_network=False)
+        if rel["classification"] == "SECURITY_BLOCKED":
+            raise SSRFValidationError(f"Unsafe redirect blocked: {rel['reason']}")
+
+        if rel["classification"] == "CROSS_DOMAIN":
+            # Revalidate network/SSRF safety before even recording as a migration candidate;
+            # security-blocked destinations (private IP, metadata, etc.) NEVER become proposals!
+            validate_public_url(resolved_url)
+            self.observed_cross_domain_redirect = {
+                "source_url": orig_url,
+                "target_url": resolved_url,
+                "target_domain": strip_www_prefix(resolved_url),
+                "http_status": int(code) if code else None,
+            }
             raise SSRFValidationError(
                 f"Cross-domain redirect blocked: '{resolved_url}' leaves authorized scope '{self.authorized_domain}'."
             )
 
-        # 2. Enforce SSRF validation (scheme, private IP literals, DNS checks)
+        # 2. Same authorized domain: enforce full SSRF + redirect loop + hop validation
         validate_public_url(resolved_url)
-
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -208,6 +225,7 @@ class CrawlSummary:
     terminal_failures_count: int = 0
     incomplete_extraction_count: int = 0
     legacy_limitation_note: Optional[str] = None
+    observed_migration_proposal: Optional[Dict[str, Any]] = None
 
 
 def normalize_url(url: str, base_domain: str) -> Optional[str]:
@@ -233,9 +251,9 @@ def normalize_url(url: str, base_domain: str) -> Optional[str]:
         return None
 
     host = (parsed.hostname or "").lower()
-    clean_base = canonicalize_domain(base_domain)
-    # Check domain match: host == clean_base or host ends with '.' + clean_base
-    if host != clean_base and not host.endswith("." + clean_base):
+    clean_base = strip_www_prefix(base_domain) or canonicalize_domain(base_domain)
+    # Safe registrable-domain + authorized host boundary check (no naive suffix matching)
+    if not is_authorized_crawl_host(host, clean_base):
         return None
 
     path = parsed.path or "/"
@@ -318,10 +336,12 @@ class WebsiteCrawlerV2:
         snapshot_store: Optional[ResearchSnapshotStore] = None,
         budget: Optional[CrawlBudget] = None,
         browser_adapter: Optional[Any] = None,
+        domain_migration_store: Optional[Any] = None,
     ):
         self.snapshot_store = snapshot_store or ResearchSnapshotStore()
         self.budget = budget or CrawlBudget()
         self.browser_adapter = browser_adapter
+        self.domain_migration_store = domain_migration_store
 
     def crawl_website(
         self,
@@ -339,7 +359,12 @@ class WebsiteCrawlerV2:
         Zero LLM calls during crawling.
         """
         clock = clock_fn or time.time
-        clean_domain = canonicalize_domain(canonical_domain)
+        resolved_auth_domain = (
+            self.domain_migration_store.get_authorized_crawl_domain(candidate_id, canonical_domain)
+            if self.domain_migration_store is not None
+            else None
+        )
+        clean_domain = resolved_auth_domain or canonicalize_domain(canonical_domain)
         self._last_knowledge_provenance = (
             knowledge_context.provenance.model_dump()
             if hasattr(knowledge_context, "provenance")
@@ -800,6 +825,7 @@ class WebsiteCrawlerV2:
         pages_failed = 0
         total_bytes = 0
         attempted_this_run: Set[str] = set()
+        observed_migration_proposal: Optional[Dict[str, Any]] = None
 
         while newly_succeeded < self.budget.max_pages and pages_attempted < max_http_attempts:
             now_ts = clock()
@@ -838,6 +864,28 @@ class WebsiteCrawlerV2:
                 entry.updated_at = entry.last_attempt_at
                 if has_durable_frontier:
                     self.snapshot_store.upsert_frontier_entries([entry], allow_state_overwrite=True)
+
+                # Capture valid public cross-domain redirect as a PROPOSED migration (zero auto-fetch!)
+                obs_redir = getattr(fetch_res, "observed_cross_domain_redirect", None)
+                if obs_redir and obs_redir.get("target_url"):
+                    if self.domain_migration_store is not None:
+                        recorded = self.domain_migration_store.record_observed_cross_domain_redirect(
+                            candidate_id=candidate_id,
+                            source_domain=clean_domain,
+                            target_url=obs_redir["target_url"],
+                            http_status=obs_redir.get("http_status"),
+                        )
+                        if recorded:
+                            observed_migration_proposal = recorded
+                    elif observed_migration_proposal is None:
+                        observed_migration_proposal = {
+                            "candidate_id": candidate_id,
+                            "source_domain": clean_domain,
+                            "target_domain": obs_redir.get("target_domain"),
+                            "observed_redirect_url": obs_redir.get("target_url"),
+                            "http_status": obs_redir.get("http_status"),
+                            "status": "PROPOSED",
+                        }
                 continue
 
             if effective_delay > 0:
@@ -943,6 +991,28 @@ class WebsiteCrawlerV2:
 
                 if has_durable_frontier:
                     self.snapshot_store.upsert_frontier_entries([entry], allow_state_overwrite=True)
+
+                # Capture valid public cross-domain redirect as a PROPOSED migration (zero auto-fetch!)
+                obs_redir = getattr(fetch_res, "observed_cross_domain_redirect", None)
+                if obs_redir and obs_redir.get("target_url"):
+                    if self.domain_migration_store is not None:
+                        recorded = self.domain_migration_store.record_observed_cross_domain_redirect(
+                            candidate_id=candidate_id,
+                            source_domain=clean_domain,
+                            target_url=obs_redir["target_url"],
+                            http_status=obs_redir.get("http_status"),
+                        )
+                        if recorded:
+                            observed_migration_proposal = recorded
+                    elif observed_migration_proposal is None:
+                        observed_migration_proposal = {
+                            "candidate_id": candidate_id,
+                            "source_domain": clean_domain,
+                            "target_domain": obs_redir.get("target_domain"),
+                            "observed_redirect_url": obs_redir.get("target_url"),
+                            "http_status": obs_redir.get("http_status"),
+                            "status": "PROPOSED",
+                        }
                     if newly_discovered:
                         self.snapshot_store.upsert_frontier_entries(newly_discovered, allow_state_overwrite=False)
             else:
@@ -966,6 +1036,28 @@ class WebsiteCrawlerV2:
 
                 if has_durable_frontier:
                     self.snapshot_store.upsert_frontier_entries([entry], allow_state_overwrite=True)
+
+                # Capture valid public cross-domain redirect as a PROPOSED migration (zero auto-fetch!)
+                obs_redir = getattr(fetch_res, "observed_cross_domain_redirect", None)
+                if obs_redir and obs_redir.get("target_url"):
+                    if self.domain_migration_store is not None:
+                        recorded = self.domain_migration_store.record_observed_cross_domain_redirect(
+                            candidate_id=candidate_id,
+                            source_domain=clean_domain,
+                            target_url=obs_redir["target_url"],
+                            http_status=obs_redir.get("http_status"),
+                        )
+                        if recorded:
+                            observed_migration_proposal = recorded
+                    elif observed_migration_proposal is None:
+                        observed_migration_proposal = {
+                            "candidate_id": candidate_id,
+                            "source_domain": clean_domain,
+                            "target_domain": obs_redir.get("target_domain"),
+                            "observed_redirect_url": obs_redir.get("target_url"),
+                            "http_status": obs_redir.get("http_status"),
+                            "status": "PROPOSED",
+                        }
 
                 if fetch_res.status in ("BLOCKED_UNSAFE", "FETCH_FAILED"):
                     ev_id = f"EV_{next_ev_seq:02d}"
@@ -1079,6 +1171,7 @@ class WebsiteCrawlerV2:
             terminal_failures_count=counts["terminal"],
             incomplete_extraction_count=counts["incomplete"],
             legacy_limitation_note=legacy_limitation_note,
+            observed_migration_proposal=observed_migration_proposal,
         )
 
     def _fetch_robots_txt(self, domain: str) -> Tuple[Optional[urllib.robotparser.RobotFileParser], str]:
@@ -1179,9 +1272,11 @@ class WebsiteCrawlerV2:
             return res
 
         # 2. HTTP GET with SafeDomainRedirectHandler
+        redirect_handler = None
         try:
             auth_dom = authorized_domain or getattr(self, '_current_authorized_domain', None) or urllib.parse.urlsplit(url).hostname or ''
-            opener = urllib.request.build_opener(SafeDomainRedirectHandler(authorized_domain=auth_dom, max_redirects=3))
+            redirect_handler = SafeDomainRedirectHandler(authorized_domain=auth_dom, max_redirects=3)
+            opener = urllib.request.build_opener(redirect_handler)
             req = urllib.request.Request(
                 url,
                 headers={
@@ -1230,6 +1325,8 @@ class WebsiteCrawlerV2:
             res.status = "BLOCKED_UNSAFE"
             res.error_message = str(e)
             res.fetch_exception = e
+            if redirect_handler is not None and redirect_handler.observed_cross_domain_redirect:
+                res.observed_cross_domain_redirect = redirect_handler.observed_cross_domain_redirect
         except urllib.error.HTTPError as e:
             res.status = "FETCH_FAILED"
             res.http_status = int(getattr(e, "code", 0) or 0)

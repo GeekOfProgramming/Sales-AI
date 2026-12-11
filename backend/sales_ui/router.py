@@ -6379,15 +6379,21 @@ async def candidate_research_view(
             "can_retry_first_chunk": (c_done == 0 and c_unc > 0 and latest_analysis.status in ("TIMEOUT", "FAILED")),
         }
 
-    # Read-only durable crawl frontier & continuation status (PHASE-02B-02; zero mutations on GET)
+    # Read-only durable crawl frontier & domain migration view (PHASE-02B-02/03; zero mutations on GET)
     frontier_view = None
+    domain_migration_view = None
     try:
         from sales_engine.candidates.candidate_store import canonicalize_domain
-        dom_for_frontier = canonicalize_domain(getattr(cand, "company_domain", None) or getattr(cand, "domain", None) or "")
+        from sales_engine.research.domain_migration import DomainMigrationStore
+        dm_store = DomainMigrationStore(svcs["cand_store"].db_path)
+        reg_dom = getattr(cand, "company_domain", None) or getattr(cand, "domain", None) or ""
+        domain_migration_view = dm_store.build_operator_view(candidate_id, reg_dom)
+        dom_for_frontier = domain_migration_view.get("active_canonical_domain") or canonicalize_domain(reg_dom)
         if dom_for_frontier:
             frontier_view = snap_store.get_frontier_summary(candidate_id, dom_for_frontier)
     except Exception:
         frontier_view = None
+        domain_migration_view = None
 
     return render_console_template(
         request=request,
@@ -6412,6 +6418,7 @@ async def candidate_research_view(
             "analysis_auth_token": analysis_auth_token,
             "budget_view": budget_view,
             "frontier_view": frontier_view,
+            "domain_migration_view": domain_migration_view,
             "pipeline_status": pipeline_status,
             "chunk_stats": chunk_stats,
             "is_malformed_contact_email": is_malformed_contact_email(current_reg.contact_email_addresses if current_reg else None),
@@ -6447,14 +6454,22 @@ async def crawl_candidate_website_action(
 
     cdom = getattr(cand, "company_domain", None) or getattr(cand, "domain", None)
     cname = getattr(cand, "company_name", None) or getattr(cand, "name", "")
-    if svcs["exclusion_store"].is_company_excluded(candidate_id=candidate_id, company_domain=cdom, company_name=cname):
+    from sales_engine.research.domain_migration import DomainMigrationStore
+    dm_store = DomainMigrationStore(svcs["cand_store"].db_path)
+    all_dom_aliases = dm_store.get_all_candidate_domains(candidate_id, registered_domain=cdom)
+    if svcs["exclusion_store"].is_company_excluded(
+        candidate_id=candidate_id,
+        company_domain=cdom,
+        company_name=cname,
+        domain_aliases=all_dom_aliases,
+    ):
         err_msg = "Cannot research candidate: Company is currently in the Excluded Companies Registry."
         return RedirectResponse(
             f"/sales/candidates/{candidate_id}?error={quote(err_msg)}",
             status_code=status.HTTP_303_SEE_OTHER,
         )
 
-    domain = cand.company_domain
+    domain = dm_store.get_authorized_crawl_domain(candidate_id, cand.company_domain) or cand.company_domain
     if not domain:
         return RedirectResponse(
             f"/sales/candidates/{candidate_id}?error=Candidate+has+no+domain+for+research.",
@@ -6469,7 +6484,11 @@ async def crawl_candidate_website_action(
             resume_snap_id = latest_snap.snapshot_id
 
     budget = get_crawl_budget_for_profile(profile_name=crawl_profile, max_pages_override=max_pages)
-    crawler = WebsiteCrawlerV2(snapshot_store=snap_store, budget=budget)
+    crawler = WebsiteCrawlerV2(
+        snapshot_store=snap_store,
+        budget=budget,
+        domain_migration_store=dm_store,
+    )
 
     try:
         summary = crawler.crawl_website(
@@ -6521,6 +6540,17 @@ async def crawl_candidate_website_action(
         )
 
     if summary.pages_succeeded == 0:
+        obs_mig = getattr(summary, "observed_migration_proposal", None)
+        if obs_mig and obs_mig.get("target_domain"):
+            mig_msg = (
+                f"Cross-domain redirect observed ({domain} -> {obs_mig['target_domain']}). "
+                f"Crawl stopped safely (0 pages retrieved). Review and explicitly approve or reject the proposed "
+                f"website migration below before crawling the destination domain."
+            )
+            return RedirectResponse(
+                f"/sales/candidates/{candidate_id}/research?error={quote(mig_msg)}",
+                status_code=status.HTTP_303_SEE_OTHER,
+            )
         return RedirectResponse(
             f"/sales/candidates/{candidate_id}/research?error=Crawl+failed:+zero+pages+retrieved.+{quote(summary.diagnostic_info or '')}",
             status_code=status.HTTP_303_SEE_OTHER,
@@ -6538,6 +6568,75 @@ async def crawl_candidate_website_action(
     )
     return RedirectResponse(
         f"/sales/candidates/{candidate_id}/research?message={quote(msg)}",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+@router.post("/candidates/{candidate_id}/domain-migration/approve")
+async def approve_domain_migration_action(
+    request: Request,
+    candidate_id: str,
+    proposal_id: str = Form(...),
+    evidence_type: str = Form("OFFICIAL_WEBSITE_REFERENCE"),
+    evidence_detail: str = Form(""),
+    review_notes: str = Form(""),
+    operator_confirmed: str = Form("0"),
+    csrf: None = Depends(validate_csrf),
+):
+    """Explicit authenticated operator approval of a verified canonical domain migration (PHASE-02B-03)."""
+    from sales_engine.research.domain_migration import DomainMigrationStore
+
+    if operator_confirmed != "1":
+        return RedirectResponse(
+            f"/sales/candidates/{candidate_id}/research?error={quote('Explicit operator confirmation is required to approve a domain migration.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+    svcs = get_console_services()
+    cand = svcs["cand_store"].get_by_id(candidate_id)
+    if not cand:
+        raise HTTPException(status_code=404, detail="Candidate not found")
+    actor_id = getattr(getattr(request, "state", None), "operator_user", None) or "authenticated_operator"
+    dm_store = DomainMigrationStore(svcs["cand_store"].db_path)
+    extra_ev = [{"type": evidence_type.strip().upper(), "detail": evidence_detail.strip() or "Operator verified"}] if evidence_type.strip() else None
+    ok, msg, _ = dm_store.approve_migration(
+        proposal_id=proposal_id,
+        actor_id=str(actor_id),
+        candidate_store=svcs["cand_store"],
+        review_notes=review_notes.strip(),
+        extra_evidence=extra_ev,
+    )
+    param = "message" if ok else "error"
+    return RedirectResponse(
+        f"/sales/candidates/{candidate_id}/research?{param}={quote(msg)}",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+@router.post("/candidates/{candidate_id}/domain-migration/reject")
+async def reject_domain_migration_action(
+    request: Request,
+    candidate_id: str,
+    proposal_id: str = Form(...),
+    review_notes: str = Form(""),
+    csrf: None = Depends(validate_csrf),
+):
+    """Explicit authenticated operator rejection of a proposed domain migration (PHASE-02B-03)."""
+    from sales_engine.research.domain_migration import DomainMigrationStore
+
+    svcs = get_console_services()
+    cand = svcs["cand_store"].get_by_id(candidate_id)
+    if not cand:
+        raise HTTPException(status_code=404, detail="Candidate not found")
+    actor_id = getattr(getattr(request, "state", None), "operator_user", None) or "authenticated_operator"
+    dm_store = DomainMigrationStore(svcs["cand_store"].db_path)
+    ok, msg = dm_store.reject_migration(
+        proposal_id=proposal_id,
+        actor_id=str(actor_id),
+        review_notes=review_notes.strip(),
+    )
+    param = "message" if ok else "error"
+    return RedirectResponse(
+        f"/sales/candidates/{candidate_id}/research?{param}={quote(msg)}",
         status_code=status.HTTP_303_SEE_OTHER,
     )
 

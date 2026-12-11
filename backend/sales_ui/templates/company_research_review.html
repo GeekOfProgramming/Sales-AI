@@ -500,6 +500,53 @@
   {% set eq = sm.extraction_quality_summary if sm.extraction_quality_summary is defined else None %}
   <!-- AI Page Selection & Extraction Quality Summary -->
   <div style="margin-top: 0.75rem; padding-top: 0.75rem; border-top: 1px dashed var(--border-color); font-size: 0.82rem;">
+    {% if domain_migration_view and (domain_migration_view.has_pending_migration or domain_migration_view.has_migrated or domain_migration_view.aliases) %}
+    {% set dmv = domain_migration_view %}
+    <div style="margin-bottom: 0.65rem; padding: 0.6rem 0.75rem; border-radius: 4px; background-color: #f8fafc; border: 1px solid #cbd5e1;">
+      <div style="display: flex; align-items: center; flex-wrap: wrap; gap: 0.45rem; margin-bottom: 0.35rem;">
+        <span style="font-weight: 700; color: var(--text-primary);">🌐 Canonical Domain &amp; Website Migration:</span>
+        <span class="badge" style="background-color: #334155; color: #fff;">Registered: {{ dmv.registered_domain }}</span>
+        <span class="badge" style="background-color: #0284c7; color: #fff;">Active Canonical: {{ dmv.active_canonical_domain }}</span>
+        {% if dmv.aliases %}
+          <span class="badge" style="background-color: #f1f5f9; color: #334155; border: 1px solid #cbd5e1;">Aliases: {% for al in dmv.aliases %}{{ al.domain }} ({{ al.alias_role }}){% if not loop.last %}, {% endif %}{% endfor %}</span>
+        {% endif %}
+      </div>
+      {% for prop in dmv.pending_proposals %}
+      <div style="margin-top: 0.4rem; padding: 0.5rem; border-radius: 4px; background-color: {% if prop.conflicting_candidate_id %}#fef2f2{% else %}#fffbeb{% endif %}; border: 1px solid {% if prop.conflicting_candidate_id %}#fca5a5{% else %}#fcd34d{% endif %};">
+        <div>
+          <strong>Proposed Migration ({{ prop.status }}):</strong>
+          <code>{{ prop.source_domain }}</code> &rarr; <code>{{ prop.target_domain }}</code>
+          {% if prop.http_status %}(HTTP {{ prop.http_status }}){% endif %}
+          &bull; {{ prop.verification_summary.summary if prop.verification_summary else '' }}
+          {% if prop.conflicting_candidate_id %}
+          <div style="color: #991b1b; font-weight: 600; margin-top: 0.25rem;">⚠️ Collision: Target domain is already owned by {{ prop.conflicting_candidate_id }}. Operator resolution required; no automatic merge.</div>
+          {% endif %}
+        </div>
+        <div style="margin-top: 0.45rem; display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center;">
+          <form method="POST" action="/sales/candidates/{{ candidate.candidate_id }}/domain-migration/approve" style="display: inline-flex; gap: 0.35rem; align-items: center;">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="proposal_id" value="{{ prop.proposal_id }}">
+            <input type="hidden" name="operator_confirmed" value="1">
+            <select name="evidence_type" style="font-size: 0.75rem; padding: 0.2rem;">
+              <option value="LEGAL_REGISTRATION_ID_MATCH">Legal Reg ID Match</option>
+              <option value="VAT_ID_MATCH">VAT / P.IVA Match</option>
+              <option value="OFFICIAL_WEBSITE_REFERENCE">Official Website Ref</option>
+              <option value="EXISTING_APPROVED_RECORD_MATCH">Approved Record Match</option>
+            </select>
+            <input type="text" name="evidence_detail" placeholder="Verification reference" style="font-size: 0.75rem; padding: 0.2rem 0.35rem; width: 160px;">
+            <button type="submit" class="btn btn-success" style="font-size: 0.75rem; padding: 0.25rem 0.55rem;" {% if prop.conflicting_candidate_id %}disabled{% endif %}>✅ Approve Verified Migration</button>
+          </form>
+          <form method="POST" action="/sales/candidates/{{ candidate.candidate_id }}/domain-migration/reject" style="display: inline;">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="proposal_id" value="{{ prop.proposal_id }}">
+            <button type="submit" class="btn btn-secondary" style="font-size: 0.75rem; padding: 0.25rem 0.55rem;">✖ Reject</button>
+          </form>
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+    {% endif %}
+
     {% if frontier_view and frontier_view.has_frontier %}
     {% set lr = frontier_view.latest_run %}
     <div style="display: flex; align-items: center; flex-wrap: wrap; gap: 0.45rem; margin-bottom: 0.5rem;">

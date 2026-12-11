@@ -34,12 +34,13 @@ class SSRFValidationError(ValueError):
 class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     """
     HTTP redirect handler that intercepts each redirect and strictly revalidates
-    the target URL syntax, protocol, and resolved destination IP address.
+    the target URL syntax, protocol, redirect loop safety, and resolved destination IP address.
     """
     def __init__(self, max_redirects: int = MAX_REDIRECTS):
         super().__init__()
         self.max_redirects = max_redirects
         self.redirect_count = 0
+        self.visited_redirect_urls: set = set()
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         self.redirect_count += 1
@@ -48,9 +49,14 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
 
         # Resolve relative redirect targets against the original URL
         orig_url = req.get_full_url()
+        self.visited_redirect_urls.add(orig_url)
         resolved_url = urllib.parse.urljoin(orig_url, newurl)
 
-        # Validate syntax, scheme, and destination safety
+        if resolved_url in self.visited_redirect_urls:
+            raise SSRFValidationError(f"Redirect loop detected: '{resolved_url}' was already visited.")
+        self.visited_redirect_urls.add(resolved_url)
+
+        # Validate syntax, scheme, port, credentials, and destination IP safety (every hop)
         validate_public_url(resolved_url)
 
         return super().redirect_request(req, fp, code, msg, headers, resolved_url)
@@ -98,15 +104,30 @@ def validate_public_url(url: str) -> Tuple[str, str, int]:
     if scheme not in ("http", "https"):
         raise SSRFValidationError(f"Unsupported URL scheme '{scheme}'. Only http and https are allowed.")
 
+    if parsed.username or parsed.password:
+        raise SSRFValidationError("Embedded credentials / userinfo in URL are prohibited.")
+
+    try:
+        explicit_port = parsed.port
+    except ValueError:
+        raise SSRFValidationError("Malformed URL port.")
+    if explicit_port is not None and explicit_port not in (80, 443):
+        raise SSRFValidationError(f"Unsafe or non-standard port '{explicit_port}' is prohibited.")
+
     hostname = parsed.hostname
     if not hostname:
         raise SSRFValidationError("URL has no valid hostname.")
 
     hostname_clean = hostname.strip().lower()
+    if any(ch.isspace() or ord(ch) < 32 for ch in hostname_clean) or ".." in hostname_clean or hostname_clean.endswith("."):
+        raise SSRFValidationError(f"Malformed hostname '{hostname_clean}'.")
 
-    # Reject obvious local/internal hostnames
-    if hostname_clean in ("localhost", "loopback", "127.0.0.1", "::1", "0.0.0.0"):
-        raise SSRFValidationError(f"Target '{hostname_clean}' is a loopback or local address.")
+    # Reject obvious local/internal/metadata hostnames
+    if hostname_clean in (
+        "localhost", "loopback", "127.0.0.1", "::1", "0.0.0.0",
+        "169.254.169.254", "metadata.google.internal", "metadata.goog",
+    ):
+        raise SSRFValidationError(f"Target '{hostname_clean}' is a loopback, metadata, or local address.")
 
     if hostname_clean.endswith(".local") or hostname_clean.endswith(".internal") or hostname_clean.endswith(".lan"):
         raise SSRFValidationError(f"Internal domain zone '{hostname_clean}' is not permitted.")
@@ -117,12 +138,17 @@ def validate_public_url(url: str) -> Tuple[str, str, int]:
         if not is_ip_address_safe(ip_obj):
             raise SSRFValidationError(f"Target IP '{hostname_clean}' is not a permitted public destination.")
     except ValueError:
+        # IDNA-normalize non-IP hostnames before DNS resolution
+        try:
+            hostname_clean = hostname_clean.encode("idna").decode("ascii").lower()
+        except Exception:
+            raise SSRFValidationError(f"Invalid internationalized hostname '{hostname_clean}'.")
         # Not an IP literal; perform DNS resolution check
         try:
             addr_info = socket.getaddrinfo(hostname_clean, None)
             if not addr_info:
                 raise SSRFValidationError(f"Could not resolve host '{hostname_clean}'.")
-            
+
             for entry in addr_info:
                 sockaddr = entry[4]
                 ip_str = sockaddr[0]
@@ -134,7 +160,7 @@ def validate_public_url(url: str) -> Tuple[str, str, int]:
         except socket.gaierror as e:
             raise SSRFValidationError(f"DNS resolution failed for '{hostname_clean}': {e}")
 
-    port = parsed.port or (443 if scheme == "https" else 80)
+    port = explicit_port or (443 if scheme == "https" else 80)
     return url, hostname_clean, port
 
 
