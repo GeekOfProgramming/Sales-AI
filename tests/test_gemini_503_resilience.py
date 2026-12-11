@@ -149,7 +149,8 @@ def test_01_http_503_on_chunk1_fails_closed_without_replaying_or_corrupting(mock
     assert "503" in (checkpoints[0].error_message or "")
 
 
-def test_02_resume_after_partial_failure_reuses_completed_chunks_no_duplicate_inference(mock_snapshot_3_chunks):
+def test_02_resume_after_partial_failure_reuses_completed_chunks_no_duplicate_inference(mock_snapshot_3_chunks, monkeypatch):
+    monkeypatch.setenv("SALESAI_GEMINI_RETRY_MAX_ATTEMPTS", "3")
     """
     Test 2: Partial failure and resume:
     - Run 1: Chunk 1 succeeds, Chunk 2 fails with HTTP 503, Chunk 3 not called.
@@ -247,7 +248,7 @@ def test_02_resume_after_partial_failure_reuses_completed_chunks_no_duplicate_in
     assert res1.status == "FAILED"
     assert "Completed: 1/3" in res1.diagnostic_info
     assert res1.chunks_count == 3
-    assert mock_client_run1.post.call_count == 6  # Chunk 1 (1 call) + Chunk 2 (5 attempts: initial + 4 retries)
+    assert mock_client_run1.post.call_count == 4  # Chunk 1 (1 call) + Chunk 2 (3 attempts: initial + 2 retries)
 
     # Verify shared cooldown blocks immediate uncooled retry before expiry
     auth_token_blocked = generate_analysis_auth_token(

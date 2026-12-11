@@ -614,7 +614,7 @@ def test_09_service_budget_cap_and_global_cooldown_shared(tmp_path):
     reg.register(prov)
     gw = LLMProviderGateway(config=GatewayConfig(default_provider="gemini", enabled=True), registry=reg)
 
-    # Cap large enough for 1 attempt (~$0.0040), too small for 2 cumulative attempts (~$0.0080)
+    # Cap large enough for 1 attempt (~$0.0070 with 2500 max_output_tokens + schema), too small for 2 (~$0.0140)
     rec = execute_company_analysis(
         candidate_id="cand:domain:budget-bim.it",
         snapshot=snap,
@@ -623,7 +623,7 @@ def test_09_service_budget_cap_and_global_cooldown_shared(tmp_path):
         model="gemini-3.5-flash-lite",
         gateway_override=gw,
         require_auth=False,
-        max_approved_budget_usd=0.006,
+        max_approved_budget_usd=0.009,
         inter_chunk_delay_seconds=0.0,
     )
     assert rec.status == "RESEARCH_BUDGET_EXHAUSTED"
@@ -798,11 +798,11 @@ def test_11_cumulative_potential_failed_cost_and_missing_auth_budget(tmp_path, m
     reg.register(prov)
     gw = LLMProviderGateway(config=GatewayConfig(default_provider="gemini", enabled=True), registry=reg)
 
-    # Budget allows Chunk 1 (1 failed + 1 ok: ~$0.01053) but NOT Chunk 2 once failed attempt cost carries forward (~$0.01069)
+    # Budget allows Chunk 1 (1 failed + 1 ok: ~$0.0165) but NOT Chunk 2 once failed attempt cost carries forward (~$0.024)
     bstore_11 = store.get_budget_store()
     cyc_11 = bstore_11.get_or_create_active_cycle("cand:domain:cum-bim.it")
     bstore_11.upgrade_cycle_budget(cyc_11.cycle_id, new_level="EXTENDED", operator_id="owner", reason="Cumulative cap test")
-    tight_cap = 0.01060
+    tight_cap = 0.01630
 
     rec = execute_company_analysis(
         candidate_id="cand:domain:cum-bim.it",
