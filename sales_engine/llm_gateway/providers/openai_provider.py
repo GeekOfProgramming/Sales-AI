@@ -611,6 +611,17 @@ class OpenAIProvider(BaseLLMProvider):
         latency_ms = 0.0
         potential_usage_seen = False
 
+        def _extract_provider_request_id(http_resp: Optional[httpx.Response]) -> Optional[str]:
+            if http_resp is None or not hasattr(http_resp, "headers"):
+                return None
+            for hdr in ("x-request-id", "x-goog-request-id", "request-id"):
+                val = http_resp.headers.get(hdr)
+                if val:
+                    cleaned = "".join(ch for ch in str(val).strip() if ch.isalnum() or ch in "-_.")[:64]
+                    if cleaned:
+                        return cleaned
+            return None
+
         def _attach_diag(
             exc_obj: Exception,
             *,
@@ -620,8 +631,10 @@ class OpenAIProvider(BaseLLMProvider):
             cooldown_active: bool,
             next_eligible: Optional[str],
             uncertain: bool,
+            retry_after_seconds: Optional[float] = None,
+            provider_request_id: Optional[str] = None,
         ) -> Exception:
-            exc_obj.reliability_diagnostics = {
+            diag_payload: Dict[str, Any] = {
                 "provider": self._provider_id,
                 "model": model,
                 "error_classification": category,
@@ -633,6 +646,11 @@ class OpenAIProvider(BaseLLMProvider):
                 "usage_certainty": "unknown" if uncertain else ("estimated_potential" if potential_usage_seen else "confirmed"),
                 "uncertain_execution": uncertain,
             }
+            if retry_after_seconds is not None:
+                diag_payload["retry_after_seconds"] = retry_after_seconds
+            if provider_request_id:
+                diag_payload["provider_request_id"] = provider_request_id
+            exc_obj.reliability_diagnostics = diag_payload
             return exc_obj
 
         probe_settled = False
@@ -641,6 +659,7 @@ class OpenAIProvider(BaseLLMProvider):
                 remaining_sec = overall_deadline - self._monotonic()
                 if remaining_sec <= 0.0:
                     next_utc = cooldown_reg.record_cooldown(scope_key, policy.cooldown_seconds, "TIME_BUDGET_EXHAUSTED")
+                    probe_settled = True
                     raise _attach_diag(
                         LLMProviderUnavailableError(
                             message="Gemini total retry deadline exhausted before next attempt.",
@@ -721,25 +740,26 @@ class OpenAIProvider(BaseLLMProvider):
                         potential_usage_seen = True
                     if cls.retryable and attempt < max_attempts:
                         if not has_retry_coverage:
-                            cooldown_reg.release_probe_without_cooldown(scope_key)
+                            next_utc = cooldown_reg.record_cooldown(scope_key, policy.cooldown_seconds, cls.category)
                             probe_settled = True
                             raise _attach_diag(
                                 LLMProviderUnavailableError(
-                                    message="Gemini retry denied: missing multi-attempt financial budget authorization.",
+                                    message=f"Gemini transport failure ({cls.category}); retry denied (missing multi-attempt financial budget authorization).",
                                     provider=self._provider_id,
                                     task_id=request.task_id,
                                 ),
-                                category="FINANCIAL_BUDGET_EXHAUSTED",
+                                category=cls.category,
                                 attempts_made=attempt,
                                 exhaustion_reason="MISSING_RETRY_BUDGET_AUTHORIZATION",
-                                cooldown_active=False,
-                                next_eligible=None,
-                                uncertain=False,
+                                cooldown_active=bool(next_utc),
+                                next_eligible=next_utc,
+                                uncertain=cls.uncertain_execution,
                             ) from e
                         delay = policy.compute_backoff(attempt, rng=self._rng)
                         rem_after = overall_deadline - self._monotonic()
                         if delay >= rem_after:
                             next_utc = cooldown_reg.record_cooldown(scope_key, policy.cooldown_seconds, "TIME_BUDGET_EXHAUSTED")
+                            probe_settled = True
                             raise _attach_diag(
                                 LLMProviderUnavailableError(
                                     message=f"Gemini {cls.reason}; retry delay exceeds remaining deadline.",
@@ -754,19 +774,20 @@ class OpenAIProvider(BaseLLMProvider):
                                 uncertain=False,
                             ) from e
                         if callable(retry_budget_check) and not retry_budget_check(attempt + 1):
-                            cooldown_reg.release_probe_without_cooldown(scope_key)
+                            next_utc = cooldown_reg.record_cooldown(scope_key, policy.cooldown_seconds, cls.category)
+                            probe_settled = True
                             raise _attach_diag(
                                 LLMProviderUnavailableError(
-                                    message="Gemini retry halted: remaining authorized financial budget insufficient.",
+                                    message=f"Gemini transport failure ({cls.category}); retry halted (remaining authorized financial budget insufficient).",
                                     provider=self._provider_id,
                                     task_id=request.task_id,
                                 ),
-                                category="FINANCIAL_BUDGET_EXHAUSTED",
+                                category=cls.category,
                                 attempts_made=attempt,
                                 exhaustion_reason="FINANCIAL_BUDGET_EXHAUSTED",
-                                cooldown_active=False,
-                                next_eligible=None,
-                                uncertain=False,
+                                cooldown_active=bool(next_utc),
+                                next_eligible=next_utc,
+                                uncertain=cls.uncertain_execution,
                             ) from e
                         logger.warning(
                             "Gemini transient transport failure (%s); backing off %.2fs (attempt=%d/%d)",
@@ -787,6 +808,7 @@ class OpenAIProvider(BaseLLMProvider):
                         next_utc = None
                         cd_active = False
                         exh = "NON_RETRYABLE_UNCERTAIN" if cls.uncertain_execution else "NON_RETRYABLE"
+                    probe_settled = True
 
                     if isinstance(e, httpx.TimeoutException):
                         cat = classify_httpx_timeout(e)
@@ -885,6 +907,7 @@ class OpenAIProvider(BaseLLMProvider):
                     return parsed
 
                 cls = classify_gemini_http_failure(resp)
+                req_id_hdr = _extract_provider_request_id(resp)
                 if active_res_id and callable(attempt_settle_fn):
                     if cls.potential_usage_incurred or cls.uncertain_execution:
                         attempt_settle_fn(active_res_id, "UNCERTAIN_USAGE", {"reason": cls.category})
@@ -895,17 +918,20 @@ class OpenAIProvider(BaseLLMProvider):
 
                 if cls.retryable and attempt < max_attempts:
                     if not has_retry_coverage:
-                        cooldown_reg.release_probe_without_cooldown(scope_key)
+                        eff_cd = max(policy.cooldown_seconds, cls.retry_after_seconds or 0.0)
+                        next_utc = cooldown_reg.record_cooldown(scope_key, eff_cd, cls.category)
                         probe_settled = True
                         err = self._parse_http_error(resp, request.task_id)
                         raise _attach_diag(
                             err,
-                            category="FINANCIAL_BUDGET_EXHAUSTED",
+                            category=cls.category,
                             attempts_made=attempt,
                             exhaustion_reason="MISSING_RETRY_BUDGET_AUTHORIZATION",
-                            cooldown_active=False,
-                            next_eligible=None,
+                            cooldown_active=bool(next_utc),
+                            next_eligible=next_utc,
                             uncertain=cls.uncertain_execution,
+                            retry_after_seconds=cls.retry_after_seconds,
+                            provider_request_id=req_id_hdr,
                         )
                     if cls.retry_after_seconds is not None:
                         delay = cls.retry_after_seconds
@@ -921,6 +947,7 @@ class OpenAIProvider(BaseLLMProvider):
                             else "TIME_BUDGET_EXHAUSTED"
                         )
                         next_utc = cooldown_reg.record_cooldown(scope_key, eff_cd, exh_reason)
+                        probe_settled = True
                         err = self._parse_http_error(resp, request.task_id)
                         raise _attach_diag(
                             err,
@@ -930,19 +957,25 @@ class OpenAIProvider(BaseLLMProvider):
                             cooldown_active=bool(next_utc),
                             next_eligible=next_utc,
                             uncertain=cls.uncertain_execution,
+                            retry_after_seconds=cls.retry_after_seconds,
+                            provider_request_id=req_id_hdr,
                         )
 
                     if callable(retry_budget_check) and not retry_budget_check(attempt + 1):
-                        cooldown_reg.release_probe_without_cooldown(scope_key)
+                        eff_cd = max(policy.cooldown_seconds, cls.retry_after_seconds or 0.0)
+                        next_utc = cooldown_reg.record_cooldown(scope_key, eff_cd, cls.category)
+                        probe_settled = True
                         err = self._parse_http_error(resp, request.task_id)
                         raise _attach_diag(
                             err,
-                            category="FINANCIAL_BUDGET_EXHAUSTED",
+                            category=cls.category,
                             attempts_made=attempt,
                             exhaustion_reason="FINANCIAL_BUDGET_EXHAUSTED",
-                            cooldown_active=False,
-                            next_eligible=None,
+                            cooldown_active=bool(next_utc),
+                            next_eligible=next_utc,
                             uncertain=cls.uncertain_execution,
+                            retry_after_seconds=cls.retry_after_seconds,
+                            provider_request_id=req_id_hdr,
                         )
 
                     logger.warning(
@@ -988,6 +1021,8 @@ class OpenAIProvider(BaseLLMProvider):
                     cooldown_active=cd_active,
                     next_eligible=next_utc,
                     uncertain=cls.uncertain_execution,
+                    retry_after_seconds=cls.retry_after_seconds,
+                    provider_request_id=req_id_hdr,
                 )
         finally:
             if not probe_settled:
