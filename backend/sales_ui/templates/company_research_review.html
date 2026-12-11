@@ -561,11 +561,21 @@
       </span>
       <span class="badge" style="background-color: {% if frontier_view.retry_eligible_failures_count > 0 %}#d97706{% else %}#64748b{% endif %}; color: #fff;">Retry-Eligible: {{ frontier_view.retry_eligible_failures_count }}</span>
       <span class="badge" style="background-color: {% if frontier_view.terminal_failures_count > 0 %}#b45309{% else %}#64748b{% endif %}; color: #fff;">Terminal Failures: {{ frontier_view.terminal_failures_count }}</span>
-      <span class="badge" style="background-color: {% if frontier_view.incomplete_extraction_count > 0 %}#d97706{% else %}#64748b{% endif %}; color: #fff;">Incomplete Extraction: {{ frontier_view.incomplete_extraction_count }}</span>
+      <span class="badge" style="background-color: {% if frontier_view.incomplete_extraction_count > 0 %}#d97706{% else %}#64748b{% endif %}; color: #fff;">Incomplete / Eligible Recovery: {{ frontier_view.incomplete_extraction_count }}</span>
+      {% if rendering_availability %}
+      <span class="badge" style="background-color: {% if rendering_availability.can_render %}#15803d{% else %}#475569{% endif %}; color: #fff;" title="{{ rendering_availability.blocker_reason|default('') }}">
+        Browser Rendering: {{ rendering_availability.status }}
+      </span>
+      {% endif %}
       {% if snapshot %}
       <span class="badge" style="background-color: #f1f5f9; color: #334155; border: 1px solid #cbd5e1;">Active Snapshot: {{ snapshot.snapshot_id }}</span>
       {% endif %}
     </div>
+    {% if rendering_availability and not rendering_availability.can_render and frontier_view.incomplete_extraction_count > 0 %}
+    <div style="margin-bottom: 0.45rem; font-size: 0.76rem; color: #64748b;">
+      ℹ️ <strong>Content Recovery Note:</strong> Safe static recovery (JSON-LD / embedded JSON) runs automatically. Local browser rendering is currently disabled ({{ rendering_availability.blocker_reason }}).
+    </div>
+    {% endif %}
     {% endif %}
 
     {% if eq %}

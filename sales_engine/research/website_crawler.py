@@ -73,6 +73,18 @@ from sales_engine.research.domain_migration import (
     is_authorized_crawl_host,
     strip_www_prefix,
 )
+from sales_engine.research.content_recovery import (
+    BoundedContentRecoveryService,
+    BrowserRenderingPolicy,
+    RECOVERABLE_QUALITY_STATES,
+    get_local_browser_rendering_availability,
+)
+from sales_engine.research.multilingual_prioritizer import (
+    FrozenCrawlIntelligenceContext,
+    _GEO_SERVICE_SLUG_RE,
+    resolve_frozen_crawl_context,
+    score_frontier_url_intelligently,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -226,6 +238,10 @@ class CrawlSummary:
     incomplete_extraction_count: int = 0
     legacy_limitation_note: Optional[str] = None
     observed_migration_proposal: Optional[Dict[str, Any]] = None
+    recovery_attempted_count: int = 0
+    recovery_succeeded_count: int = 0
+    rendering_availability: Optional[Dict[str, Any]] = None
+    knowledge_provenance: Optional[Dict[str, Any]] = None
 
 
 def normalize_url(url: str, base_domain: str) -> Optional[str]:
@@ -337,11 +353,15 @@ class WebsiteCrawlerV2:
         budget: Optional[CrawlBudget] = None,
         browser_adapter: Optional[Any] = None,
         domain_migration_store: Optional[Any] = None,
+        rendering_policy: Optional[BrowserRenderingPolicy] = None,
+        knowledge_coordinator: Optional[Any] = None,
     ):
         self.snapshot_store = snapshot_store or ResearchSnapshotStore()
         self.budget = budget or CrawlBudget()
         self.browser_adapter = browser_adapter
         self.domain_migration_store = domain_migration_store
+        self.rendering_policy = rendering_policy or BrowserRenderingPolicy()
+        self.knowledge_coordinator = knowledge_coordinator
 
     def crawl_website(
         self,
@@ -350,12 +370,14 @@ class WebsiteCrawlerV2:
         company_name: str,
         resume_snapshot_id: Optional[str] = None,
         knowledge_context: Optional[Any] = None,
+        knowledge_session: Optional[Any] = None,
         clock_fn: Optional[Any] = None,
     ) -> CrawlSummary:
         """
         Executes complete or bounded crawl of the company's verified domain with
         durable frontier persistence, conservative retry/terminal failure policy,
-        snapshot lineage safety, and per-candidate concurrency protection.
+        snapshot lineage safety, multilingual vocabulary prioritization, bounded
+        content recovery, and per-candidate concurrency protection.
         Zero LLM calls during crawling.
         """
         clock = clock_fn or time.time
@@ -365,11 +387,14 @@ class WebsiteCrawlerV2:
             else None
         )
         clean_domain = resolved_auth_domain or canonicalize_domain(canonical_domain)
-        self._last_knowledge_provenance = (
-            knowledge_context.provenance.model_dump()
-            if hasattr(knowledge_context, "provenance")
-            else (knowledge_context.get("provenance") if isinstance(knowledge_context, dict) else None)
+
+        # Resolve ONE frozen Knowledge + Vocabulary context per crawl execution (PHASE-02B-04)
+        self._intelligence_ctx = resolve_frozen_crawl_context(
+            knowledge_session=knowledge_session,
+            knowledge_coordinator=self.knowledge_coordinator,
+            knowledge_context=knowledge_context,
         )
+        self._last_knowledge_provenance = dict(self._intelligence_ctx.provenance)
         start_time = clock()
         start_iso = datetime.now(timezone.utc).isoformat()
 
@@ -538,9 +563,39 @@ class WebsiteCrawlerV2:
         if has_durable_frontier:
             for fe in self.snapshot_store.list_frontier_entries(candidate_id, clean_domain):
                 frontier_by_url[fe.normalized_url] = fe
+                # Preserve existing frozen context provenance across Resume
+                if fe.frozen_context_json and isinstance(fe.frozen_context_json, dict) and not self._intelligence_ctx.provenance.get("snapshot_id"):
+                    self._intelligence_ctx.provenance.update(fe.frozen_context_json)
+                    self._last_knowledge_provenance = dict(self._intelligence_ctx.provenance)
 
         frozen_ctx = self._last_knowledge_provenance
         new_seed_entries: List[CrawlFrontierEntry] = []
+
+        def _missing_categories_now() -> Set[str]:
+            seen_cats = {(pe.page_type or "").upper() for pe in page_evidences if pe.retrieval_status == "FETCH_SUCCESS"}
+            return {"SERVICES", "ABOUT_COMPANY", "CONTACT", "PROJECTS", "BIM_CAPABILITIES"} - seen_cats
+
+        def _geo_service_count_now() -> int:
+            return sum(1 for u in frontier_by_url if _GEO_SERVICE_SLUG_RE.search(urllib.parse.urlsplit(u).path or ""))
+
+        def _intelligent_score(
+            u: str,
+            pt: str,
+            d: int,
+            anchor: Optional[str] = None,
+            parent_u: Optional[str] = None,
+        ) -> int:
+            sc, _ = score_frontier_url_intelligently(
+                url=u,
+                page_type=pt,
+                depth=d,
+                intelligence_ctx=self._intelligence_ctx,
+                anchor_text=anchor,
+                parent_url=parent_u,
+                missing_categories=_missing_categories_now(),
+                existing_geo_service_count=_geo_service_count_now(),
+            )
+            return sc
 
         # Legacy snapshot fallback reconstruction when durable frontier has no prior rows
         if prior_snap and prior_snap.pages and not frontier_by_url:
@@ -627,7 +682,7 @@ class WebsiteCrawlerV2:
                                 parent_url=prev_p.resolved_url,
                                 depth=2,
                                 page_type=l_ptype,
-                                priority_score=score_page_priority(norm_l, l_ptype, 2),
+                                priority_score=_intelligent_score(norm_l, l_ptype, 2, anchor=lk.get("text") if isinstance(lk, dict) else None, parent_u=prev_p.resolved_url),
                                 frontier_state=FrontierState.PENDING.value,
                                 source_snapshot_id=prior_snap.snapshot_id,
                                 frozen_context_json=frozen_ctx,
@@ -676,7 +731,7 @@ class WebsiteCrawlerV2:
                     discovery_source="sitemap",
                     depth=1,
                     page_type=ptype,
-                    priority_score=score_page_priority(norm_sm, ptype, 1),
+                    priority_score=_intelligent_score(norm_sm, ptype, 1),
                     frontier_state=FrontierState.PENDING.value,
                     source_snapshot_id=resume_snapshot_id,
                     frozen_context_json=frozen_ctx,
@@ -826,6 +881,14 @@ class WebsiteCrawlerV2:
         total_bytes = 0
         attempted_this_run: Set[str] = set()
         observed_migration_proposal: Optional[Dict[str, Any]] = None
+        recovery_attempted_count = 0
+        recovery_succeeded_count = 0
+        rendering_avail = get_local_browser_rendering_availability(self.rendering_policy).to_dict()
+        recovery_service = BoundedContentRecoveryService(
+            policy=self.rendering_policy,
+            browser_adapter=self.browser_adapter,
+            clock_fn=clock,
+        )
 
         while newly_succeeded < self.budget.max_pages and pages_attempted < max_http_attempts:
             now_ts = clock()
@@ -908,9 +971,37 @@ class WebsiteCrawlerV2:
                 ev_id = f"EV_{next_ev_seq:02d}"
                 next_ev_seq += 1
                 eq_status = getattr(fetch_res, "extraction_quality_status", None)
-                eq_json = getattr(fetch_res, "extraction_quality_json", None)
+                eq_json = dict(getattr(fetch_res, "extraction_quality_json", None) or {})
                 body_sha = getattr(fetch_res, "body_content_sha256", None)
                 raw_sha = getattr(fetch_res, "raw_response_sha256", None)
+                final_cleaned_text = fetch_res.text_content or ""
+
+                # PHASE-02B-04: Bounded content recovery for eligible incomplete static extractions
+                if eq_status in RECOVERABLE_QUALITY_STATES:
+                    recovery_attempted_count += 1
+                    rec_res = recovery_service.recover_page(
+                        url=cur_url,
+                        authorized_domain=clean_domain,
+                        raw_html=fetch_res.raw_html,
+                        http_status=fetch_res.http_status,
+                        original_retrieval_status=fetch_res.status,
+                        original_extraction_quality=eq_status,
+                    )
+                    # Count any browser rendering network requests toward explicit attempt budget
+                    if rec_res.network_request_count > 0:
+                        pages_attempted += rec_res.network_request_count
+                    eq_json["recovery_metadata"] = rec_res.to_metadata_dict()
+                    if rec_res.recovery_succeeded:
+                        recovery_succeeded_count += 1
+                        final_cleaned_text = rec_res.recovered_text
+                        eq_status = rec_res.recovery_quality
+                        body_sha = rec_res.content_fingerprint
+                        eq_json["quality_status"] = eq_status
+                        eq_json["is_ai_eligible"] = True
+                        eq_json["needs_recovery"] = False
+                        eq_json["extracted_body_chars"] = len(final_cleaned_text)
+                        eq_json["body_content_sha256"] = body_sha
+
                 if body_sha:
                     c_hash = body_sha
                 elif eq_status and eq_status != ExtractionQualityStatus.CONTENT_VALID.value:
@@ -918,7 +1009,7 @@ class WebsiteCrawlerV2:
                         f"non_eligible:{eq_status}:{cur_url}:{raw_sha or ''}".encode("utf-8")
                     ).hexdigest()
                 else:
-                    c_hash = hashlib.sha256((fetch_res.text_content or "").encode("utf-8")).hexdigest()
+                    c_hash = hashlib.sha256(final_cleaned_text.encode("utf-8")).hexdigest()
 
                 pe = PageEvidence(
                     snapshot_id="",
@@ -932,14 +1023,14 @@ class WebsiteCrawlerV2:
                     title=fetch_res.title,
                     meta_description=fetch_res.meta_description,
                     content_sha256=c_hash,
-                    cleaned_text=fetch_res.text_content or "",
+                    cleaned_text=final_cleaned_text,
                     raw_html=fetch_res.raw_html,
                     links=fetch_res.links,
                     forms=fetch_res.forms,
                     structured_data=fetch_res.structured_data,
                     error_message=fetch_res.error_message,
                     extraction_quality_status=eq_status,
-                    extraction_quality_json=eq_json,
+                    extraction_quality_json=eq_json or None,
                     body_content_sha256=body_sha,
                     raw_response_sha256=raw_sha,
                 )
@@ -981,7 +1072,7 @@ class WebsiteCrawlerV2:
                                 parent_url=cur_url,
                                 depth=depth + 1,
                                 page_type=l_ptype,
-                                priority_score=score_page_priority(norm_l, l_ptype, depth + 1),
+                                priority_score=_intelligent_score(norm_l, l_ptype, depth + 1, anchor=lk.get("text"), parent_u=cur_url),
                                 frontier_state=FrontierState.PENDING.value,
                                 source_snapshot_id=resume_snapshot_id,
                                 frozen_context_json=frozen_ctx,
@@ -1172,6 +1263,10 @@ class WebsiteCrawlerV2:
             incomplete_extraction_count=counts["incomplete"],
             legacy_limitation_note=legacy_limitation_note,
             observed_migration_proposal=observed_migration_proposal,
+            recovery_attempted_count=recovery_attempted_count,
+            recovery_succeeded_count=recovery_succeeded_count,
+            rendering_availability=rendering_avail,
+            knowledge_provenance=self._last_knowledge_provenance,
         )
 
     def _fetch_robots_txt(self, domain: str) -> Tuple[Optional[urllib.robotparser.RobotFileParser], str]:

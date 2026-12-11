@@ -6379,12 +6379,15 @@ async def candidate_research_view(
             "can_retry_first_chunk": (c_done == 0 and c_unc > 0 and latest_analysis.status in ("TIMEOUT", "FAILED")),
         }
 
-    # Read-only durable crawl frontier & domain migration view (PHASE-02B-02/03; zero mutations on GET)
+    # Read-only durable crawl frontier, domain migration & rendering availability view (PHASE-02B-02/03/04)
     frontier_view = None
     domain_migration_view = None
+    rendering_availability = None
     try:
         from sales_engine.candidates.candidate_store import canonicalize_domain
         from sales_engine.research.domain_migration import DomainMigrationStore
+        from sales_engine.research.content_recovery import get_local_browser_rendering_availability
+        rendering_availability = get_local_browser_rendering_availability().to_dict()
         dm_store = DomainMigrationStore(svcs["cand_store"].db_path)
         reg_dom = getattr(cand, "company_domain", None) or getattr(cand, "domain", None) or ""
         domain_migration_view = dm_store.build_operator_view(candidate_id, reg_dom)
@@ -6419,6 +6422,7 @@ async def candidate_research_view(
             "budget_view": budget_view,
             "frontier_view": frontier_view,
             "domain_migration_view": domain_migration_view,
+            "rendering_availability": rendering_availability,
             "pipeline_status": pipeline_status,
             "chunk_stats": chunk_stats,
             "is_malformed_contact_email": is_malformed_contact_email(current_reg.contact_email_addresses if current_reg else None),
