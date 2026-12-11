@@ -63,6 +63,15 @@ from sales_engine.knowledge.reconciler import (
     reconcile_knowledge_sources,
 )
 from sales_engine.knowledge.store import PybimKnowledgeStore
+from sales_engine.knowledge.vocabulary import (
+    CANONICAL_CONCEPTS,
+    VOCABULARY_CHECKSUM,
+    VOCABULARY_VERSION,
+    VocabularyConsumerAdapter,
+    analyze_text_with_vocabulary,
+    map_concepts_to_pybim_services,
+    match_concepts,
+)
 from sales_engine.knowledge.sync_service import (
     DEFAULT_CACHE_TTL_SECONDS,
     BatchFreshnessResult,
@@ -92,6 +101,7 @@ __all__ = [
     "BatchFreshnessResult",
     "BoundedResearchServiceItem",
     "BusinessIdentityRecord",
+    "CANONICAL_CONCEPTS",
     "CommercialSafetyPolicy",
     "CrawlerKnowledgeContext",
     "CrossCuttingPackageRecord",
@@ -125,8 +135,12 @@ __all__ = [
     "ServiceFamilyRecord",
     "ServiceReconciliationEntry",
     "SourceProvenance",
+    "VOCABULARY_CHECKSUM",
+    "VOCABULARY_VERSION",
     "VersionActivationEvent",
+    "VocabularyConsumerAdapter",
     "WebsiteVerificationRecord",
+    "analyze_text_with_vocabulary",
     "build_frozen_context_ref",
     "build_knowledge_snapshot",
     "build_proposed_snapshot_from_reconciliation",
@@ -136,6 +150,8 @@ __all__ = [
     "get_email_generation_context",
     "get_research_evidence_context",
     "import_pybim_knowledge",
+    "map_concepts_to_pybim_services",
+    "match_concepts",
     "parse_js_data_safely",
     "reconcile_knowledge_sources",
     "validate_approved_pybim_url",
