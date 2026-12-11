@@ -25,6 +25,7 @@ import re
 import socket
 import ssl
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import urllib.robotparser
@@ -53,7 +54,19 @@ from sales_engine.research.page_classifier import (
 )
 from sales_engine.research.content_extraction import (
     ExtractionQualityStatus,
+    NON_ELIGIBLE_QUALITY_STATES,
+    assess_page_evidence_quality,
     extract_html_content_with_quality,
+)
+from sales_engine.research.crawl_frontier import (
+    CrawlFrontierEntry,
+    FrontierState,
+    RetrievalErrorClass,
+    acquire_crawl_lock,
+    classify_retrieval_failure,
+    is_retry_window_elapsed,
+    release_crawl_lock,
+    sanitize_diagnostic_message,
 )
 
 logger = logging.getLogger(__name__)
@@ -138,6 +151,8 @@ class CrawlBudget:
     max_total_bytes: int = 10_000_000
     max_discovered_urls: int = 1000
     crawl_delay_seconds: float = 0.0
+    max_http_attempts: int = 0
+    max_retries_per_url: int = 3
 
 
 # Operator-selectable crawl profiles
@@ -186,6 +201,13 @@ class CrawlSummary:
     newly_fetched_count: int = 0
     remaining_urls_count: int = 0
     robots_status: str = "ok"
+    continuation_status: str = "completed"
+    parent_snapshot_id: Optional[str] = None
+    usable_content_count: int = 0
+    retry_eligible_failures_count: int = 0
+    terminal_failures_count: int = 0
+    incomplete_extraction_count: int = 0
+    legacy_limitation_note: Optional[str] = None
 
 
 def normalize_url(url: str, base_domain: str) -> Optional[str]:
@@ -308,21 +330,76 @@ class WebsiteCrawlerV2:
         company_name: str,
         resume_snapshot_id: Optional[str] = None,
         knowledge_context: Optional[Any] = None,
+        clock_fn: Optional[Any] = None,
     ) -> CrawlSummary:
         """
-        Executes complete or bounded crawl of the company's verified domain.
-        Returns CrawlSummary and writes snapshot to ResearchSnapshotStore.
-        P0-A: Newly-fetched pages are governed by an independent budget (self.budget.max_pages),
-        preserving all existing hydrated pages.
+        Executes complete or bounded crawl of the company's verified domain with
+        durable frontier persistence, conservative retry/terminal failure policy,
+        snapshot lineage safety, and per-candidate concurrency protection.
+        Zero LLM calls during crawling.
         """
+        clock = clock_fn or time.time
         clean_domain = canonicalize_domain(canonical_domain)
         self._last_knowledge_provenance = (
             knowledge_context.provenance.model_dump()
             if hasattr(knowledge_context, "provenance")
             else (knowledge_context.get("provenance") if isinstance(knowledge_context, dict) else None)
         )
-        start_time = time.time()
+        start_time = clock()
         start_iso = datetime.now(timezone.utc).isoformat()
+
+        if not acquire_crawl_lock(candidate_id):
+            return CrawlSummary(
+                snapshot_id=resume_snapshot_id or "",
+                status="blocked",
+                continuation_status="concurrent_busy",
+                parent_snapshot_id=resume_snapshot_id,
+                pages_discovered=0,
+                pages_attempted=0,
+                pages_succeeded=0,
+                pages_failed=0,
+                total_bytes_downloaded=0,
+                duration_seconds=max(0.0, clock() - start_time),
+                started_at=start_iso,
+                completed_at=datetime.now(timezone.utc).isoformat(),
+                content_checksum="",
+                diagnostic_info="Another crawl or Continue Crawl execution is already active for this candidate.",
+            )
+
+        try:
+            return self._crawl_website_locked(
+                candidate_id=candidate_id,
+                clean_domain=clean_domain,
+                company_name=company_name,
+                resume_snapshot_id=resume_snapshot_id,
+                start_time=start_time,
+                start_iso=start_iso,
+                clock=clock,
+            )
+        finally:
+            release_crawl_lock(candidate_id)
+
+    def _crawl_website_locked(
+        self,
+        *,
+        candidate_id: str,
+        clean_domain: str,
+        company_name: str,
+        resume_snapshot_id: Optional[str],
+        start_time: float,
+        start_iso: str,
+        clock: Any,
+    ) -> CrawlSummary:
+        has_durable_frontier = bool(
+            self.snapshot_store and hasattr(self.snapshot_store, "list_frontier_entries")
+        )
+
+        # Reclaim any stale interrupted runs from prior process crash/restart
+        if has_durable_frontier:
+            try:
+                self.snapshot_store.reclaim_interrupted_crawl_runs(candidate_id, now_ts=clock())
+            except Exception as e:
+                logger.warning(f"Failed reclaiming stale crawl runs for {candidate_id}: {e}")
 
         home_url = f"https://{clean_domain}"
         try:
@@ -332,86 +409,268 @@ class WebsiteCrawlerV2:
             return CrawlSummary(
                 snapshot_id="",
                 status="blocked",
+                continuation_status="blocked",
+                parent_snapshot_id=resume_snapshot_id,
                 pages_discovered=0,
                 pages_attempted=0,
                 pages_succeeded=0,
                 pages_failed=1,
                 total_bytes_downloaded=0,
-                duration_seconds=time.time() - start_time,
+                duration_seconds=max(0.0, clock() - start_time),
                 started_at=start_iso,
                 completed_at=datetime.now(timezone.utc).isoformat(),
                 content_checksum="",
                 diagnostic_info=f"SSRF validation blocked domain: {e}",
             )
 
+        # Validate resume snapshot ownership & existence BEFORE any network or DB mutation
+        prior_snap: Optional[ResearchSnapshot] = None
+        page_evidences: List[PageEvidence] = []
+        previous_pages_count = 0
+        next_ev_seq = 1
+        legacy_limitation_note: Optional[str] = None
+
+        if resume_snapshot_id:
+            if not self.snapshot_store:
+                return CrawlSummary(
+                    snapshot_id="",
+                    status="failed",
+                    continuation_status="snapshot_missing",
+                    parent_snapshot_id=resume_snapshot_id,
+                    pages_discovered=0,
+                    pages_attempted=0,
+                    pages_succeeded=0,
+                    pages_failed=0,
+                    total_bytes_downloaded=0,
+                    duration_seconds=max(0.0, clock() - start_time),
+                    started_at=start_iso,
+                    completed_at=datetime.now(timezone.utc).isoformat(),
+                    content_checksum="",
+                    diagnostic_info=f"Snapshot store unavailable for resume_snapshot_id={resume_snapshot_id}.",
+                )
+            prior_snap = self.snapshot_store.get_snapshot_by_id(resume_snapshot_id)
+            if not prior_snap:
+                return CrawlSummary(
+                    snapshot_id="",
+                    status="failed",
+                    continuation_status="snapshot_missing",
+                    parent_snapshot_id=resume_snapshot_id,
+                    pages_discovered=0,
+                    pages_attempted=0,
+                    pages_succeeded=0,
+                    pages_failed=0,
+                    total_bytes_downloaded=0,
+                    duration_seconds=max(0.0, clock() - start_time),
+                    started_at=start_iso,
+                    completed_at=datetime.now(timezone.utc).isoformat(),
+                    content_checksum="",
+                    diagnostic_info=f"Resume snapshot '{resume_snapshot_id}' not found; active state preserved.",
+                )
+            if prior_snap.candidate_id != candidate_id:
+                return CrawlSummary(
+                    snapshot_id="",
+                    status="blocked",
+                    continuation_status="snapshot_mismatch",
+                    parent_snapshot_id=resume_snapshot_id,
+                    pages_discovered=0,
+                    pages_attempted=0,
+                    pages_succeeded=0,
+                    pages_failed=0,
+                    total_bytes_downloaded=0,
+                    duration_seconds=max(0.0, clock() - start_time),
+                    started_at=start_iso,
+                    completed_at=datetime.now(timezone.utc).isoformat(),
+                    content_checksum="",
+                    diagnostic_info=(
+                        f"Snapshot '{resume_snapshot_id}' belongs to '{prior_snap.candidate_id}', "
+                        f"not '{candidate_id}'. Cross-candidate continuation rejected."
+                    ),
+                )
+
+            # Rehydrate prior FETCH_SUCCESS pages and compute strictly unique next EV sequence
+            max_existing_ev = 0
+            for prev_p in (prior_snap.pages or []):
+                m_ev = re.match(r"^EV_(\d+)$", str(prev_p.evidence_id or ""))
+                if m_ev:
+                    max_existing_ev = max(max_existing_ev, int(m_ev.group(1)))
+                if prev_p.retrieval_status == "FETCH_SUCCESS":
+                    page_evidences.append(prev_p)
+                    previous_pages_count += 1
+            next_ev_seq = max(max_existing_ev, len(page_evidences)) + 1
+
         # 1. Parse robots.txt
         r_res = self._fetch_robots_txt(clean_domain)
         if isinstance(r_res, tuple) and len(r_res) == 2:
             rp, robots_diag = r_res
         else:
-            rp, robots_diag = r_res, 'Default allow' 
+            rp, robots_diag = r_res, "Default allow"
 
         # 2. Discover URLs from sitemap.xml
         sitemap_urls = self._discover_sitemap_urls(clean_domain)
 
-        # 3. Frontier Queue: (priority, depth, url, page_type)
-        discovered_urls: Set[str] = set()
-        visited_urls: Set[str] = set()
-        queue: List[Tuple[int, int, str, str]] = []
+        # 3. Hydrate or reconstruct durable crawl frontier
+        frontier_by_url: Dict[str, CrawlFrontierEntry] = {}
+        if has_durable_frontier:
+            for fe in self.snapshot_store.list_frontier_entries(candidate_id, clean_domain):
+                frontier_by_url[fe.normalized_url] = fe
 
-        pages_attempted = 0
-        newly_succeeded = 0
-        pages_failed = 0
-        total_bytes = 0
-        page_evidences: List[PageEvidence] = []
-        skipped_urls: List[str] = []
+        frozen_ctx = self._last_knowledge_provenance
+        new_seed_entries: List[CrawlFrontierEntry] = []
 
-        # If resuming from an existing snapshot, hydrate visited URLs and existing evidence
-        previous_pages_count = 0
-        if resume_snapshot_id and self.snapshot_store:
-            prior_snap = self.snapshot_store.get_snapshot_by_id(resume_snapshot_id)
-            if prior_snap and prior_snap.pages:
-                logger.info(f"Resuming crawl for {clean_domain} from prior snapshot {resume_snapshot_id} ({len(prior_snap.pages)} pages)")
-                for prev_p in prior_snap.pages:
+        # Legacy snapshot fallback reconstruction when durable frontier has no prior rows
+        if prior_snap and prior_snap.pages and not frontier_by_url:
+            reconstructed_links = 0
+            for prev_p in prior_snap.pages:
+                p_norm = normalize_url(prev_p.resolved_url or prev_p.requested_url, clean_domain)
+                if p_norm and p_norm not in frontier_by_url:
                     if prev_p.retrieval_status == "FETCH_SUCCESS":
-                        page_evidences.append(prev_p)
-                        visited_urls.add(prev_p.resolved_url)
-                        if prev_p.requested_url:
-                            visited_urls.add(prev_p.requested_url)
-                        discovered_urls.add(prev_p.resolved_url)
-                        previous_pages_count += 1
-                        # Re-enqueue unvisited outgoing links from prior successful pages
-                        for lk in (prev_p.links or []):
-                            abs_url = urllib.parse.urljoin(prev_p.resolved_url, lk.get("href", ""))
-                            norm_l = normalize_url(abs_url, clean_domain)
-                            if norm_l and norm_l not in discovered_urls and norm_l not in visited_urls:
-                                discovered_urls.add(norm_l)
-                                l_ptype = classify_page_type(norm_l, lk.get("text"))
-                                queue.append((
-                                    score_page_priority(norm_l, l_ptype, 2),
-                                    2,
-                                    norm_l,
-                                    l_ptype
-                                ))
-                    elif prev_p.retrieval_status in ("BLOCKED_UNSAFE", "FETCH_FAILED"):
-                        pages_failed += 1
-                        visited_urls.add(prev_p.resolved_url)
-                        if prev_p.requested_url:
-                            visited_urls.add(prev_p.requested_url)
+                        q = assess_page_evidence_quality(prev_p)
+                        f_state = (
+                            FrontierState.RETRIEVED.value
+                            if q.get("is_ai_eligible")
+                            else FrontierState.INCOMPLETE_EXTRACTION.value
+                        )
+                        fe = CrawlFrontierEntry(
+                            candidate_id=candidate_id,
+                            authorized_domain=clean_domain,
+                            normalized_url=p_norm,
+                            original_url=prev_p.requested_url or prev_p.resolved_url,
+                            discovery_source="legacy_reconstruct",
+                            depth=0 if p_norm.rstrip("/") == home_url.rstrip("/") else 1,
+                            page_type=prev_p.page_type or "OTHER",
+                            priority_score=score_page_priority(p_norm, prev_p.page_type or "OTHER", 1),
+                            frontier_state=f_state,
+                            retrieval_status=prev_p.retrieval_status,
+                            extraction_quality_status=q.get("quality_status"),
+                            http_status=prev_p.http_status,
+                            attempt_count=1,
+                            last_attempt_at=prev_p.retrieved_at,
+                            source_snapshot_id=prior_snap.snapshot_id,
+                            last_snapshot_id=prior_snap.snapshot_id,
+                            frozen_context_json=frozen_ctx,
+                        )
+                        frontier_by_url[p_norm] = fe
+                        new_seed_entries.append(fe)
+                    else:
+                        err_cls, f_st, retry_el, next_retry = classify_retrieval_failure(
+                            http_status=prev_p.http_status,
+                            error_message=prev_p.error_message,
+                            attempt_count=1,
+                            max_retry_attempts=self.budget.max_retries_per_url,
+                            now_ts=clock(),
+                        )
+                        fe = CrawlFrontierEntry(
+                            candidate_id=candidate_id,
+                            authorized_domain=clean_domain,
+                            normalized_url=p_norm,
+                            original_url=prev_p.requested_url or prev_p.resolved_url,
+                            discovery_source="legacy_reconstruct",
+                            depth=1,
+                            page_type=prev_p.page_type or "OTHER",
+                            priority_score=score_page_priority(p_norm, prev_p.page_type or "OTHER", 1),
+                            frontier_state=f_st.value,
+                            retrieval_status=prev_p.retrieval_status,
+                            http_status=prev_p.http_status,
+                            attempt_count=1,
+                            last_attempt_at=prev_p.retrieved_at,
+                            last_error_class=err_cls.value,
+                            last_error_message=sanitize_diagnostic_message(prev_p.error_message),
+                            retry_eligible=retry_el,
+                            next_eligible_retry_at=next_retry,
+                            source_snapshot_id=prior_snap.snapshot_id,
+                            last_snapshot_id=prior_snap.snapshot_id,
+                            frozen_context_json=frozen_ctx,
+                        )
+                        frontier_by_url[p_norm] = fe
+                        new_seed_entries.append(fe)
 
-        # Add homepage if not already visited
+                if prev_p.retrieval_status == "FETCH_SUCCESS":
+                    for lk in (prev_p.links or []):
+                        raw_href = lk.get("href", "") if isinstance(lk, dict) else ""
+                        if not raw_href:
+                            continue
+                        abs_url = urllib.parse.urljoin(prev_p.resolved_url or home_url, raw_href)
+                        norm_l = normalize_url(abs_url, clean_domain)
+                        if norm_l and norm_l not in frontier_by_url and len(frontier_by_url) < self.budget.max_discovered_urls:
+                            l_ptype = classify_page_type(norm_l, lk.get("text") if isinstance(lk, dict) else None)
+                            fe_l = CrawlFrontierEntry(
+                                candidate_id=candidate_id,
+                                authorized_domain=clean_domain,
+                                normalized_url=norm_l,
+                                original_url=abs_url,
+                                discovery_source="legacy_reconstruct",
+                                parent_url=prev_p.resolved_url,
+                                depth=2,
+                                page_type=l_ptype,
+                                priority_score=score_page_priority(norm_l, l_ptype, 2),
+                                frontier_state=FrontierState.PENDING.value,
+                                source_snapshot_id=prior_snap.snapshot_id,
+                                frozen_context_json=frozen_ctx,
+                            )
+                            frontier_by_url[norm_l] = fe_l
+                            new_seed_entries.append(fe_l)
+                            reconstructed_links += 1
+
+            if reconstructed_links == 0:
+                legacy_limitation_note = (
+                    "Legacy snapshot had no saved frontier metadata and exposed no additional in-scope links; "
+                    "existing snapshot preserved."
+                )
+
+        # Seed homepage if not already in frontier
         norm_home = normalize_url(home_url, clean_domain) or home_url
-        if norm_home not in visited_urls:
-            discovered_urls.add(norm_home)
-            queue.append((score_page_priority(norm_home, "home", 0), 0, norm_home, "home"))
+        if norm_home not in frontier_by_url:
+            fe_home = CrawlFrontierEntry(
+                candidate_id=candidate_id,
+                authorized_domain=clean_domain,
+                normalized_url=norm_home,
+                original_url=home_url,
+                discovery_source="seed_home",
+                depth=0,
+                page_type="home",
+                priority_score=score_page_priority(norm_home, "home", 0),
+                frontier_state=FrontierState.PENDING.value,
+                source_snapshot_id=resume_snapshot_id,
+                frozen_context_json=frozen_ctx,
+            )
+            frontier_by_url[norm_home] = fe_home
+            new_seed_entries.append(fe_home)
 
-        # Add sitemap URLs
+        # Seed sitemap URLs not yet in frontier
         for sm_url in sitemap_urls:
+            if len(frontier_by_url) >= self.budget.max_discovered_urls:
+                break
             norm_sm = normalize_url(sm_url, clean_domain)
-            if norm_sm and norm_sm not in visited_urls and norm_sm not in discovered_urls:
+            if norm_sm and norm_sm not in frontier_by_url:
                 ptype = classify_page_type(norm_sm)
-                discovered_urls.add(norm_sm)
-                queue.append((score_page_priority(norm_sm, ptype, 1), 1, norm_sm, ptype))
+                fe_sm = CrawlFrontierEntry(
+                    candidate_id=candidate_id,
+                    authorized_domain=clean_domain,
+                    normalized_url=norm_sm,
+                    original_url=sm_url,
+                    discovery_source="sitemap",
+                    depth=1,
+                    page_type=ptype,
+                    priority_score=score_page_priority(norm_sm, ptype, 1),
+                    frontier_state=FrontierState.PENDING.value,
+                    source_snapshot_id=resume_snapshot_id,
+                    frozen_context_json=frozen_ctx,
+                )
+                frontier_by_url[norm_sm] = fe_sm
+                new_seed_entries.append(fe_sm)
+
+        if has_durable_frontier and new_seed_entries:
+            self.snapshot_store.upsert_frontier_entries(new_seed_entries, allow_state_overwrite=False)
+
+        run_id: Optional[str] = None
+        if has_durable_frontier:
+            run_id = self.snapshot_store.start_crawl_run(
+                candidate_id=candidate_id,
+                authorized_domain=clean_domain,
+                parent_snapshot_id=resume_snapshot_id,
+                requested_max_pages=self.budget.max_pages,
+                previous_pages_count=previous_pages_count,
+            )
 
         # Check crawl-delay from robots.txt if available
         effective_delay = self.budget.crawl_delay_seconds
@@ -419,55 +678,187 @@ class WebsiteCrawlerV2:
             try:
                 r_delay = rp.crawl_delay("SalesAI-Research")
                 if r_delay and r_delay > effective_delay:
-                    effective_delay = min(r_delay, 2.0)  # Bound crawl-delay to max 2s
+                    effective_delay = min(r_delay, 2.0)
             except Exception:
                 pass
 
-        # 4. Crawl Loop: Governed by newly_succeeded < self.budget.max_pages (P0-A Fix)
-        while queue and newly_succeeded < self.budget.max_pages:
-            # Check total timeout
-            if (time.time() - start_time) > self.budget.total_timeout_seconds:
+        # Helper to collect currently eligible URLs from frontier_by_url
+        def _is_entry_eligible(entry: CrawlFrontierEntry, now_ts: float) -> bool:
+            if entry.frontier_state == FrontierState.PENDING.value:
+                return True
+            if (
+                entry.frontier_state == FrontierState.TRANSIENT_FAILURE.value
+                and entry.retry_eligible
+                and is_retry_window_elapsed(entry.next_eligible_retry_at, now_ts=now_ts)
+            ):
+                return True
+            return False
+
+        def _count_frontier_states() -> Dict[str, int]:
+            pending_c = 0
+            retry_el_c = 0
+            terminal_c = 0
+            incomplete_c = 0
+            for fe in frontier_by_url.values():
+                if fe.frontier_state == FrontierState.PENDING.value:
+                    pending_c += 1
+                elif fe.frontier_state == FrontierState.TRANSIENT_FAILURE.value:
+                    if fe.retry_eligible:
+                        retry_el_c += 1
+                    else:
+                        terminal_c += 1
+                elif fe.frontier_state == FrontierState.TERMINAL_FAILURE.value:
+                    terminal_c += 1
+                elif fe.frontier_state == FrontierState.INCOMPLETE_EXTRACTION.value:
+                    incomplete_c += 1
+            return {
+                "pending": pending_c,
+                "retry_eligible": retry_el_c,
+                "remaining": pending_c + retry_el_c,
+                "terminal": terminal_c,
+                "incomplete": incomplete_c,
+            }
+
+        def _count_usable_pages() -> int:
+            return sum(
+                1
+                for pe in page_evidences
+                if pe.retrieval_status == "FETCH_SUCCESS" and assess_page_evidence_quality(pe).get("is_ai_eligible")
+            )
+
+        # Pre-loop check: if resuming and no eligible URLs exist right now, return cleanly without redundant snapshot
+        initial_eligible = [fe for fe in frontier_by_url.values() if _is_entry_eligible(fe, clock())]
+        if resume_snapshot_id and not initial_eligible:
+            counts = _count_frontier_states()
+            usable_c = _count_usable_pages()
+            completed_iso = datetime.now(timezone.utc).isoformat()
+            if counts["remaining"] == 0:
+                cont_status = "frontier_exhausted"
+                crawl_status = "complete"
+                diag = (
+                    f"Frontier exhausted: 0 pending URLs remaining. "
+                    f"Preserved active snapshot {resume_snapshot_id} ({previous_pages_count} retrieved, {usable_c} usable)."
+                )
+            else:
+                cont_status = "no_eligible_pending"
+                crawl_status = "partial"
+                diag = (
+                    f"No URLs currently eligible for retry ({counts['retry_eligible']} transient failure(s) awaiting backoff window). "
+                    f"Preserved active snapshot {resume_snapshot_id}."
+                )
+            if legacy_limitation_note:
+                diag += f" Note: {legacy_limitation_note}"
+            if run_id and has_durable_frontier:
+                self.snapshot_store.finish_crawl_run(
+                    run_id,
+                    status=cont_status.upper(),
+                    result_snapshot_id=resume_snapshot_id,
+                    previous_pages_count=previous_pages_count,
+                    newly_retrieved_count=0,
+                    usable_content_count=usable_c,
+                    remaining_frontier_count=counts["remaining"],
+                    retry_eligible_failures_count=counts["retry_eligible"],
+                    terminal_failures_count=counts["terminal"],
+                    incomplete_extraction_count=counts["incomplete"],
+                    diagnostic_summary=diag,
+                )
+            return CrawlSummary(
+                snapshot_id=resume_snapshot_id,
+                status=crawl_status,
+                continuation_status=cont_status,
+                parent_snapshot_id=resume_snapshot_id,
+                pages_discovered=len(frontier_by_url),
+                pages_attempted=0,
+                pages_succeeded=previous_pages_count,
+                pages_failed=0,
+                total_bytes_downloaded=0,
+                duration_seconds=max(0.0, clock() - start_time),
+                started_at=start_iso,
+                completed_at=completed_iso,
+                content_checksum=prior_snap.content_checksum if prior_snap else "",
+                diagnostic_info=diag,
+                page_evidences=page_evidences,
+                previous_pages_count=previous_pages_count,
+                newly_fetched_count=0,
+                remaining_urls_count=counts["remaining"],
+                robots_status=robots_diag,
+                usable_content_count=usable_c,
+                retry_eligible_failures_count=counts["retry_eligible"],
+                terminal_failures_count=counts["terminal"],
+                incomplete_extraction_count=counts["incomplete"],
+                legacy_limitation_note=legacy_limitation_note,
+            )
+
+        # 4. Bounded Crawl Loop: max_pages, max_http_attempts, timeout, and total bytes
+        max_http_attempts = (
+            self.budget.max_http_attempts
+            if self.budget.max_http_attempts > 0
+            else max(self.budget.max_pages * 3, self.budget.max_pages + 10)
+        )
+        pages_attempted = 0
+        newly_succeeded = 0
+        pages_failed = 0
+        total_bytes = 0
+        attempted_this_run: Set[str] = set()
+
+        while newly_succeeded < self.budget.max_pages and pages_attempted < max_http_attempts:
+            now_ts = clock()
+            if (now_ts - start_time) > self.budget.total_timeout_seconds:
                 logger.info(f"Crawl total timeout reached ({self.budget.total_timeout_seconds}s) for {clean_domain}")
                 break
-
-            # Check total byte budget
             if total_bytes >= self.budget.max_total_bytes:
                 logger.info(f"Crawl total byte limit reached ({self.budget.max_total_bytes} bytes) for {clean_domain}")
                 break
 
-            # Check discovery inventory cap
-            if len(discovered_urls) >= self.budget.max_discovered_urls:
-                logger.info(f"Crawl discovered URL inventory cap reached ({self.budget.max_discovered_urls})")
+            eligible_candidates = [
+                fe
+                for fe in frontier_by_url.values()
+                if fe.normalized_url not in attempted_this_run and _is_entry_eligible(fe, now_ts)
+            ]
+            if not eligible_candidates:
+                break
 
-            # Sort queue by priority descending
-            queue.sort(key=lambda x: x[0], reverse=True)
-            prio, depth, cur_url, cur_ptype = queue.pop(0)
-
-            if cur_url in visited_urls:
-                continue
-            visited_urls.add(cur_url)
+            eligible_candidates.sort(key=lambda e: (-e.priority_score, e.depth, e.normalized_url))
+            entry = eligible_candidates[0]
+            cur_url = entry.normalized_url
+            cur_ptype = entry.page_type
+            depth = entry.depth
+            attempted_this_run.add(cur_url)
 
             # Check robots.txt rules
             if rp and not rp.can_fetch("SalesAI-Research", cur_url):
-                skipped_urls.append(cur_url)
+                entry.frontier_state = FrontierState.SECURITY_BLOCKED.value
+                entry.retrieval_status = "ROBOTS_DISALLOWED"
+                entry.last_error_class = RetrievalErrorClass.ROBOTS_DISALLOWED.value
+                entry.last_error_message = "Disallowed by robots.txt"
+                entry.retry_eligible = False
+                entry.next_eligible_retry_at = None
+                entry.attempt_count += 1
+                entry.last_attempt_at = datetime.now(timezone.utc).isoformat()
+                entry.updated_at = entry.last_attempt_at
+                if has_durable_frontier:
+                    self.snapshot_store.upsert_frontier_entries([entry], allow_state_overwrite=True)
                 continue
 
-            # Respect rate limit / crawl delay
             if effective_delay > 0:
                 time.sleep(effective_delay)
 
-            # Fetch page
+            # Fetch page (strictly outside any DB transaction)
             pages_attempted += 1
             self._current_authorized_domain = clean_domain
-            fetch_res = self._fetch_page(cur_url, cur_ptype)
+            fetch_res = self._fetch_page(cur_url, cur_ptype, authorized_domain=clean_domain)
+            attempt_iso = datetime.now(timezone.utc).isoformat()
+            entry.attempt_count += 1
+            entry.last_attempt_at = attempt_iso
+            entry.updated_at = attempt_iso
 
             if fetch_res.status == "FETCH_SUCCESS":
                 newly_succeeded += 1
                 raw_bytes_len = len(fetch_res.raw_html.encode("utf-8")) if fetch_res.raw_html else 0
                 total_bytes += raw_bytes_len
 
-                # Record page evidence with separated body/raw/quality identity (PHASE-02B-01)
-                ev_id = f"EV_{len(page_evidences) + 1:02d}"
+                ev_id = f"EV_{next_ev_seq:02d}"
+                next_ev_seq += 1
                 eq_status = getattr(fetch_res, "extraction_quality_status", None)
                 eq_json = getattr(fetch_res, "extraction_quality_json", None)
                 body_sha = getattr(fetch_res, "body_content_sha256", None)
@@ -475,12 +866,12 @@ class WebsiteCrawlerV2:
                 if body_sha:
                     c_hash = body_sha
                 elif eq_status and eq_status != ExtractionQualityStatus.CONTENT_VALID.value:
-                    # Non-eligible pages must never collide as exact duplicates across distinct URLs
                     c_hash = hashlib.sha256(
                         f"non_eligible:{eq_status}:{cur_url}:{raw_sha or ''}".encode("utf-8")
                     ).hexdigest()
                 else:
                     c_hash = hashlib.sha256((fetch_res.text_content or "").encode("utf-8")).hexdigest()
+
                 pe = PageEvidence(
                     snapshot_id="",
                     evidence_id=ev_id,
@@ -489,7 +880,7 @@ class WebsiteCrawlerV2:
                     page_type=fetch_res.page_type,
                     http_status=fetch_res.http_status,
                     retrieval_status=fetch_res.status,
-                    retrieved_at=datetime.now(timezone.utc).isoformat(),
+                    retrieved_at=attempt_iso,
                     title=fetch_res.title,
                     meta_description=fetch_res.meta_description,
                     content_sha256=c_hash,
@@ -506,25 +897,79 @@ class WebsiteCrawlerV2:
                 )
                 page_evidences.append(pe)
 
-                # Discover new links if depth budget and inventory cap allow
-                if depth < self.budget.max_depth and len(discovered_urls) < self.budget.max_discovered_urls:
+                # Separate HTTP retrieval success from extraction quality (02B-01 retention)
+                is_incomplete_ext = bool(eq_status and eq_status in NON_ELIGIBLE_QUALITY_STATES)
+                entry.frontier_state = (
+                    FrontierState.INCOMPLETE_EXTRACTION.value
+                    if is_incomplete_ext
+                    else FrontierState.RETRIEVED.value
+                )
+                entry.retrieval_status = fetch_res.status
+                entry.extraction_quality_status = eq_status
+                entry.http_status = fetch_res.http_status
+                entry.page_type = fetch_res.page_type
+                entry.last_error_class = None
+                entry.last_error_message = None
+                entry.retry_eligible = False
+                entry.next_eligible_retry_at = None
+
+                # Discover new links within depth & inventory bounds
+                newly_discovered: List[CrawlFrontierEntry] = []
+                if depth < self.budget.max_depth and len(frontier_by_url) < self.budget.max_discovered_urls:
                     for lk in fetch_res.links:
+                        if len(frontier_by_url) >= self.budget.max_discovered_urls:
+                            break
                         raw_href = lk.get("href", "")
                         abs_url = urllib.parse.urljoin(cur_url, raw_href)
                         norm_l = normalize_url(abs_url, clean_domain)
-                        if norm_l and norm_l not in discovered_urls and norm_l not in visited_urls:
-                            discovered_urls.add(norm_l)
+                        if norm_l and norm_l not in frontier_by_url:
                             l_ptype = classify_page_type(norm_l, lk.get("text"))
-                            queue.append((
-                                score_page_priority(norm_l, l_ptype, depth + 1),
-                                depth + 1,
-                                norm_l,
-                                l_ptype
-                            ))
+                            fe_new = CrawlFrontierEntry(
+                                candidate_id=candidate_id,
+                                authorized_domain=clean_domain,
+                                normalized_url=norm_l,
+                                original_url=abs_url,
+                                discovery_source="page_link",
+                                parent_url=cur_url,
+                                depth=depth + 1,
+                                page_type=l_ptype,
+                                priority_score=score_page_priority(norm_l, l_ptype, depth + 1),
+                                frontier_state=FrontierState.PENDING.value,
+                                source_snapshot_id=resume_snapshot_id,
+                                frozen_context_json=frozen_ctx,
+                            )
+                            frontier_by_url[norm_l] = fe_new
+                            newly_discovered.append(fe_new)
+
+                if has_durable_frontier:
+                    self.snapshot_store.upsert_frontier_entries([entry], allow_state_overwrite=True)
+                    if newly_discovered:
+                        self.snapshot_store.upsert_frontier_entries(newly_discovered, allow_state_overwrite=False)
             else:
                 pages_failed += 1
+                err_cls, f_st, retry_el, next_retry = classify_retrieval_failure(
+                    exc=getattr(fetch_res, "fetch_exception", None),
+                    http_status=getattr(fetch_res, "http_status", None),
+                    headers=getattr(fetch_res, "response_headers", None),
+                    error_message=fetch_res.error_message,
+                    attempt_count=entry.attempt_count,
+                    max_retry_attempts=self.budget.max_retries_per_url,
+                    now_ts=clock(),
+                )
+                entry.frontier_state = f_st.value
+                entry.retrieval_status = fetch_res.status
+                entry.http_status = getattr(fetch_res, "http_status", 0)
+                entry.last_error_class = err_cls.value
+                entry.last_error_message = sanitize_diagnostic_message(fetch_res.error_message)
+                entry.retry_eligible = retry_el
+                entry.next_eligible_retry_at = next_retry
+
+                if has_durable_frontier:
+                    self.snapshot_store.upsert_frontier_entries([entry], allow_state_overwrite=True)
+
                 if fetch_res.status in ("BLOCKED_UNSAFE", "FETCH_FAILED"):
-                    ev_id = f"EV_{len(page_evidences) + 1:02d}"
+                    ev_id = f"EV_{next_ev_seq:02d}"
+                    next_ev_seq += 1
                     pe = PageEvidence(
                         snapshot_id="",
                         evidence_id=ev_id,
@@ -533,7 +978,7 @@ class WebsiteCrawlerV2:
                         page_type=cur_ptype,
                         http_status=getattr(fetch_res, "http_status", 0),
                         retrieval_status=fetch_res.status,
-                        retrieved_at=datetime.now(timezone.utc).isoformat(),
+                        retrieved_at=attempt_iso,
                         title=None,
                         meta_description=None,
                         content_sha256="0" * 64,
@@ -546,29 +991,42 @@ class WebsiteCrawlerV2:
                     )
                     page_evidences.append(pe)
 
-        duration = time.time() - start_time
+        duration = max(0.0, clock() - start_time)
         completed_iso = datetime.now(timezone.utc).isoformat()
         total_succeeded = previous_pages_count + newly_succeeded
+        counts = _count_frontier_states()
+        usable_c = _count_usable_pages()
 
-        # Determine crawl status:
-        # P0-A: Never claim complete when frontier queue remains unexhausted
+        # Determine crawl & continuation status
         if total_succeeded == 0:
             crawl_status = "failed"
-        elif not queue:
+            cont_status = "failed"
+        elif counts["remaining"] == 0:
             crawl_status = "complete"
+            cont_status = "frontier_exhausted" if resume_snapshot_id else "completed"
         else:
             crawl_status = "partial"
+            cont_status = "partial" if newly_succeeded > 0 else "no_eligible_pending"
 
-        # Persist snapshot if at least 1 page succeeded
+        diag = (
+            f"Crawl {crawl_status} ({cont_status}): Previous pages={previous_pages_count}, "
+            f"Newly fetched={newly_succeeded}, Usable={usable_c}, Total succeeded={total_succeeded}, "
+            f"Remaining frontier={counts['remaining']} (pending={counts['pending']}, retryable={counts['retry_eligible']}), "
+            f"Terminal failures={counts['terminal']}, Incomplete extraction={counts['incomplete']}, "
+            f"Discovered inventory={len(frontier_by_url)}, Robots: {robots_diag}."
+        )
+        if legacy_limitation_note:
+            diag += f" Note: {legacy_limitation_note}"
+
+        # Snapshot safety:
+        # - On resume with 0 newly retrieved pages, preserve existing active snapshot (do NOT replace it!)
+        # - On newly retrieved pages > 0 (or fresh crawl with pages > 0), create immutable child snapshot
         snapshot_id = ""
         combined_checksum = ""
-        diag = (
-            f"Crawl {crawl_status}: Previous pages={previous_pages_count}, Newly fetched={newly_succeeded}, "
-            f"Total succeeded={total_succeeded}, Remaining frontier={len(queue)}, Discovered inventory={len(discovered_urls)}, "
-            f"Robots: {robots_diag}."
-        )
-
-        if total_succeeded > 0:
+        if resume_snapshot_id and newly_succeeded == 0:
+            snapshot_id = resume_snapshot_id
+            combined_checksum = prior_snap.content_checksum if prior_snap else ""
+        elif total_succeeded > 0 and self.snapshot_store:
             snapshot = self.snapshot_store.create_snapshot(
                 candidate_id=candidate_id,
                 canonical_domain=clean_domain,
@@ -576,16 +1034,32 @@ class WebsiteCrawlerV2:
                 pages=page_evidences,
                 research_status=crawl_status,
                 diagnostic_info=diag,
+                parent_snapshot_id=resume_snapshot_id,
             )
             snapshot_id = snapshot.snapshot_id
             combined_checksum = snapshot.content_checksum
-        else:
-            combined_checksum = ""
+
+        if run_id and has_durable_frontier:
+            self.snapshot_store.finish_crawl_run(
+                run_id,
+                status=cont_status.upper(),
+                result_snapshot_id=snapshot_id or resume_snapshot_id,
+                previous_pages_count=previous_pages_count,
+                newly_retrieved_count=newly_succeeded,
+                usable_content_count=usable_c,
+                remaining_frontier_count=counts["remaining"],
+                retry_eligible_failures_count=counts["retry_eligible"],
+                terminal_failures_count=counts["terminal"],
+                incomplete_extraction_count=counts["incomplete"],
+                diagnostic_summary=diag,
+            )
 
         return CrawlSummary(
             snapshot_id=snapshot_id,
             status=crawl_status,
-            pages_discovered=len(discovered_urls),
+            continuation_status=cont_status,
+            parent_snapshot_id=resume_snapshot_id,
+            pages_discovered=len(frontier_by_url),
             pages_attempted=pages_attempted,
             pages_succeeded=total_succeeded,
             pages_failed=pages_failed,
@@ -598,8 +1072,13 @@ class WebsiteCrawlerV2:
             page_evidences=page_evidences,
             previous_pages_count=previous_pages_count,
             newly_fetched_count=newly_succeeded,
-            remaining_urls_count=len(queue),
+            remaining_urls_count=counts["remaining"],
             robots_status=robots_diag,
+            usable_content_count=usable_c,
+            retry_eligible_failures_count=counts["retry_eligible"],
+            terminal_failures_count=counts["terminal"],
+            incomplete_extraction_count=counts["incomplete"],
+            legacy_limitation_note=legacy_limitation_note,
         )
 
     def _fetch_robots_txt(self, domain: str) -> Tuple[Optional[urllib.robotparser.RobotFileParser], str]:
@@ -750,8 +1229,16 @@ class WebsiteCrawlerV2:
         except SSRFValidationError as e:
             res.status = "BLOCKED_UNSAFE"
             res.error_message = str(e)
+            res.fetch_exception = e
+        except urllib.error.HTTPError as e:
+            res.status = "FETCH_FAILED"
+            res.http_status = int(getattr(e, "code", 0) or 0)
+            res.error_message = f"HTTP {res.http_status}: {getattr(e, 'reason', '')}".strip()
+            res.response_headers = dict(e.headers.items()) if getattr(e, "headers", None) else {}
+            res.fetch_exception = e
         except Exception as e:
             res.status = "FETCH_FAILED"
             res.error_message = str(e)
+            res.fetch_exception = e
 
         return res

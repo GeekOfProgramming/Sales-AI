@@ -500,6 +500,27 @@
   {% set eq = sm.extraction_quality_summary if sm.extraction_quality_summary is defined else None %}
   <!-- AI Page Selection & Extraction Quality Summary -->
   <div style="margin-top: 0.75rem; padding-top: 0.75rem; border-top: 1px dashed var(--border-color); font-size: 0.82rem;">
+    {% if frontier_view and frontier_view.has_frontier %}
+    {% set lr = frontier_view.latest_run %}
+    <div style="display: flex; align-items: center; flex-wrap: wrap; gap: 0.45rem; margin-bottom: 0.5rem;">
+      <span style="font-weight: 700; color: var(--text-primary);">🧭 Crawl Frontier &amp; Continuation:</span>
+      {% if lr %}
+      <span class="badge" style="background-color: #334155; color: #fff;">Prev: {{ lr.previous_pages_count }} &bull; New: +{{ lr.newly_retrieved_count }}</span>
+      <span class="badge" style="background-color: #0369a1; color: #fff;">Status: {{ lr.status }}</span>
+      {% endif %}
+      <span class="badge" style="background-color: #15803d; color: #fff;">Usable: {{ frontier_view.retrieved_usable_count }}</span>
+      <span class="badge" style="background-color: {% if frontier_view.frontier_exhausted %}#15803d{% else %}#0284c7{% endif %}; color: #fff;">
+        {% if frontier_view.frontier_exhausted %}Frontier Exhausted (0 remaining){% else %}Remaining Frontier: {{ frontier_view.remaining_frontier_count }}{% endif %}
+      </span>
+      <span class="badge" style="background-color: {% if frontier_view.retry_eligible_failures_count > 0 %}#d97706{% else %}#64748b{% endif %}; color: #fff;">Retry-Eligible: {{ frontier_view.retry_eligible_failures_count }}</span>
+      <span class="badge" style="background-color: {% if frontier_view.terminal_failures_count > 0 %}#b45309{% else %}#64748b{% endif %}; color: #fff;">Terminal Failures: {{ frontier_view.terminal_failures_count }}</span>
+      <span class="badge" style="background-color: {% if frontier_view.incomplete_extraction_count > 0 %}#d97706{% else %}#64748b{% endif %}; color: #fff;">Incomplete Extraction: {{ frontier_view.incomplete_extraction_count }}</span>
+      {% if snapshot %}
+      <span class="badge" style="background-color: #f1f5f9; color: #334155; border: 1px solid #cbd5e1;">Active Snapshot: {{ snapshot.snapshot_id }}</span>
+      {% endif %}
+    </div>
+    {% endif %}
+
     {% if eq %}
     <div style="display: flex; align-items: center; flex-wrap: wrap; gap: 0.45rem; margin-bottom: 0.5rem;">
       <span style="font-weight: 700; color: var(--text-primary);">📄 Extraction Quality:</span>

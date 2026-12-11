@@ -6379,6 +6379,16 @@ async def candidate_research_view(
             "can_retry_first_chunk": (c_done == 0 and c_unc > 0 and latest_analysis.status in ("TIMEOUT", "FAILED")),
         }
 
+    # Read-only durable crawl frontier & continuation status (PHASE-02B-02; zero mutations on GET)
+    frontier_view = None
+    try:
+        from sales_engine.candidates.candidate_store import canonicalize_domain
+        dom_for_frontier = canonicalize_domain(getattr(cand, "company_domain", None) or getattr(cand, "domain", None) or "")
+        if dom_for_frontier:
+            frontier_view = snap_store.get_frontier_summary(candidate_id, dom_for_frontier)
+    except Exception:
+        frontier_view = None
+
     return render_console_template(
         request=request,
         name="company_research_review.html",
@@ -6401,6 +6411,7 @@ async def candidate_research_view(
             "analysis_preflight": analysis_preflight,
             "analysis_auth_token": analysis_auth_token,
             "budget_view": budget_view,
+            "frontier_view": frontier_view,
             "pipeline_status": pipeline_status,
             "chunk_stats": chunk_stats,
             "is_malformed_contact_email": is_malformed_contact_email(current_reg.contact_email_addresses if current_reg else None),
@@ -6468,10 +6479,44 @@ async def crawl_candidate_website_action(
             resume_snapshot_id=resume_snap_id,
         )
     except Exception as exc:
+        from sales_engine.research.crawl_frontier import sanitize_diagnostic_message
         diag_id = f"diag_{uuid.uuid4().hex[:10]}"
         logger.error(f"Website crawler execution failed for {candidate_id} [{diag_id}]: {exc}", exc_info=True)
+        safe_reason = sanitize_diagnostic_message(f"{type(exc).__name__}: {exc}", max_len=140)
         return RedirectResponse(
-            f"/sales/candidates/{candidate_id}/research?error=Website+crawl+could+not+be+completed.+Reference:+{diag_id}",
+            f"/sales/candidates/{candidate_id}/research?error={quote(f'Website crawl could not be completed ({safe_reason}). Reference: {diag_id}')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    cont_status = getattr(summary, "continuation_status", "completed")
+    if cont_status == "concurrent_busy":
+        return RedirectResponse(
+            f"/sales/candidates/{candidate_id}/research?error={quote('Another crawl or Continue Crawl is already running for this candidate. Please wait for it to finish.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+    if cont_status in ("snapshot_missing", "snapshot_mismatch"):
+        return RedirectResponse(
+            f"/sales/candidates/{candidate_id}/research?error={quote(summary.diagnostic_info or 'Invalid continuation snapshot reference.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+    if cont_status == "frontier_exhausted":
+        msg = (
+            f"Frontier exhausted: 0 pending URLs remaining "
+            f"({summary.previous_pages_count} previously retrieved, {summary.newly_fetched_count} newly retrieved, "
+            f"{summary.usable_content_count} usable). Active snapshot: #{summary.snapshot_id}."
+        )
+        return RedirectResponse(
+            f"/sales/candidates/{candidate_id}/research?message={quote(msg)}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+    if cont_status == "no_eligible_pending":
+        msg = (
+            f"No URLs immediately eligible for continuation "
+            f"({summary.retry_eligible_failures_count} transient failure(s) waiting for backoff). "
+            f"Preserved active snapshot #{summary.snapshot_id}."
+        )
+        return RedirectResponse(
+            f"/sales/candidates/{candidate_id}/research?message={quote(msg)}",
             status_code=status.HTTP_303_SEE_OTHER,
         )
 
@@ -6482,11 +6527,15 @@ async def crawl_candidate_website_action(
         )
 
     # Update in-memory session cache with deterministic extraction from newly stored snapshot
-    snapshot = snap_store.get_snapshot_by_id(summary.snapshot_id)
+    snapshot = snap_store.get_snapshot_by_id(summary.snapshot_id) if summary.snapshot_id else None
     if snapshot:
         _RESEARCH_SESSION_CACHE[candidate_id] = load_research_from_snapshot(snapshot, use_llm=False)
 
-    msg = f"Crawl complete: {summary.pages_succeeded} page(s) retrieved and saved in snapshot #{summary.snapshot_id}."
+    msg = (
+        f"Crawl {summary.status}: {summary.pages_succeeded} total page(s) "
+        f"(prev {summary.previous_pages_count}, +{summary.newly_fetched_count} new, {summary.usable_content_count} usable, "
+        f"{summary.remaining_urls_count} remaining in frontier). Active snapshot #{summary.snapshot_id}."
+    )
     return RedirectResponse(
         f"/sales/candidates/{candidate_id}/research?message={quote(msg)}",
         status_code=status.HTTP_303_SEE_OTHER,

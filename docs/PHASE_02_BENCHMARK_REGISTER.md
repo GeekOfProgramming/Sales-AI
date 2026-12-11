@@ -136,8 +136,15 @@
 3. **Negative vs insufficient evidence wording:** Ensure reason strings explicitly separate hard negative exclusions from insufficient evidence in `PHASE-02F`.
 
 ### 7.3 Next Missions (Crawler & Discovery Roadmap)
-- **`PHASE-02B-02` (Next):** Fix Tecnoengineering Continue Crawl unhandled exception (`snap_660d44eecbde4f08` / `diag_17e70dd4c6`) & durable resumable frontier (`28` remaining URLs).
-- **`PHASE-02B-03`:** Verified canonical domain migration (B-HIVE `b-hive.fr` -> `b-hive.group`) preserving SSRF/robots.
+- **`PHASE-02B-02` (Completed — Durable Crawl Frontier & Continue Crawl Reliability):**
+  - **Confirmed Defects Fixed (Synthetic Reproduction):**
+    1. *Duplicate `evidence_id` UNIQUE constraint crash on Resume:* Prior `WebsiteCrawlerV2.crawl_website(..., resume_snapshot_id)` computed `EV_{len(page_evidences)+1:02d}` while omitting failed pages from `page_evidences`. When a prior snapshot had 18/19 retrieved pages + 1 HTTP 404 (matching Tecnoengineering's 18/19 shape), `EV_19` was already taken, causing an unhandled `sqlite3.IntegrityError` on the first newly fetched page. *(Note: the original Tecnoengineering `diag_17e70dd4c6` traceback is unavailable and not fabricated; this defect is independently confirmed via synthetic reproduction.)*
+    2. *Missing snapshot ownership/existence validation* on `resume_snapshot_id`.
+    3. *Ephemeral in-memory frontier* with no durable pending/retry/terminal state, no `HTTPError` status/`Retry-After` classification, and no per-candidate concurrency lock.
+    4. *Redundant/unsafe snapshot replacement* on 0-new-page continuations.
+  - **Synthetic Tecnoengineering-Style Results:** 18/19 retrieved + 1 HTTP 404 + 28 remaining frontier URLs -> `+20` continuation succeeds cleanly (`38` total retrieved, `8` remaining, child snapshot preserves `parent_snapshot_id`, 404 stays `TERMINAL_FAILURE` and is not auto-retried, second `+20` exhausts remaining `8` URLs cleanly into `frontier_exhausted`).
+  - **Remaining Limitations:** Execution lock (`acquire_crawl_lock`) is process-local (appropriate for single-process local Sales-AI; multi-process deployment would require distributed locking); stale SQLite `RUNNING` runs are reclaimed after timeout on restart.
+- **`PHASE-02B-03` (Next):** Canonical Domain Resolution & Verified Website Migration (B-HIVE `cand:domain:b-hive.fr` -> `b-hive.group`, cross-domain scope rejection, 0 retrieved pages; preserve company identity, restrictions, aliases, and research history).
 - **`PHASE-02B-04`:** Bounded JS-rendering fallback for `RENDERING_SUSPECTED` pages & multilingual crawler relevance wiring.
 
 ---

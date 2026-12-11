@@ -152,6 +152,7 @@ class ResearchSnapshot:
     content_checksum: str  # Combined SHA-256 of all page contents
     diagnostic_info: Optional[str] = None
     pages: List[PageEvidence] = field(default_factory=list)
+    parent_snapshot_id: Optional[str] = None
 
 
 class ResearchSnapshotStore:
@@ -353,6 +354,65 @@ class ResearchSnapshotStore:
                 conn.execute("ALTER TABLE page_evidences ADD COLUMN body_content_sha256 TEXT;")
             if "raw_response_sha256" not in cols_pages:
                 conn.execute("ALTER TABLE page_evidences ADD COLUMN raw_response_sha256 TEXT;")
+
+            # Additive idempotent durable crawl frontier & continuation run tables (PHASE-02B-02)
+            conn.executescript("""
+                CREATE TABLE IF NOT EXISTS crawl_frontier_entries (
+                    frontier_entry_id TEXT PRIMARY KEY,
+                    candidate_id TEXT NOT NULL,
+                    authorized_domain TEXT NOT NULL,
+                    normalized_url TEXT NOT NULL,
+                    original_url TEXT NOT NULL,
+                    discovery_source TEXT NOT NULL,
+                    parent_url TEXT,
+                    depth INTEGER NOT NULL DEFAULT 0,
+                    page_type TEXT NOT NULL DEFAULT 'OTHER',
+                    priority_score INTEGER NOT NULL DEFAULT 40,
+                    frontier_state TEXT NOT NULL,
+                    retrieval_status TEXT,
+                    extraction_quality_status TEXT,
+                    http_status INTEGER,
+                    attempt_count INTEGER NOT NULL DEFAULT 0,
+                    last_attempt_at TEXT,
+                    last_error_class TEXT,
+                    last_error_message TEXT,
+                    retry_eligible INTEGER NOT NULL DEFAULT 0,
+                    next_eligible_retry_at TEXT,
+                    source_snapshot_id TEXT,
+                    last_snapshot_id TEXT,
+                    frozen_context_json TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(candidate_id, authorized_domain, normalized_url)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_frontier_candidate_state
+                    ON crawl_frontier_entries (candidate_id, authorized_domain, frontier_state, priority_score DESC);
+
+                CREATE TABLE IF NOT EXISTS crawl_continuation_runs (
+                    run_id TEXT PRIMARY KEY,
+                    candidate_id TEXT NOT NULL,
+                    authorized_domain TEXT NOT NULL,
+                    parent_snapshot_id TEXT,
+                    result_snapshot_id TEXT,
+                    status TEXT NOT NULL,
+                    requested_max_pages INTEGER NOT NULL DEFAULT 20,
+                    previous_pages_count INTEGER NOT NULL DEFAULT 0,
+                    newly_retrieved_count INTEGER NOT NULL DEFAULT 0,
+                    usable_content_count INTEGER NOT NULL DEFAULT 0,
+                    remaining_frontier_count INTEGER NOT NULL DEFAULT 0,
+                    retry_eligible_failures_count INTEGER NOT NULL DEFAULT 0,
+                    terminal_failures_count INTEGER NOT NULL DEFAULT 0,
+                    incomplete_extraction_count INTEGER NOT NULL DEFAULT 0,
+                    diagnostic_summary TEXT,
+                    started_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    completed_at TEXT
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_crawl_runs_candidate
+                    ON crawl_continuation_runs (candidate_id, started_at DESC);
+            """)
             conn.commit()
 
             # Execute transactional migration for analysis_chunk_checkpoints schema & constraints
@@ -484,6 +544,7 @@ class ResearchSnapshotStore:
         diagnostic_info: Optional[str] = None,
         snapshot_id: Optional[str] = None,
         created_at: Optional[str] = None,
+        parent_snapshot_id: Optional[str] = None,
     ) -> ResearchSnapshot:
         """
         Atomically persist a completed or partial research crawl snapshot.
@@ -505,11 +566,18 @@ class ResearchSnapshotStore:
             actual_status = research_status
 
         # Deterministic content checksum across all successful page contents
+        # Also guard against duplicate evidence_id values (PHASE-02B-02 defense-in-depth)
+        used_ev_ids = set()
+        next_ev_seq = 1
         hasher = hashlib.sha256()
-        for idx, p in enumerate(pages, 1):
+        for p in pages:
             p.snapshot_id = sid
-            if not p.evidence_id:
-                p.evidence_id = f"EV_{idx:02d}"
+            if not p.evidence_id or p.evidence_id in used_ev_ids:
+                while f"EV_{next_ev_seq:02d}" in used_ev_ids:
+                    next_ev_seq += 1
+                p.evidence_id = f"EV_{next_ev_seq:02d}"
+                next_ev_seq += 1
+            used_ev_ids.add(p.evidence_id)
             hasher.update(p.evidence_id.encode("utf-8"))
             hasher.update(p.content_sha256.encode("utf-8"))
         combined_checksum = hasher.hexdigest()
@@ -530,6 +598,7 @@ class ResearchSnapshotStore:
             content_checksum=combined_checksum,
             diagnostic_info=diagnostic_info,
             pages=pages,
+            parent_snapshot_id=parent_snapshot_id,
         )
 
         with self._get_connection() as conn:
@@ -1248,6 +1317,22 @@ class ResearchSnapshotStore:
                 )
             )
 
+        parent_sid = None
+        try:
+            lineage_row = conn.execute(
+                """
+                SELECT parent_snapshot_id FROM crawl_continuation_runs
+                WHERE result_snapshot_id = ? AND parent_snapshot_id IS NOT NULL
+                ORDER BY started_at DESC
+                LIMIT 1;
+                """,
+                (sid,),
+            ).fetchone()
+            if lineage_row:
+                parent_sid = lineage_row["parent_snapshot_id"]
+        except Exception:
+            parent_sid = None
+
         return ResearchSnapshot(
             snapshot_id=row["snapshot_id"],
             candidate_id=row["candidate_id"],
@@ -1264,4 +1349,347 @@ class ResearchSnapshotStore:
             content_checksum=row["content_checksum"],
             diagnostic_info=row["diagnostic_info"],
             pages=pages,
+            parent_snapshot_id=parent_sid,
         )
+
+    # ------------------------------------------------------------------
+    # PHASE-02B-02: Durable Crawl Frontier & Continuation Run Persistence
+    # ------------------------------------------------------------------
+
+    def upsert_frontier_entries(
+        self,
+        entries: List[Any],
+        *,
+        allow_state_overwrite: bool = False,
+    ) -> int:
+        """
+        Atomically persist or update durable crawl frontier entries.
+        When allow_state_overwrite=False (e.g. discovering new links), existing
+        entries are NEVER downgraded or overwritten (preventing duplicate URLs or
+        re-queueing already retrieved/terminal URLs).
+        """
+        if not entries:
+            return 0
+        now_iso = datetime.now(timezone.utc).isoformat()
+        affected = 0
+        with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            for e in entries:
+                entry_id = e.ensure_entry_id()
+                c_at = e.created_at or now_iso
+                u_at = e.updated_at or now_iso
+                ctx_json = json.dumps(e.frozen_context_json, ensure_ascii=False) if e.frozen_context_json is not None else None
+                if allow_state_overwrite:
+                    conn.execute(
+                        """
+                        INSERT INTO crawl_frontier_entries (
+                            frontier_entry_id, candidate_id, authorized_domain, normalized_url,
+                            original_url, discovery_source, parent_url, depth, page_type,
+                            priority_score, frontier_state, retrieval_status, extraction_quality_status,
+                            http_status, attempt_count, last_attempt_at, last_error_class,
+                            last_error_message, retry_eligible, next_eligible_retry_at,
+                            source_snapshot_id, last_snapshot_id, frozen_context_json,
+                            created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(candidate_id, authorized_domain, normalized_url) DO UPDATE SET
+                            page_type = excluded.page_type,
+                            priority_score = excluded.priority_score,
+                            frontier_state = excluded.frontier_state,
+                            retrieval_status = excluded.retrieval_status,
+                            extraction_quality_status = excluded.extraction_quality_status,
+                            http_status = excluded.http_status,
+                            attempt_count = excluded.attempt_count,
+                            last_attempt_at = excluded.last_attempt_at,
+                            last_error_class = excluded.last_error_class,
+                            last_error_message = excluded.last_error_message,
+                            retry_eligible = excluded.retry_eligible,
+                            next_eligible_retry_at = excluded.next_eligible_retry_at,
+                            last_snapshot_id = COALESCE(excluded.last_snapshot_id, crawl_frontier_entries.last_snapshot_id),
+                            frozen_context_json = COALESCE(excluded.frozen_context_json, crawl_frontier_entries.frozen_context_json),
+                            updated_at = excluded.updated_at;
+                        """,
+                        (
+                            entry_id, e.candidate_id, e.authorized_domain, e.normalized_url,
+                            e.original_url, e.discovery_source, e.parent_url, int(e.depth), e.page_type,
+                            int(e.priority_score), e.frontier_state, e.retrieval_status, e.extraction_quality_status,
+                            e.http_status, int(e.attempt_count), e.last_attempt_at, e.last_error_class,
+                            e.last_error_message, 1 if e.retry_eligible else 0, e.next_eligible_retry_at,
+                            e.source_snapshot_id, e.last_snapshot_id, ctx_json, c_at, u_at,
+                        ),
+                    )
+                    affected += 1
+                else:
+                    cur = conn.execute(
+                        """
+                        INSERT OR IGNORE INTO crawl_frontier_entries (
+                            frontier_entry_id, candidate_id, authorized_domain, normalized_url,
+                            original_url, discovery_source, parent_url, depth, page_type,
+                            priority_score, frontier_state, retrieval_status, extraction_quality_status,
+                            http_status, attempt_count, last_attempt_at, last_error_class,
+                            last_error_message, retry_eligible, next_eligible_retry_at,
+                            source_snapshot_id, last_snapshot_id, frozen_context_json,
+                            created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                        """,
+                        (
+                            entry_id, e.candidate_id, e.authorized_domain, e.normalized_url,
+                            e.original_url, e.discovery_source, e.parent_url, int(e.depth), e.page_type,
+                            int(e.priority_score), e.frontier_state, e.retrieval_status, e.extraction_quality_status,
+                            e.http_status, int(e.attempt_count), e.last_attempt_at, e.last_error_class,
+                            e.last_error_message, 1 if e.retry_eligible else 0, e.next_eligible_retry_at,
+                            e.source_snapshot_id, e.last_snapshot_id, ctx_json, c_at, u_at,
+                        ),
+                    )
+                    affected += cur.rowcount
+            conn.commit()
+        return affected
+
+    def list_frontier_entries(
+        self,
+        candidate_id: str,
+        authorized_domain: str,
+    ) -> List[Any]:
+        """Load all durable crawl frontier entries for a candidate/domain."""
+        from sales_engine.research.crawl_frontier import CrawlFrontierEntry
+
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM crawl_frontier_entries
+                WHERE candidate_id = ? AND authorized_domain = ?
+                ORDER BY priority_score DESC, depth ASC, normalized_url ASC;
+                """,
+                (candidate_id, authorized_domain),
+            ).fetchall()
+        out = []
+        for r in rows:
+            ctx = None
+            if r["frozen_context_json"]:
+                try:
+                    ctx = json.loads(r["frozen_context_json"])
+                except Exception:
+                    ctx = None
+            out.append(
+                CrawlFrontierEntry(
+                    frontier_entry_id=r["frontier_entry_id"],
+                    candidate_id=r["candidate_id"],
+                    authorized_domain=r["authorized_domain"],
+                    normalized_url=r["normalized_url"],
+                    original_url=r["original_url"],
+                    discovery_source=r["discovery_source"],
+                    parent_url=r["parent_url"],
+                    depth=int(r["depth"]),
+                    page_type=r["page_type"],
+                    priority_score=int(r["priority_score"]),
+                    frontier_state=r["frontier_state"],
+                    retrieval_status=r["retrieval_status"],
+                    extraction_quality_status=r["extraction_quality_status"],
+                    http_status=r["http_status"],
+                    attempt_count=int(r["attempt_count"]),
+                    last_attempt_at=r["last_attempt_at"],
+                    last_error_class=r["last_error_class"],
+                    last_error_message=r["last_error_message"],
+                    retry_eligible=bool(r["retry_eligible"]),
+                    next_eligible_retry_at=r["next_eligible_retry_at"],
+                    source_snapshot_id=r["source_snapshot_id"],
+                    last_snapshot_id=r["last_snapshot_id"],
+                    frozen_context_json=ctx,
+                    created_at=r["created_at"],
+                    updated_at=r["updated_at"],
+                )
+            )
+        return out
+
+    def get_frontier_summary(
+        self,
+        candidate_id: str,
+        authorized_domain: str,
+    ) -> Dict[str, Any]:
+        """Read-only summary of durable frontier state and latest continuation run."""
+        with self._get_connection() as conn:
+            tbl_exists = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='crawl_frontier_entries';"
+            ).fetchone()
+            if not tbl_exists:
+                return {"has_frontier": False}
+
+            rows = conn.execute(
+                """
+                SELECT frontier_state, retry_eligible, COUNT(*) AS cnt
+                FROM crawl_frontier_entries
+                WHERE candidate_id = ? AND authorized_domain = ?
+                GROUP BY frontier_state, retry_eligible;
+                """,
+                (candidate_id, authorized_domain),
+            ).fetchall()
+
+            run_row = conn.execute(
+                """
+                SELECT * FROM crawl_continuation_runs
+                WHERE candidate_id = ? AND authorized_domain = ?
+                ORDER BY started_at DESC
+                LIMIT 1;
+                """,
+                (candidate_id, authorized_domain),
+            ).fetchone()
+
+        pending = 0
+        retrieved = 0
+        retry_eligible_failures = 0
+        transient_exhausted = 0
+        terminal_failures = 0
+        security_blocked = 0
+        incomplete_extraction = 0
+        total = 0
+        for r in rows:
+            st = r["frontier_state"]
+            cnt = int(r["cnt"])
+            total += cnt
+            if st == "PENDING":
+                pending += cnt
+            elif st == "RETRIEVED":
+                retrieved += cnt
+            elif st == "TRANSIENT_FAILURE":
+                if r["retry_eligible"]:
+                    retry_eligible_failures += cnt
+                else:
+                    transient_exhausted += cnt
+            elif st == "TERMINAL_FAILURE":
+                terminal_failures += cnt
+            elif st == "SECURITY_BLOCKED":
+                security_blocked += cnt
+            elif st == "INCOMPLETE_EXTRACTION":
+                incomplete_extraction += cnt
+
+        remaining_actionable = pending + retry_eligible_failures
+        latest_run = dict(run_row) if run_row else None
+        return {
+            "has_frontier": total > 0 or latest_run is not None,
+            "total_discovered": total,
+            "pending_count": pending,
+            "retrieved_usable_count": retrieved,
+            "retry_eligible_failures_count": retry_eligible_failures,
+            "transient_exhausted_count": transient_exhausted,
+            "terminal_failures_count": terminal_failures + transient_exhausted,
+            "security_blocked_count": security_blocked,
+            "incomplete_extraction_count": incomplete_extraction,
+            "remaining_frontier_count": remaining_actionable,
+            "frontier_exhausted": (total > 0 and remaining_actionable == 0),
+            "latest_run": latest_run,
+        }
+
+    def start_crawl_run(
+        self,
+        *,
+        candidate_id: str,
+        authorized_domain: str,
+        parent_snapshot_id: Optional[str],
+        requested_max_pages: int,
+        previous_pages_count: int = 0,
+    ) -> str:
+        run_id = f"crun_{uuid.uuid4().hex[:14]}"
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute(
+                """
+                INSERT INTO crawl_continuation_runs (
+                    run_id, candidate_id, authorized_domain, parent_snapshot_id,
+                    status, requested_max_pages, previous_pages_count,
+                    started_at, updated_at
+                ) VALUES (?, ?, ?, ?, 'RUNNING', ?, ?, ?, ?);
+                """,
+                (
+                    run_id, candidate_id, authorized_domain, parent_snapshot_id,
+                    int(requested_max_pages), int(previous_pages_count), now_iso, now_iso,
+                ),
+            )
+            conn.commit()
+        return run_id
+
+    def finish_crawl_run(
+        self,
+        run_id: str,
+        *,
+        status: str,
+        result_snapshot_id: Optional[str] = None,
+        previous_pages_count: int = 0,
+        newly_retrieved_count: int = 0,
+        usable_content_count: int = 0,
+        remaining_frontier_count: int = 0,
+        retry_eligible_failures_count: int = 0,
+        terminal_failures_count: int = 0,
+        incomplete_extraction_count: int = 0,
+        diagnostic_summary: Optional[str] = None,
+    ) -> None:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute(
+                """
+                UPDATE crawl_continuation_runs
+                SET status = ?,
+                    result_snapshot_id = ?,
+                    previous_pages_count = ?,
+                    newly_retrieved_count = ?,
+                    usable_content_count = ?,
+                    remaining_frontier_count = ?,
+                    retry_eligible_failures_count = ?,
+                    terminal_failures_count = ?,
+                    incomplete_extraction_count = ?,
+                    diagnostic_summary = ?,
+                    updated_at = ?,
+                    completed_at = ?
+                WHERE run_id = ?;
+                """,
+                (
+                    status, result_snapshot_id, int(previous_pages_count),
+                    int(newly_retrieved_count), int(usable_content_count),
+                    int(remaining_frontier_count), int(retry_eligible_failures_count),
+                    int(terminal_failures_count), int(incomplete_extraction_count),
+                    diagnostic_summary, now_iso, now_iso, run_id,
+                ),
+            )
+            conn.commit()
+
+    def reclaim_interrupted_crawl_runs(
+        self,
+        candidate_id: str,
+        *,
+        stale_after_seconds: float = 600.0,
+        now_ts: Optional[float] = None,
+    ) -> int:
+        """Mark stale RUNNING continuation runs as INTERRUPTED so restarts recover cleanly."""
+        import time as _time
+        cur_ts = now_ts if now_ts is not None else _time.time()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        reclaimed = 0
+        with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            rows = conn.execute(
+                "SELECT run_id, updated_at FROM crawl_continuation_runs WHERE candidate_id = ? AND status = 'RUNNING';",
+                (candidate_id,),
+            ).fetchall()
+            for r in rows:
+                try:
+                    dt = datetime.fromisoformat(r["updated_at"].replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    age = cur_ts - dt.timestamp()
+                except Exception:
+                    age = stale_after_seconds + 1.0
+                if age >= stale_after_seconds:
+                    conn.execute(
+                        """
+                        UPDATE crawl_continuation_runs
+                        SET status = 'INTERRUPTED',
+                            diagnostic_summary = COALESCE(diagnostic_summary, 'Interrupted run reclaimed after restart/timeout.'),
+                            updated_at = ?,
+                            completed_at = ?
+                        WHERE run_id = ?;
+                        """,
+                        (now_iso, now_iso, r["run_id"]),
+                    )
+                    reclaimed += 1
+            conn.commit()
+        return reclaimed
