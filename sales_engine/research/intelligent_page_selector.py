@@ -169,6 +169,44 @@ def _extract_factual_anchors(
     return anchors
 
 
+_VOCAB_SIGNAL_SENTENCE_RE = re.compile(
+    r"[^.!?\n]{0,120}\b(?:bim|revit|mep|hvac|ifc|iso[\s\-]?\d{4,5}|soa|qualibat|ospedale|hospital|bridge|ponte|tunnel|data\s*center|tragwerk|statik|fluides|cvc|ingegneria|ingénierie|engineering|progett|réalisations|projekte|karriere|recrutement|lavora\s+con\s+noi|direttore|geschäftsführer|managing\s+director)\b[^.!?\n]{0,120}",
+    re.IGNORECASE,
+)
+_VOCAB_CLASSIFICATION_CACHE: Dict[Tuple[str, str], Tuple[List[str], List[str], List[str]]] = {}
+_VOCAB_CACHE_MAX_SIZE = 512
+
+
+def _build_section_aware_vocab_sample(body: str) -> str:
+    """
+    PHASE-02M-03 Mission 11: Preserve late-page, mid-page, and end-of-page
+    engineering/project/certification/team evidence without full-body regex slowdown.
+    - <= 4,000 chars: full body.
+    - > 4,000 chars: head (1,500) + middle (1,000) + tail (1,500) + fast full-page
+      signal-sentence scan (bounded to 1,500 chars).
+    """
+    if len(body) <= 4000:
+        return body
+    mid = len(body) // 2
+    head = body[:1500]
+    middle = body[max(0, mid - 500) : mid + 500]
+    tail = body[-1500:]
+    # Fast single-pass scan across the entire page for late/mid-page engineering signals
+    sig_hits = []
+    sig_chars = 0
+    for m in _VOCAB_SIGNAL_SENTENCE_RE.finditer(body):
+        frag = m.group(0).strip()
+        if frag and frag not in head and frag not in tail:
+            sig_hits.append(frag)
+            sig_chars += len(frag)
+            if sig_chars >= 1500:
+                break
+    parts = [head, middle, tail]
+    if sig_hits:
+        parts.append(" ".join(sig_hits))
+    return "\n".join(parts)
+
+
 def classify_page_multilabel(
     page: Any,
     intelligence_ctx: FrozenCrawlIntelligenceContext,
@@ -195,24 +233,35 @@ def classify_page_multilabel(
     path_low = (urllib.parse.urlsplit(url).path or "/").lower()
 
     # 2. VocabularyConsumerAdapter analysis strictly grounded in body content
-    # (bounded to first 2,500 chars for fast deterministic classification)
-    vocab_body = intelligence_ctx.vocab_adapter.analyze_for_page_selection(
-        url="",
-        title="",
-        body_text=body[:2500],
-    )
-    matched_concepts = sorted({m.concept_id for m in (vocab_body.matches or [])})
-    pybim_services = sorted({
-        ms.service_id
-        for ms in (getattr(vocab_body, "mapped_services", None) or [])
-        if getattr(ms, "service_id", None)
-    })
-    detected_languages = sorted(
-        set(
-            getattr(vocab_body, "detected_languages", None)
-            or [getattr(m, "language", "") for m in (vocab_body.matches or []) if getattr(m, "language", None)]
+    # Section-aware multi-window + full-page signal extraction + content/vocab-version cache (PHASE-02M-03)
+    vocab_ver = str((intelligence_ctx.provenance or {}).get("vocabulary_version") or "1.0.0")
+    body_fp = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    cache_key = (body_fp, vocab_ver)
+    cached_v = _VOCAB_CLASSIFICATION_CACHE.get(cache_key)
+    if cached_v is not None:
+        matched_concepts, pybim_services, detected_languages = cached_v
+    else:
+        sample_text = _build_section_aware_vocab_sample(body)
+        vocab_body = intelligence_ctx.vocab_adapter.analyze_for_page_selection(
+            url="",
+            title="",
+            body_text=sample_text,
         )
-    )
+        matched_concepts = sorted({m.concept_id for m in (vocab_body.matches or [])})
+        pybim_services = sorted({
+            ms.service_id
+            for ms in (getattr(vocab_body, "mapped_services", None) or [])
+            if getattr(ms, "service_id", None)
+        })
+        detected_languages = sorted(
+            set(
+                getattr(vocab_body, "detected_languages", None)
+                or [getattr(m, "language", "") for m in (vocab_body.matches or []) if getattr(m, "language", None)]
+            )
+        )
+        if len(_VOCAB_CLASSIFICATION_CACHE) >= _VOCAB_CACHE_MAX_SIZE:
+            _VOCAB_CLASSIFICATION_CACHE.clear()
+        _VOCAB_CLASSIFICATION_CACHE[cache_key] = (matched_concepts, pybim_services, detected_languages)
 
     # 3. Body-grounded discipline & semantic labels
     anchors = _extract_factual_anchors(body, structured)

@@ -70,7 +70,7 @@ _USED_AUTH_NONCES: Set[str] = set()
 
 @dataclass(frozen=True)
 class ModelPricing:
-    """Pricing configuration for an LLM provider and model."""
+    """Versioned pricing configuration for an LLM provider and model (PHASE-02M-03)."""
     provider: str
     model: str
     input_usd_per_1m: float
@@ -78,6 +78,31 @@ class ModelPricing:
     billing_tier: str
     source_date: str
     official_source_url: str
+    cached_input_usd_per_1m: Optional[float] = None
+    additional_billable_usd_per_1m: Optional[float] = None
+    request_fee_usd: float = 0.0
+    currency: str = "USD"
+    free_tier_eligible: bool = False
+    pricing_version: str = "2026-12-11.v1"
+    is_verified_pricing: bool = True
+
+    def to_frozen_dict(self) -> Dict[str, Any]:
+        return {
+            "provider": self.provider,
+            "model": self.model,
+            "input_usd_per_1m": self.input_usd_per_1m,
+            "output_usd_per_1m": self.output_usd_per_1m,
+            "cached_input_usd_per_1m": self.cached_input_usd_per_1m,
+            "additional_billable_usd_per_1m": self.additional_billable_usd_per_1m,
+            "request_fee_usd": self.request_fee_usd,
+            "currency": self.currency,
+            "free_tier_eligible": self.free_tier_eligible,
+            "billing_tier": self.billing_tier,
+            "source_date": self.source_date,
+            "official_source_url": self.official_source_url,
+            "pricing_version": self.pricing_version,
+            "is_verified_pricing": self.is_verified_pricing,
+        }
 
 
 # Authoritative Registry of Model Pricing
@@ -146,6 +171,19 @@ MODEL_PRICING_CATALOG: Dict[str, ModelPricing] = {
 }
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+
+
+def get_strict_model_pricing(provider: str, model: Optional[str] = None) -> Optional[ModelPricing]:
+    """
+    Strict pricing lookup for provider-aware admission (PHASE-02M-03).
+    Never substitutes Gemini pricing for another provider and never fabricates
+    conservative fallback prices; returns None when exact pricing is UNKNOWN.
+    """
+    p_norm = (provider or "").strip().lower()
+    m_norm = (model or "").strip().lower()
+    if not p_norm or not m_norm:
+        return None
+    return MODEL_PRICING_CATALOG.get(f"{p_norm}:{m_norm}")
 
 
 def get_model_pricing(provider: str, model: Optional[str] = None) -> ModelPricing:

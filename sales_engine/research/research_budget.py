@@ -24,14 +24,20 @@ MIGRATION_VERSION = "02r_02e_v1"
 MICRO_USD_PER_USD = 1_000_000
 
 # Owner-approved adaptive cumulative research budget ceilings (micro-USD)
+# PHASE-02M-03: Added future ADVANCED_MULTI_AI (USD 0.150) cumulative ceiling;
+# operational default remains STANDARD (USD 0.010) and global BudgetLedger limits
+# (USD 1.00/day, USD 15.00/month, USD 0.10/request) remain strictly enforced.
 BUDGET_LEVELS_MICRO_USD: Dict[str, int] = {
-    "STANDARD": 10_000,   # USD 0.010
-    "EXTENDED": 25_000,   # USD 0.025
-    "DEEP": 50_000,       # USD 0.050
+    "STANDARD": 10_000,            # USD 0.010
+    "EXTENDED": 25_000,            # USD 0.025
+    "DEEP": 50_000,                # USD 0.050
+    "ADVANCED_MULTI_AI": 150_000,  # USD 0.150
 }
 BUDGET_LEVEL_ORDER: Tuple[str, ...] = ("STANDARD", "EXTENDED", "DEEP")
+BUDGET_LEVEL_ORDER_MULTI_AI: Tuple[str, ...] = ("STANDARD", "EXTENDED", "DEEP", "ADVANCED_MULTI_AI")
 DEFAULT_BUDGET_LEVEL = "STANDARD"
-MAX_CYCLE_MICRO_USD = BUDGET_LEVELS_MICRO_USD["DEEP"]  # USD 0.050
+MAX_CYCLE_MICRO_USD = BUDGET_LEVELS_MICRO_USD["DEEP"]                    # USD 0.050 (single-provider baseline)
+MAX_MULTI_AI_CYCLE_MICRO_USD = BUDGET_LEVELS_MICRO_USD["ADVANCED_MULTI_AI"]  # USD 0.150 (multi-AI cumulative ceiling)
 
 # Valid reservation states
 RESERVATION_RESERVED = "RESERVED"
@@ -97,23 +103,25 @@ def micro_to_usd(micro_usd: int) -> float:
     return float(Decimal(int(micro_usd)) / Decimal(MICRO_USD_PER_USD))
 
 
-def next_eligible_budget_level(current_level: str) -> Optional[str]:
-    """Return the next higher adaptive budget tier, or None if already at DEEP."""
+def next_eligible_budget_level(current_level: str, *, include_multi_ai: bool = False) -> Optional[str]:
+    """Return the next higher adaptive budget tier, or None if already at ceiling."""
+    order = BUDGET_LEVEL_ORDER_MULTI_AI if include_multi_ai else BUDGET_LEVEL_ORDER
     lvl = (current_level or DEFAULT_BUDGET_LEVEL).upper()
-    if lvl not in BUDGET_LEVEL_ORDER:
+    if lvl not in order:
         return None
-    idx = BUDGET_LEVEL_ORDER.index(lvl)
-    if idx + 1 < len(BUDGET_LEVEL_ORDER):
-        return BUDGET_LEVEL_ORDER[idx + 1]
+    idx = order.index(lvl)
+    if idx + 1 < len(order):
+        return order[idx + 1]
     return None
 
 
-def level_for_cap_micro(cap_micro: int) -> str:
-    """Resolve the lowest tier name >= cap_micro, clamped to DEEP."""
-    for lvl in BUDGET_LEVEL_ORDER:
+def level_for_cap_micro(cap_micro: int, *, include_multi_ai: bool = False) -> str:
+    """Resolve the lowest tier name >= cap_micro."""
+    order = BUDGET_LEVEL_ORDER_MULTI_AI if include_multi_ai else BUDGET_LEVEL_ORDER
+    for lvl in order:
         if cap_micro <= BUDGET_LEVELS_MICRO_USD[lvl]:
             return lvl
-    return "DEEP"
+    return order[-1]
 
 
 @dataclass(frozen=True)
@@ -545,8 +553,8 @@ class ResearchBudgetStore:
         if lvl not in BUDGET_LEVELS_MICRO_USD:
             raise ValueError(f"Unsupported budget level: {new_level!r}")
         new_cap = BUDGET_LEVELS_MICRO_USD[lvl]
-        if new_cap > MAX_CYCLE_MICRO_USD:
-            raise ValueError(f"Requested budget exceeds maximum allowed cycle ceiling (${micro_to_usd(MAX_CYCLE_MICRO_USD):.3f}).")
+        if new_cap > MAX_MULTI_AI_CYCLE_MICRO_USD:
+            raise ValueError(f"Requested budget exceeds maximum allowed cycle ceiling (${micro_to_usd(MAX_MULTI_AI_CYCLE_MICRO_USD):.3f}).")
 
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE;")
