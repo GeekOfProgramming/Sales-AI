@@ -332,6 +332,104 @@ class ProviderQuotaStore:
 
         return True, None, usage
 
+    def reserve_quota_slot(
+        self,
+        *,
+        provider_id: str,
+        model_id: str,
+        quota_cfg: ProviderQuotaConfig,
+        projected_tokens: int,
+        require_known_limits: bool = True,
+        now_ts: Optional[float] = None,
+    ) -> Tuple[bool, Optional[str], Optional[str]]:
+        """
+        Atomically check AND reserve a quota slot in a single BEGIN IMMEDIATE transaction
+        to prevent concurrent check-then-dispatch races across threads/requests.
+        """
+        ts = float(now_ts if now_ts is not None else time.time())
+        iso = datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+        ev_id = f"qres_{uuid.uuid4().hex[:14]}"
+        skey = self.resolve_scope_key(provider_id, model_id, quota_cfg)
+
+        has_any_limit = any(
+            v is not None
+            for v in (
+                quota_cfg.rpm, quota_cfg.tpm, quota_cfg.rpd,
+                quota_cfg.daily_tokens, quota_cfg.monthly_requests, quota_cfg.monthly_tokens,
+            )
+        )
+        if require_known_limits and not has_any_limit:
+            return False, f"Required quota bounds for '{provider_id}:{model_id}' are UNKNOWN; refusing uncontrolled dispatch.", None
+
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            r_min = conn.execute(
+                "SELECT COALESCE(SUM(request_count),0), COALESCE(SUM(token_count),0) FROM provider_quota_usage_events WHERE scope_key = ? AND recorded_at_ts > ?;",
+                (skey, ts - 60.0),
+            ).fetchone()
+            r_day = conn.execute(
+                "SELECT COALESCE(SUM(request_count),0), COALESCE(SUM(token_count),0) FROM provider_quota_usage_events WHERE scope_key = ? AND recorded_at_ts > ?;",
+                (skey, ts - 86_400.0),
+            ).fetchone()
+            r_mon = conn.execute(
+                "SELECT COALESCE(SUM(request_count),0), COALESCE(SUM(token_count),0) FROM provider_quota_usage_events WHERE scope_key = ? AND recorded_at_ts > ?;",
+                (skey, ts - 2_592_000.0),
+            ).fetchone()
+            rpm_u, tpm_u = int(r_min[0]), int(r_min[1])
+            rpd_u, dtok_u = int(r_day[0]), int(r_day[1])
+            mon_u, mtok_u = int(r_mon[0]), int(r_mon[1])
+
+            if quota_cfg.rpm is not None and rpm_u + 1 > quota_cfg.rpm:
+                conn.rollback()
+                return False, f"Provider RPM limit reached ({rpm_u}/{quota_cfg.rpm}).", None
+            if quota_cfg.tpm is not None and tpm_u + projected_tokens > quota_cfg.tpm:
+                conn.rollback()
+                return False, f"Provider TPM limit would be exceeded ({tpm_u}+{projected_tokens} > {quota_cfg.tpm}).", None
+            if quota_cfg.rpd is not None and rpd_u + 1 > quota_cfg.rpd:
+                conn.rollback()
+                return False, f"Provider RPD limit reached ({rpd_u}/{quota_cfg.rpd}).", None
+            if quota_cfg.daily_tokens is not None and dtok_u + projected_tokens > quota_cfg.daily_tokens:
+                conn.rollback()
+                return False, f"Provider daily token limit exceeded ({dtok_u}+{projected_tokens} > {quota_cfg.daily_tokens}).", None
+            if quota_cfg.monthly_requests is not None and mon_u + 1 > quota_cfg.monthly_requests:
+                conn.rollback()
+                return False, f"Provider monthly request limit reached ({mon_u}/{quota_cfg.monthly_requests}).", None
+            if quota_cfg.monthly_tokens is not None and mtok_u + projected_tokens > quota_cfg.monthly_tokens:
+                conn.rollback()
+                return False, f"Provider monthly token limit exceeded ({mtok_u}+{projected_tokens} > {quota_cfg.monthly_tokens}).", None
+
+            conn.execute(
+                """
+                INSERT INTO provider_quota_usage_events (
+                    event_id, scope_key, provider_id, model_id,
+                    request_count, token_count, paid_equivalent_micro_usd,
+                    actual_billed_micro_usd, pricing_version,
+                    recorded_at_ts, recorded_at_iso
+                ) VALUES (?, ?, ?, ?, 1, ?, 0, NULL, 'RESERVED', ?, ?);
+                """,
+                (ev_id, skey, provider_id.lower(), model_id, max(0, int(projected_tokens)), ts, iso),
+            )
+            conn.commit()
+        return True, None, ev_id
+
+    def settle_quota_slot(self, event_id: str, *, actual_tokens: int, paid_equivalent_micro_usd: int = 0) -> None:
+        if not event_id:
+            return
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE provider_quota_usage_events SET token_count = ?, paid_equivalent_micro_usd = ?, pricing_version = 'SETTLED' WHERE event_id = ?;",
+                (max(0, int(actual_tokens)), max(0, int(paid_equivalent_micro_usd)), event_id),
+            )
+            conn.commit()
+
+    def release_quota_slot(self, event_id: str) -> None:
+        """Release ONLY if the HTTP attempt was never dispatched."""
+        if not event_id:
+            return
+        with self._connect() as conn:
+            conn.execute("DELETE FROM provider_quota_usage_events WHERE event_id = ? AND pricing_version = 'RESERVED';", (event_id,))
+            conn.commit()
+
 
 # ---------------------------------------------------------------------------
 # Unified Pre-Dispatch Admission & Prepared UI Data Contracts (PHASE-02M-04)

@@ -6299,17 +6299,10 @@ async def candidate_research_view(
                 model="gemini-3.5-flash-lite",
                 overrides=sel_overrides,
             )
-            chunks_planned = max(1, int(analysis_preflight.get("chunks_count", 1) or 1))
             if analysis_preflight.get("estimated_next_attempt_micro_usd") is not None:
                 est_next_attempt_micro = int(analysis_preflight["estimated_next_attempt_micro_usd"])
             else:
-                avg_chunk_chars = int(analysis_preflight.get("total_context_chars", 0) or 0) // chunks_planned
-                est_next_attempt_micro = calculate_cost_micro_usd(
-                    input_tokens=int(avg_chunk_chars / 4.0) + 500,
-                    output_tokens=2500,
-                    provider="gemini",
-                    model="gemini-3.5-flash-lite",
-                )
+                est_next_attempt_micro = 0
             # Generate cryptographic authorization token for operator's confirmation
             analysis_auth_token = generate_analysis_auth_token(
                 candidate_id=candidate_id,
@@ -6548,6 +6541,50 @@ async def candidate_research_view(
     has_prior_usable_research = bool(current_reg and (valid_field_reviews or latest_successful_analysis))
     default_research_mode = "MISSING_FIELDS" if has_prior_usable_research else "FULL_RESEARCH"
 
+    # Read-only Incremental Research Plan, Actual Field Coverage & Supplementary Recommender (PHASE-02D-01)
+    incremental_plan_view = None
+    field_coverage = None
+    supplementary_plan = None
+    try:
+        from sales_engine.research.incremental_research import (
+            INCREMENTAL_MAX_TOTAL_PAGES,
+            INITIAL_MAX_PAGES,
+            SUPPLEMENTARY_MAX_PAGES,
+            compute_actual_field_coverage,
+            recommend_supplementary_pages,
+        )
+        sel_meta_ro = (analysis_preflight or {}).get("selection_metadata") if analysis_preflight else None
+        field_coverage = compute_actual_field_coverage(
+            reg_record=current_reg,
+            field_reviews=valid_field_reviews,
+            analysis_record=latest_analysis,
+            selection_meta=sel_meta_ro,
+        )
+        if latest_snapshot and has_snap_db:
+            active_plan = snap_store.get_active_research_plan(candidate_id, latest_snapshot.snapshot_id)
+            analyzed_ids = list((active_plan or {}).get("analyzed_evidence_ids") or [])
+            if not analyzed_ids and sel_meta_ro:
+                analyzed_ids = list(sel_meta_ro.get("selected_evidence_ids") or [])
+            supplementary_plan = recommend_supplementary_pages(
+                latest_snapshot,
+                already_selected_ids=analyzed_ids,
+                missing_fields=field_coverage["missing_or_weak_fields"],
+                approved_fields=valid_field_reviews,
+            )
+            incremental_plan_view = {
+                "plan_id": (active_plan or {}).get("plan_id"),
+                "stage": (active_plan or {}).get("stage") or "INITIAL",
+                "initial_max_pages": INITIAL_MAX_PAGES,
+                "supplementary_max_pages": SUPPLEMENTARY_MAX_PAGES,
+                "max_total_pages": INCREMENTAL_MAX_TOTAL_PAGES,
+                "analyzed_pages_count": len(analyzed_ids),
+                "remaining_plan_cap": max(0, INCREMENTAL_MAX_TOTAL_PAGES - len(analyzed_ids)),
+            }
+    except Exception:
+        incremental_plan_view = None
+        field_coverage = None
+        supplementary_plan = None
+
     return render_console_template(
         request=request,
         name="company_research_review.html",
@@ -6575,6 +6612,9 @@ async def candidate_research_view(
             "has_prior_usable_research": has_prior_usable_research,
             "default_research_mode": default_research_mode,
             "approved_fields_count": len(valid_field_reviews),
+            "incremental_plan_view": incremental_plan_view,
+            "field_coverage": field_coverage,
+            "supplementary_plan": supplementary_plan,
             "frontier_view": frontier_view,
             "domain_migration_view": domain_migration_view,
             "proposed_domain_mismatch": proposed_domain_mismatch,
@@ -7235,6 +7275,8 @@ async def analyze_candidate_snapshot_action(
     model: Optional[str] = Form("gemini-3.5-flash-lite"),
     transport: Optional[str] = Form(None),
     research_mode: Optional[str] = Form(None),
+    stage: str = Form("INITIAL"),
+    supplementary_evidence_ids: Optional[List[str]] = Form(None),
     snapshot_id: Optional[str] = Form(None),
     auth_token: Optional[str] = Form(None),
     operator_confirmed: Optional[str] = Form(None),
@@ -7359,6 +7401,22 @@ async def analyze_candidate_snapshot_action(
                 "operator_id": operator.username,
             }
 
+        from sales_engine.leads.register_store import LeadRegisterStore
+        from sales_engine.research.intelligent_page_selector import SelectionOverrideContract
+
+        reg_store_an = LeadRegisterStore(db_path=svcs["cand_store"].db_path)
+        current_reg_an = reg_store_an.get_record(candidate_id)
+        field_reviews_an = reg_store_an.get_field_reviews(candidate_id)
+
+        eff_stage = (stage or "INITIAL").strip().upper()
+        sel_override_an = None
+        if eff_stage == "SUPPLEMENTARY" and supplementary_evidence_ids:
+            sel_override_an = SelectionOverrideContract(
+                selected_evidence_ids=[s.strip() for s in supplementary_evidence_ids if s and s.strip()],
+                selection_mode="MANUAL_OVERRIDE",
+                override_actor=operator.username,
+            )
+
         # Offload blocking HTTP I/O from FastAPI event loop using asyncio.to_thread
         rec = await asyncio.to_thread(
             execute_company_analysis,
@@ -7375,6 +7433,10 @@ async def analyze_candidate_snapshot_action(
             expected_selection_fingerprint=(selection_plan_fingerprint.strip() if selection_plan_fingerprint else None),
             transport=transport,
             research_mode=research_mode,
+            stage=eff_stage,
+            selection_overrides=sel_override_an,
+            reg_record=current_reg_an,
+            field_reviews=field_reviews_an,
         )
     finally:
         _ANALYSIS_SUBMISSION_LOCKS.discard(lock_key)

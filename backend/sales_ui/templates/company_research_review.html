@@ -344,7 +344,7 @@ function rrUpdateNormTarget(rawVal) {
         </button>
         {% elif chunk_stats and chunk_stats.can_resume %}
         <button type="submit" class="btn btn-warning" id="btnAnalyzeLLM" style="padding: 0.55rem 1.25rem; font-weight: 600; background-color: #d97706; border-color: #d97706; color: #ffffff;">
-          🔄 Resume Analysis ({{ chunk_stats.completed }}/{{ chunk_stats.total }} Completed &bull; {{ chunk_stats.remaining }} Remaining)
+          🔄 Resume Eligible Research ({{ chunk_stats.completed }}/{{ chunk_stats.total }} Completed &bull; {{ chunk_stats.remaining }} Remaining)
         </button>
         {% elif chunk_stats and chunk_stats.can_retry_first_chunk %}
         <button type="submit" class="btn btn-warning" id="btnAnalyzeLLM" style="padding: 0.55rem 1.25rem; font-weight: 600; background-color: #b45309; border-color: #b45309; color: #ffffff;">
@@ -356,7 +356,7 @@ function rrUpdateNormTarget(rawVal) {
         </button>
         {% else %}
         <button type="submit" class="btn btn-success" id="btnAnalyzeLLM" style="padding: 0.55rem 1.25rem; font-weight: 600; background-color: #0284c7; border-color: #0284c7;">
-          🧠 Analyze Saved Snapshot with LLM
+          🧠 Analyze Initial Selection
         </button>
         {% endif %}
       </form>
@@ -392,6 +392,56 @@ function rrUpdateNormTarget(rawVal) {
       {% endif %}
     </div>
   </div>
+
+  <!-- PHASE-02D-01: Incremental Research Plan, Field Coverage & Supplementary Evidence Review -->
+  {% if incremental_plan_view or field_coverage %}
+  <div style="margin-top: 0.9rem; padding: 0.8rem; border-radius: 6px; background: var(--bg-card); border: 1px solid var(--border-color); font-size: 0.8rem;" id="rrIncrementalPlanPanel">
+    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.5rem;">
+      <strong>📋 Incremental Research Plan (Max {{ incremental_plan_view.initial_max_pages|default(20) }} Initial + {{ incremental_plan_view.supplementary_max_pages|default(20) }} Supplementary &le; {{ incremental_plan_view.max_total_pages|default(40) }})</strong>
+      {% if incremental_plan_view %}
+      <span class="badge badge-info">Stage: {{ incremental_plan_view.stage }} &bull; Analyzed: {{ incremental_plan_view.analyzed_pages_count }}/{{ incremental_plan_view.max_total_pages }}</span>
+      {% endif %}
+    </div>
+    {% if field_coverage %}
+    <div style="margin-bottom: 0.5rem;">
+      <strong>Field Coverage:</strong>
+      <span class="badge badge-success">Approved: {{ field_coverage.approved_fields_count }}</span>
+      <span class="badge badge-info">Extracted Facts: {{ field_coverage.extracted_facts_count }}</span>
+      <span class="badge badge-warning">Missing / Weak ({{ field_coverage.missing_count }}): {{ field_coverage.missing_or_weak_fields|join(', ') if field_coverage.missing_or_weak_fields else 'None' }}</span>
+    </div>
+    {% endif %}
+    {% if supplementary_plan %}
+      <details>
+        <summary style="cursor: pointer; font-weight: 600; color: var(--border-focus);">
+          ➕ Review Supplementary Evidence ({{ supplementary_plan.recommended_evidence_ids|length }} recommended, Est: {% if supplementary_plan.pricing_known and supplementary_plan.estimated_cost_usd is not none %}${{ '%.6f'|format(supplementary_plan.estimated_cost_usd) }}{% else %}UNKNOWN{% endif %})
+        </summary>
+        {% if supplementary_plan.no_useful_additional_evidence %}
+          <p style="margin: 0.4rem 0 0 0; color: var(--text-secondary);">{{ supplementary_plan.reason }}</p>
+        {% else %}
+          <form method="POST" action="/sales/candidates/{{ candidate.candidate_id }}/analyze" style="margin-top: 0.5rem;" onsubmit="return confirm('Confirm Supplementary Analysis of selected additional pages?');">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="provider" value="gemini">
+            <input type="hidden" name="model" value="gemini-3.5-flash-lite">
+            <input type="hidden" name="research_mode" value="MISSING_FIELDS">
+            <input type="hidden" name="stage" value="SUPPLEMENTARY">
+            <input type="hidden" name="snapshot_id" value="{{ snapshot.snapshot_id }}">
+            <input type="hidden" name="auth_token" value="{{ analysis_auth_token }}">
+            <input type="hidden" name="operator_confirmed" value="1">
+            <div style="max-height: 160px; overflow-y: auto; border: 1px solid var(--border-color); padding: 0.4rem; border-radius: 4px; margin-bottom: 0.5rem;">
+              {% for sp in supplementary_plan.recommended_preview %}
+              <label style="display: block; font-size: 0.76rem; margin-bottom: 0.2rem;">
+                <input type="checkbox" name="supplementary_evidence_ids" value="{{ sp.evidence_id }}" checked>
+                <code>{{ sp.url }}</code> ({{ sp.category }}, {{ sp.chars }} chars)
+              </label>
+              {% endfor %}
+            </div>
+            <button type="submit" class="btn btn-primary" style="font-size: 0.78rem; padding: 0.3rem 0.7rem;">🧠 Analyze Additional Selection</button>
+          </form>
+        {% endif %}
+      </details>
+    {% endif %}
+  </div>
+  {% endif %}
 
   <!-- PHASE-02M-04: Six-Provider Selection, Research Modes & Provider-Aware Cost Preview -->
   {% if provider_matrix %}

@@ -78,6 +78,18 @@ class AnalysisChunkRecord:
     raw_response: Optional[str] = None
     proposed_fields: Dict[str, Any] = field(default_factory=dict)
     error_message: Optional[str] = None
+    cycle_id: Optional[str] = None
+    plan_id: Optional[str] = None
+    plan_version: Optional[str] = None
+    batch_stage: Optional[str] = None
+    selection_plan_fingerprint: Optional[str] = None
+    evidence_ids_json: Optional[str] = None
+    requested_fields_json: Optional[str] = None
+    transport: Optional[str] = None
+    task_version: Optional[str] = None
+    knowledge_provenance: Optional[str] = None
+    pricing_version: Optional[str] = None
+    request_fingerprint: Optional[str] = None
 
 
 @dataclass
@@ -105,6 +117,18 @@ class AnalysisChunkAttemptRecord:
     raw_response: Optional[str] = None
     proposed_fields: Dict[str, Any] = field(default_factory=dict)
     error_message: Optional[str] = None
+    cycle_id: Optional[str] = None
+    plan_id: Optional[str] = None
+    plan_version: Optional[str] = None
+    batch_stage: Optional[str] = None
+    selection_plan_fingerprint: Optional[str] = None
+    evidence_ids_json: Optional[str] = None
+    requested_fields_json: Optional[str] = None
+    transport: Optional[str] = None
+    task_version: Optional[str] = None
+    knowledge_provenance: Optional[str] = None
+    pricing_version: Optional[str] = None
+    request_fingerprint: Optional[str] = None
 
 
 @dataclass
@@ -330,7 +354,36 @@ class ResearchSnapshotStore:
 
                 CREATE INDEX IF NOT EXISTS idx_analysis_snapshot
                     ON company_analysis_records (snapshot_id, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS research_plans (
+                    plan_id TEXT PRIMARY KEY,
+                    plan_version TEXT NOT NULL,
+                    candidate_id TEXT NOT NULL,
+                    cycle_id TEXT,
+                    snapshot_id TEXT NOT NULL,
+                    snapshot_checksum TEXT NOT NULL,
+                    stage TEXT NOT NULL,
+                    research_mode TEXT NOT NULL,
+                    target_fields_json TEXT NOT NULL,
+                    initial_evidence_ids_json TEXT NOT NULL,
+                    supplementary_evidence_ids_json TEXT NOT NULL,
+                    analyzed_evidence_ids_json TEXT NOT NULL,
+                    selection_plan_fingerprint TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    transport TEXT,
+                    pricing_version TEXT,
+                    knowledge_provenance TEXT,
+                    vocabulary_version TEXT,
+                    status TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_research_plans_cand_snap
+                    ON research_plans (candidate_id, snapshot_id, updated_at DESC);
             """)
+            self._ensure_incremental_columns(conn)
             # Migrate company_analysis_records for new columns if they do not exist
             cols_analysis = {r[1] for r in conn.execute("PRAGMA table_info(company_analysis_records);").fetchall()}
             if "analyzed_pages_count" not in cols_analysis:
@@ -874,6 +927,7 @@ class ResearchSnapshotStore:
         and append an immutable audit record to analysis_chunk_attempts.
         """
         with self._get_connection() as conn:
+            self._ensure_incremental_columns(conn)
             conn.execute(
                 """
                 INSERT OR REPLACE INTO analysis_chunk_checkpoints (
@@ -881,8 +935,11 @@ class ResearchSnapshotStore:
                     snapshot_checksum, chunk_index, total_chunks, chunk_hash,
                     provider, model, schema_version, prompt_version, status,
                     created_at, completed_at, input_tokens, output_tokens,
-                    cost_estimate, raw_response, proposed_fields_json, error_message
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    cost_estimate, raw_response, proposed_fields_json, error_message,
+                    cycle_id, plan_id, plan_version, batch_stage,
+                    selection_plan_fingerprint, evidence_ids_json, requested_fields_json,
+                    transport, task_version, knowledge_provenance, pricing_version, request_fingerprint
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     record.chunk_record_id,
@@ -906,6 +963,18 @@ class ResearchSnapshotStore:
                     record.raw_response,
                     json.dumps(record.proposed_fields, ensure_ascii=False),
                     record.error_message,
+                    record.cycle_id,
+                    record.plan_id,
+                    record.plan_version,
+                    record.batch_stage,
+                    record.selection_plan_fingerprint,
+                    record.evidence_ids_json,
+                    record.requested_fields_json,
+                    record.transport,
+                    record.task_version,
+                    record.knowledge_provenance,
+                    record.pricing_version,
+                    record.request_fingerprint,
                 ),
             )
 
@@ -1046,6 +1115,7 @@ class ResearchSnapshotStore:
         prompt_version: Optional[str] = None,
         snapshot_checksum: Optional[str] = None,
         chunk_index: Optional[int] = None,
+        request_fingerprint: Optional[str] = None,
     ) -> Optional[AnalysisChunkRecord]:
         """Retrieve a specific chunk checkpoint matching full contract identity."""
         with self._get_connection() as conn:
@@ -1063,6 +1133,9 @@ class ResearchSnapshotStore:
             if snapshot_checksum:
                 query += " AND snapshot_checksum = ?"
                 params.append(snapshot_checksum)
+            if request_fingerprint:
+                query += " AND request_fingerprint = ?"
+                params.append(request_fingerprint)
             if chunk_index is not None:
                 query += " AND chunk_index = ?"
                 params.append(chunk_index)
@@ -1079,6 +1152,7 @@ class ResearchSnapshotStore:
                 pf = json.loads(row["proposed_fields_json"])
             except Exception:
                 pass
+        keys = set(row.keys())
         return AnalysisChunkRecord(
             chunk_record_id=row["chunk_record_id"],
             analysis_id=row["analysis_id"],
@@ -1101,6 +1175,18 @@ class ResearchSnapshotStore:
             raw_response=row["raw_response"],
             proposed_fields=pf,
             error_message=row["error_message"],
+            cycle_id=row["cycle_id"] if "cycle_id" in keys else None,
+            plan_id=row["plan_id"] if "plan_id" in keys else None,
+            plan_version=row["plan_version"] if "plan_version" in keys else None,
+            batch_stage=row["batch_stage"] if "batch_stage" in keys else None,
+            selection_plan_fingerprint=row["selection_plan_fingerprint"] if "selection_plan_fingerprint" in keys else None,
+            evidence_ids_json=row["evidence_ids_json"] if "evidence_ids_json" in keys else None,
+            requested_fields_json=row["requested_fields_json"] if "requested_fields_json" in keys else None,
+            transport=row["transport"] if "transport" in keys else None,
+            task_version=row["task_version"] if "task_version" in keys else None,
+            knowledge_provenance=row["knowledge_provenance"] if "knowledge_provenance" in keys else None,
+            pricing_version=row["pricing_version"] if "pricing_version" in keys else None,
+            request_fingerprint=row["request_fingerprint"] if "request_fingerprint" in keys else None,
         )
 
     def save_analysis_record(self, record: CompanyAnalysisRecord) -> None:
@@ -1142,6 +1228,134 @@ class ResearchSnapshotStore:
                 ),
             )
             conn.commit()
+
+    def _ensure_incremental_columns(self, conn: sqlite3.Connection) -> None:
+        """Idempotent additive migration for PHASE-02D-01 checkpoint identity columns."""
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(analysis_chunk_checkpoints);").fetchall()}
+        add_cols = (
+            ("cycle_id", "TEXT"),
+            ("plan_id", "TEXT"),
+            ("plan_version", "TEXT"),
+            ("batch_stage", "TEXT"),
+            ("selection_plan_fingerprint", "TEXT"),
+            ("evidence_ids_json", "TEXT"),
+            ("requested_fields_json", "TEXT"),
+            ("transport", "TEXT"),
+            ("task_version", "TEXT"),
+            ("knowledge_provenance", "TEXT"),
+            ("pricing_version", "TEXT"),
+            ("request_fingerprint", "TEXT"),
+        )
+        for cname, ctype in add_cols:
+            if cname not in cols:
+                conn.execute(f"ALTER TABLE analysis_chunk_checkpoints ADD COLUMN {cname} {ctype};")
+
+    def save_research_plan(
+        self,
+        *,
+        plan_id: Optional[str] = None,
+        plan_version: str,
+        candidate_id: str,
+        cycle_id: Optional[str],
+        snapshot_id: str,
+        snapshot_checksum: str,
+        stage: str,
+        research_mode: str,
+        target_fields: List[str],
+        initial_evidence_ids: List[str],
+        supplementary_evidence_ids: List[str],
+        analyzed_evidence_ids: List[str],
+        selection_plan_fingerprint: str,
+        provider: str,
+        model: str,
+        transport: Optional[str] = None,
+        pricing_version: Optional[str] = None,
+        knowledge_provenance: Optional[str] = None,
+        vocabulary_version: Optional[str] = None,
+        status: str = "ACTIVE",
+    ) -> Dict[str, Any]:
+        pid = plan_id or f"rplan_{uuid.uuid4().hex[:14]}"
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute(
+                """
+                INSERT INTO research_plans (
+                    plan_id, plan_version, candidate_id, cycle_id, snapshot_id, snapshot_checksum,
+                    stage, research_mode, target_fields_json, initial_evidence_ids_json,
+                    supplementary_evidence_ids_json, analyzed_evidence_ids_json,
+                    selection_plan_fingerprint, provider, model, transport, pricing_version,
+                    knowledge_provenance, vocabulary_version, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(plan_id) DO UPDATE SET
+                    stage = excluded.stage,
+                    research_mode = excluded.research_mode,
+                    target_fields_json = excluded.target_fields_json,
+                    initial_evidence_ids_json = excluded.initial_evidence_ids_json,
+                    supplementary_evidence_ids_json = excluded.supplementary_evidence_ids_json,
+                    analyzed_evidence_ids_json = excluded.analyzed_evidence_ids_json,
+                    selection_plan_fingerprint = excluded.selection_plan_fingerprint,
+                    provider = excluded.provider,
+                    model = excluded.model,
+                    transport = excluded.transport,
+                    pricing_version = excluded.pricing_version,
+                    status = excluded.status,
+                    updated_at = excluded.updated_at;
+                """,
+                (
+                    pid, plan_version, candidate_id, cycle_id, snapshot_id, snapshot_checksum,
+                    stage, research_mode,
+                    json.dumps(list(target_fields)),
+                    json.dumps(list(initial_evidence_ids)),
+                    json.dumps(list(supplementary_evidence_ids)),
+                    json.dumps(list(analyzed_evidence_ids)),
+                    selection_plan_fingerprint, provider, model, transport, pricing_version,
+                    knowledge_provenance, vocabulary_version, status, now_iso, now_iso,
+                ),
+            )
+            conn.commit()
+        return {
+            "plan_id": pid,
+            "plan_version": plan_version,
+            "candidate_id": candidate_id,
+            "cycle_id": cycle_id,
+            "snapshot_id": snapshot_id,
+            "stage": stage,
+            "research_mode": research_mode,
+            "initial_evidence_ids": list(initial_evidence_ids),
+            "supplementary_evidence_ids": list(supplementary_evidence_ids),
+            "analyzed_evidence_ids": list(analyzed_evidence_ids),
+            "status": status,
+        }
+
+    def get_active_research_plan(self, candidate_id: str, snapshot_id: str) -> Optional[Dict[str, Any]]:
+        """Read-only lookup of the latest incremental research plan for (candidate_id, snapshot_id)."""
+        if not self.db_path.exists():
+            return None
+        with self._get_connection() as conn:
+            tbl = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='research_plans';"
+            ).fetchone()
+            if not tbl:
+                return None
+            row = conn.execute(
+                """
+                SELECT * FROM research_plans
+                WHERE candidate_id = ? AND snapshot_id = ?
+                ORDER BY updated_at DESC LIMIT 1;
+                """,
+                (candidate_id, snapshot_id),
+            ).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        for k in ("target_fields_json", "initial_evidence_ids_json", "supplementary_evidence_ids_json", "analyzed_evidence_ids_json"):
+            short_k = k[:-5]
+            try:
+                d[short_k] = json.loads(d.get(k) or "[]")
+            except Exception:
+                d[short_k] = []
+        return d
 
     def get_analysis_by_id(self, analysis_id: str) -> Optional[CompanyAnalysisRecord]:
         """Retrieve an analysis record by its ID."""

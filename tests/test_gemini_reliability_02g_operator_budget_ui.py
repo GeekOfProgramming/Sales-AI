@@ -301,7 +301,7 @@ def test_01_readonly_get_and_budget_upgrade_ui_with_csrf_and_auth(ui_env):
             follow_redirects=True,
         )
         assert "Tier: DEEP ($0.050 Ceiling)" in r_deep.text
-        assert "Maximum authorized cumulative research ceiling ($0.050 / DEEP) reached" in r_deep.text
+        assert "Increase Budget to $0.150" in r_deep.text
 
 
 def test_02_global_ledger_linked_retries_and_global_exhaustion(ui_env, monkeypatch):

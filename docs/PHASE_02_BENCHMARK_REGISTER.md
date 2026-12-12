@@ -238,3 +238,18 @@
   - Research Review: 6 provider buttons + synchronized dropdowns, 4 research modes, 4 budget tiers (`$0.010`–`$0.150`), read-only `/research/preview-estimate`, failure/switching banner.
   - Discovery & Strategy: Search Engine (`Brave Search`), Analysis Provider/Model, Assessment Mode (`LOCAL` active; `HYBRID`/`AI_ASSISTED` live fail-closed), Dry Run zero-cost preservation.
 - **QA & Limitations:** Verified via authenticated FastAPI `TestClient` + mocked providers; live browser click-through deferred; non-Gemini providers remain commercially inactive. Next: `PHASE-02D-01` (Incremental Budget-Aware Research, 20+20 ceilings).
+
+---
+
+## 11. `PHASE-02D-01` Incremental Budget-Aware Research & Durable Evidence Coverage
+
+- **Incremental Plan Semantics:** Two bounded stages (`INITIAL <= 20` pages, `SUPPLEMENTARY <= 20` additional pages, `<= 40` distinct pages total) persisted in `research_plans` (`plan_version = 2026-12-12.02d01.v1`). Minimum-sufficient selection avoids padding small sites.
+- **Field Coverage & Stopping Rules:** `compute_actual_field_coverage()` distinguishes `OPERATOR_APPROVED`, `EXPLICIT_EXTRACTED_FACT`, `BODY_SUPPORTED_POTENTIAL`, `URL_TITLE_POTENTIAL`, `CONTRADICTORY_EVIDENCE`, `UNSUPPORTED_AI_CLAIM`, and `MISSING_EVIDENCE`. `MISSING_FIELDS` stops early with 0 dispatch when target fields are already sufficient.
+- **Provider-Aware Chunk Planning & Durable Checkpoints:** `plan_provider_aware_chunks()` enforces context window, schema/prompt overhead, and `$0.10/req` ceiling without silent fact omission. `analysis_chunk_checkpoints` stores `plan_id`, `batch_stage`, `evidence_ids_json`, `requested_fields_json`, and `request_fingerprint` so compatible checkpoints reuse cleanly and incompatible tasks never falsely reuse results.
+- **Per-Attempt Atomic Admission & Budget Panel Alignment:** Every outbound attempt (including internal retries) enforces `ProviderQuotaStore.reserve_quota_slot()` (`BEGIN IMMEDIATE`), `ResearchBudgetStore.reserve_attempt()`, and global `BudgetLedger.reserve()`. Removed legacy `avg_chunk_chars/4+500` / `1500` output-token fallback in `router.py` so Budget Panel and `estimate_analysis_preflight()` match `compute_provider_request_estimate_micro_usd()` identically.
+- **Synthetic Benchmark Metrics:**
+  - Large 65-page fixture (`GE-GROUP`/`PROGET` scale): `<= 20` initial + `<= 20` supplementary (`<= 40` total, zero overlap).
+  - Small 4-page fixture (`LYLIAN` scale): `<= 4` pages selected (no padding).
+  - Title-only 6-page fixture (`STUDIO ALZATI` scale): `0` paid dispatches.
+  - Partial/resume 3-page fixture (`EI BIM` scale): `1` initial call, `0` calls on identical resume, `1` fresh call on incompatible `MISSING_FIELDS` target.
+- **QA & Limitations:** `31 passed, 0 failed` across 7 isolated QA suites (`TestClient` + mocked providers; live browser QA deferred). Next: `PHASE-02M-05`.

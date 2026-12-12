@@ -132,6 +132,11 @@ Extend existing `sales_engine/llm_gateway/` without creating a competing gateway
 - **Provider Activation Prerequisites:** Non-Gemini providers remain `DISABLED` / commercially blocked until owner-verified entitlement, pricing, privacy/ZDR, and quota bounds are satisfied.
 - **Browser QA Limitation:** Verified via authenticated FastAPI `TestClient` and mocked provider/HTTP execution; live browser DOM click-through was not run (server startup prohibited).
 
+### 7.4 `PHASE-02D-01` Incremental Budget-Aware Research Notes
+- **Incremental Ceilings:** `INITIAL <= 20` pages, `SUPPLEMENTARY <= 20` additional pages, `<= 40` distinct pages across `research_plans`; supplementary batches require explicit operator continuation (`Analyze Additional Selection`).
+- **Modes:** `FULL_RESEARCH` and `MISSING_FIELDS` (early-stop when target fields are sufficient) are active; `SELECTED_FIELDS` and `CROSS_VERIFICATION` remain unavailable until `PHASE-02M-05`.
+- **Atomic Per-Attempt Admission:** `evaluate_pre_dispatch_admission()` + `ProviderQuotaStore.reserve_quota_slot()` + `ResearchBudgetStore.reserve_attempt()` + `BudgetLedger.reserve()` execute on every attempt including internal provider retries; Budget Panel uses the same `estimate_analysis_preflight()` micro-USD estimator.
+
 ### 7.2 `PHASE-02M-03` Financial Admission Formula & Governance Notes
 - **Conservative Cumulative Admission Formula:** `effective_exposure_micro = confirmed_paid_equivalent_micro + active_reserved_micro + uncertain_exposure_micro`. Even verified `FREE` tier usage counts paid-price equivalent toward the cumulative company ceiling so Free Tier never weakens financial safety.
 - **Global vs Company Ceiling:** `ADVANCED_MULTI_AI` (`USD 0.150`) is an explicit operator-authorized cumulative company ceiling — it **never** overrides the global `USD 0.10/request` (`BudgetLedger`) limit or auto-upgrades after provider failure.

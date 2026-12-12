@@ -344,7 +344,7 @@ def select_pages_for_analysis(
     snapshot: ResearchSnapshot,
     max_projects: int = 3,
     max_total_chars: int = 160_000,
-    max_total_pages: int = 25,
+    max_total_pages: int = 20,
     knowledge_session: Optional[Any] = None,
     approved_fields: Optional[Dict[str, Any]] = None,
     overrides: Optional[Any] = None,
@@ -765,6 +765,11 @@ def execute_company_analysis(
     transport: Optional[str] = None,
     research_mode: Optional[str] = None,
     selected_fields: Optional[List[str]] = None,
+    stage: str = "INITIAL",
+    target_fields: Optional[List[str]] = None,
+    approved_fields: Optional[Dict[str, Any]] = None,
+    reg_record: Optional[Any] = None,
+    field_reviews: Optional[Dict[str, Any]] = None,
 ) -> CompanyAnalysisRecord:
     """
     Analyzes an existing immutable ResearchSnapshot using the LLM Gateway.
@@ -930,6 +935,87 @@ def execute_company_analysis(
         store.save_analysis_record(rec)
         return rec
 
+    # 1B-2. Incremental Plan Stage Limits (20 INITIAL + 20 SUPPLEMENTARY, max 40 distinct pages)
+    from sales_engine.research.incremental_research import (
+        INCREMENTAL_MAX_TOTAL_PAGES,
+        INCREMENTAL_PLAN_VERSION,
+        INITIAL_MAX_PAGES,
+        SUPPLEMENTARY_MAX_PAGES,
+        compute_actual_field_coverage,
+        compute_request_fingerprint,
+        evaluate_stopping_rule,
+        plan_provider_aware_chunks,
+    )
+    from sales_engine.research.intelligent_page_selector import RESEARCH_13_FIELDS
+
+    eff_stage = (stage or "INITIAL").strip().upper()
+    if eff_stage not in ("INITIAL", "SUPPLEMENTARY"):
+        eff_stage = "INITIAL"
+    prior_plan = store.get_active_research_plan(candidate_id, snapshot.snapshot_id) if hasattr(store, "get_active_research_plan") else None
+    prior_analyzed_ids = list((prior_plan or {}).get("analyzed_evidence_ids") or [])
+
+    if eff_stage == "INITIAL" and len(pre_sel_pages) > INITIAL_MAX_PAGES:
+        pre_sel_pages = pre_sel_pages[:INITIAL_MAX_PAGES]
+    elif eff_stage == "SUPPLEMENTARY":
+        if len(pre_sel_pages) > SUPPLEMENTARY_MAX_PAGES:
+            pre_sel_pages = pre_sel_pages[:SUPPLEMENTARY_MAX_PAGES]
+        combined_ids = set(prior_analyzed_ids) | {
+            str(getattr(p, "evidence_id", "")) for p in pre_sel_pages if getattr(p, "evidence_id", None)
+        }
+        if len(combined_ids) > INCREMENTAL_MAX_TOTAL_PAGES:
+            rec = CompanyAnalysisRecord(
+                analysis_id=analysis_id,
+                candidate_id=candidate_id,
+                snapshot_id=snapshot.snapshot_id,
+                provider=pid,
+                model=effective_model,
+                created_at=now_iso,
+                status="FAILED",
+                proposed_fields={},
+                diagnostic_info=(
+                    f"Incremental plan ceiling exceeded: {len(combined_ids)} distinct pages > "
+                    f"{INCREMENTAL_MAX_TOTAL_PAGES} maximum."
+                ),
+            )
+            store.save_analysis_record(rec)
+            return rec
+
+    eff_rmode = (research_mode or "FULL_RESEARCH").strip().upper()
+    eff_target_fields = list(target_fields or selected_fields or [])
+    if eff_rmode == "MISSING_FIELDS":
+        cov_pre = compute_actual_field_coverage(
+            reg_record=reg_record,
+            field_reviews=field_reviews,
+            selection_meta=sel_meta,
+        )
+        if not eff_target_fields:
+            eff_target_fields = list(cov_pre["missing_or_weak_fields"])
+        should_stop_pre, stop_reason_pre = evaluate_stopping_rule(
+            research_mode=eff_rmode,
+            coverage_summary=cov_pre,
+            target_fields=eff_target_fields,
+        )
+        if should_stop_pre:
+            rec = CompanyAnalysisRecord(
+                analysis_id=analysis_id,
+                candidate_id=candidate_id,
+                snapshot_id=snapshot.snapshot_id,
+                provider=pid,
+                model=effective_model,
+                created_at=now_iso,
+                status="SUCCESS",
+                proposed_fields={},
+                diagnostic_info=f"Stopped early without paid dispatch: {stop_reason_pre}",
+                analyzed_pages_count=0,
+                chunks_count=0,
+                omitted_pages_count=len(pre_sel_omitted),
+                omitted_pages_reasons=pre_sel_omitted,
+            )
+            store.save_analysis_record(rec)
+            return rec
+    if not eff_target_fields:
+        eff_target_fields = list(RESEARCH_13_FIELDS)
+
     chunks, eligible_pages, omitted_reasons = partition_snapshot_into_chunks(
         snapshot,
         chunk_size_chars=chunk_size_chars,
@@ -1076,7 +1162,20 @@ def execute_company_analysis(
     )
     if not adm_result.get("admitted"):
         adm_reason = adm_result.get("reason") or "Blocked by provider governance admission."
-        adm_status = "RESEARCH_BUDGET_EXHAUSTED" if "budget exhausted" in adm_reason.lower() else "BLOCKED_GOVERNANCE"
+        low_reason = adm_reason.lower()
+        if "budget exhausted" in low_reason:
+            adm_status = "RESEARCH_BUDGET_EXHAUSTED"
+        elif "uncertain" in low_reason:
+            adm_status = "TIMEOUT"
+            adm_reason = f"Refusing silent replay without explicit operator authorization: {adm_reason}"
+        else:
+            adm_status = "BLOCKED_GOVERNANCE"
+        b_stat_out = budget_store.get_cycle_status(
+            cycle.cycle_id,
+            stricter_cap_micro_usd=usd_to_micro_floor(effective_budget_cap) if effective_budget_cap is not None else None,
+        )
+        if adm_status == "TIMEOUT":
+            b_stat_out["uncertain_replay_blocked_reason"] = adm_reason
         rec = CompanyAnalysisRecord(
             analysis_id=analysis_id,
             candidate_id=candidate_id,
@@ -1087,6 +1186,10 @@ def execute_company_analysis(
             status=adm_status,
             proposed_fields={},
             diagnostic_info=adm_reason,
+            cycle_id=cycle.cycle_id,
+            budget_level=cycle.budget_level,
+            authorized_cap_micro_usd=cycle.authorized_cap_micro_usd,
+            budget_status=b_stat_out,
         )
         store.save_analysis_record(rec)
         return rec
@@ -1183,6 +1286,64 @@ def execute_company_analysis(
     SCHEMA_VERSION = "2.1.0"
     PROMPT_VERSION = "2.1.0"
 
+    chunk_plan = plan_provider_aware_chunks(
+        eligible_pages,
+        provider_id=pid,
+        model_id=effective_model,
+        system_prompt=system_prompt,
+        response_schema=LEAD_REGISTER_13_FIELDS_SCHEMA,
+        research_mode=eff_rmode,
+        target_fields=eff_target_fields,
+        transport=transport,
+        default_chunk_chars=chunk_size_chars,
+    )
+    if chunk_plan.get("blocked"):
+        rec = CompanyAnalysisRecord(
+            analysis_id=analysis_id,
+            candidate_id=candidate_id,
+            snapshot_id=snapshot.snapshot_id,
+            provider=pid,
+            model=effective_model,
+            created_at=now_iso,
+            status="BLOCKED_GOVERNANCE",
+            proposed_fields={},
+            diagnostic_info=chunk_plan.get("blocking_factor") or "Request exceeds provider-aware chunk bounds.",
+        )
+        store.save_analysis_record(rec)
+        return rec
+    if chunk_plan.get("chunks"):
+        chunks = chunk_plan["chunks"]
+
+    sel_fp = str(sel_meta.get("selection_plan_fingerprint") or "")
+    current_ev_ids = [str(getattr(p, "evidence_id", "")) for p in eligible_pages if getattr(p, "evidence_id", None)]
+    all_analyzed_ids = list(dict.fromkeys(prior_analyzed_ids + current_ev_ids))
+    plan_record = store.save_research_plan(
+        plan_id=(prior_plan or {}).get("plan_id"),
+        plan_version=INCREMENTAL_PLAN_VERSION,
+        candidate_id=candidate_id,
+        cycle_id=cycle.cycle_id,
+        snapshot_id=snapshot.snapshot_id,
+        snapshot_checksum=snapshot.content_checksum,
+        stage=eff_stage,
+        research_mode=eff_rmode,
+        target_fields=eff_target_fields,
+        initial_evidence_ids=(
+            current_ev_ids if eff_stage == "INITIAL" else list((prior_plan or {}).get("initial_evidence_ids") or [])
+        ),
+        supplementary_evidence_ids=(
+            current_ev_ids if eff_stage == "SUPPLEMENTARY" else list((prior_plan or {}).get("supplementary_evidence_ids") or [])
+        ),
+        analyzed_evidence_ids=all_analyzed_ids,
+        selection_plan_fingerprint=sel_fp,
+        provider=pid,
+        model=effective_model,
+        transport=chunk_plan.get("transport"),
+        pricing_version=chunk_plan.get("pricing_version"),
+        knowledge_provenance=kb_prov_tag.strip() or None,
+        status="IN_PROGRESS",
+    )
+    active_plan_id = plan_record["plan_id"]
+
     with _get_analysis_lock(candidate_id, snapshot.snapshot_id, pid, effective_model):
         # Query existing chunk checkpoints for candidate, snapshot, provider, model, schema, and prompt (resumability)
         existing_checkpoints = store.get_chunk_checkpoints(
@@ -1223,7 +1384,25 @@ def execute_company_analysis(
         valid_reusable_chunks = set()
         for c in chunks:
             c_hash = hashlib.sha256(c["text"].encode("utf-8")).hexdigest()
+            c_ev_ids = list(c.get("evidence_ids") or current_ev_ids)
+            req_fp = compute_request_fingerprint(
+                candidate_id=candidate_id,
+                snapshot_id=snapshot.snapshot_id,
+                snapshot_checksum=snapshot.content_checksum,
+                selection_plan_fingerprint=sel_fp,
+                evidence_ids=c_ev_ids,
+                research_mode=eff_rmode,
+                requested_fields=eff_target_fields,
+                provider=pid,
+                model=effective_model,
+                transport=str(chunk_plan.get("transport") or "auto"),
+                schema_version=SCHEMA_VERSION,
+                prompt_version=PROMPT_VERSION,
+                chunk_hash=c_hash,
+            )
             cp = checkpoint_map.get((c["chunk_index"], c_hash))
+            if cp and getattr(cp, "request_fingerprint", None) and cp.request_fingerprint != req_fp:
+                cp = None
             if cp and cp.status == "COMPLETED":
                 is_valid, reject_reason = validate_chunk_checkpoint_integrity(
                     cp=cp,
@@ -1361,8 +1540,18 @@ def execute_company_analysis(
             def _retry_budget_check(
                 _next_attempt_num: int,
                 _est_micro: int = est_chunk_micro,
+                _est_inp: int = est_chunk_inp,
             ) -> bool:
                 if require_auth and effective_budget_cap is None:
+                    return False
+                ok_q_chk, _, _ = quota_store.check_quota_admission(
+                    provider_id=pid,
+                    model_id=effective_model,
+                    quota_cfg=acct_cfg.quota,
+                    projected_tokens=_est_inp + RESEARCH_MAX_OUTPUT_TOKENS,
+                    require_known_limits=not allow_mock_adm,
+                )
+                if not ok_q_chk:
                     return False
                 st = budget_store.get_cycle_status(
                     cycle.cycle_id,
@@ -1391,6 +1580,7 @@ def execute_company_analysis(
                 else None
             )
             linked_global_res_map: Dict[str, str] = {}
+            linked_quota_res_map: Dict[str, str] = {}
 
             def _attempt_reserve_fn(
                 attempt_num: int,
@@ -1404,6 +1594,19 @@ def execute_company_analysis(
             ):
                 if require_auth and effective_budget_cap is None:
                     return False, None, {"budget_exhaustion_reason": "FINANCIAL_BUDGET_EXHAUSTED"}
+
+                ok_q_res, err_q_res, q_ev_id = quota_store.reserve_quota_slot(
+                    provider_id=pid,
+                    model_id=effective_model,
+                    quota_cfg=acct_cfg.quota,
+                    projected_tokens=_est_inp + RESEARCH_MAX_OUTPUT_TOKENS,
+                    require_known_limits=not allow_mock_adm,
+                )
+                if not ok_q_res:
+                    return False, None, {
+                        "budget_exhaustion_reason": "PROVIDER_QUOTA_EXHAUSTED",
+                        "quota_error": err_q_res,
+                    }
 
                 g_res_id: Optional[str] = None
                 if active_global_ledger is not None and global_research_candidate is not None:
@@ -1425,6 +1628,8 @@ def execute_company_analysis(
                         )
                         g_res_id = g_res.reservation_id
                     except Exception as g_exc:
+                        if q_ev_id:
+                            quota_store.release_quota_slot(q_ev_id)
                         return False, None, {
                             "budget_exhaustion_reason": "GLOBAL_BUDGET_EXHAUSTED",
                             "global_budget_error": str(g_exc),
@@ -1453,6 +1658,8 @@ def execute_company_analysis(
                     ),
                 )
                 if not ok:
+                    if q_ev_id:
+                        quota_store.release_quota_slot(q_ev_id)
                     if g_res_id and active_global_ledger is not None:
                         active_global_ledger.cancel_reservation(
                             g_res_id,
@@ -1461,6 +1668,8 @@ def execute_company_analysis(
                     return False, None, st
                 if g_res_id and res_id:
                     linked_global_res_map[res_id] = g_res_id
+                if q_ev_id and res_id:
+                    linked_quota_res_map[res_id] = q_ev_id
                 return True, res_id, st
 
             def _attempt_settle_fn(
@@ -1469,6 +1678,7 @@ def execute_company_analysis(
                 details: Dict[str, Any],
             ) -> None:
                 g_res_id = linked_global_res_map.pop(res_id, None)
+                q_ev_id = linked_quota_res_map.pop(res_id, None)
                 if outcome == "CONFIRMED":
                     raw_in = details.get("input_tokens")
                     raw_out = details.get("output_tokens")
@@ -1499,6 +1709,8 @@ def execute_company_analysis(
                         output_tokens=out_tok,
                         outcome_reason=str(details.get("reason") or "HTTP_200_CONFIRMED"),
                     )
+                    if q_ev_id:
+                        quota_store.settle_quota_slot(q_ev_id, actual_tokens=in_tok + out_tok, paid_equivalent_micro_usd=conf_micro)
                     if g_res_id and active_global_ledger is not None and global_research_candidate is not None:
                         active_global_ledger.reconcile_response(
                             reservation_id=g_res_id,
@@ -1519,6 +1731,8 @@ def execute_company_analysis(
                         res_id,
                         outcome_reason=reason_str,
                     )
+                    if q_ev_id:
+                        quota_store.release_quota_slot(q_ev_id)
                     if g_res_id and active_global_ledger is not None:
                         active_global_ledger.cancel_reservation(g_res_id, reason_code=reason_str)
                 else:
@@ -1564,16 +1778,17 @@ def execute_company_analysis(
             try:
                 executed_chunks_count += 1
                 resp: LLMResponse = gw.generate(req)
-                try:
-                    tok_used = (getattr(resp, "input_tokens", 0) or 0) + (getattr(resp, "output_tokens", 0) or 0)
-                    quota_store.record_usage(
-                        provider_id=pid,
-                        model_id=effective_model,
-                        quota_cfg=acct_cfg.quota,
-                        token_count=max(1, tok_used),
-                    )
-                except Exception:
-                    pass
+                if not linked_quota_res_map:
+                    try:
+                        tok_used = (getattr(resp, "input_tokens", 0) or 0) + (getattr(resp, "output_tokens", 0) or 0)
+                        quota_store.record_usage(
+                            provider_id=pid,
+                            model_id=effective_model,
+                            quota_cfg=acct_cfg.quota,
+                            token_count=max(1, tok_used),
+                        )
+                    except Exception:
+                        pass
             except LLMNotConfiguredError as e:
                 rec = CompanyAnalysisRecord(
                     analysis_id=analysis_id,
@@ -1767,6 +1982,32 @@ def execute_company_analysis(
                 raw_response=resp.content,
                 proposed_fields=chunk_parsed if isinstance(chunk_parsed, dict) else {},
                 error_message=chunk_err_msg,
+                cycle_id=cycle.cycle_id,
+                plan_id=active_plan_id,
+                plan_version=INCREMENTAL_PLAN_VERSION,
+                batch_stage=eff_stage,
+                selection_plan_fingerprint=sel_fp,
+                evidence_ids_json=json.dumps(list(c.get("evidence_ids") or current_ev_ids)),
+                requested_fields_json=json.dumps(eff_target_fields),
+                transport=str(chunk_plan.get("transport") or "auto"),
+                task_version=PROMPT_VERSION,
+                knowledge_provenance=kb_prov_tag.strip() or None,
+                pricing_version=chunk_plan.get("pricing_version"),
+                request_fingerprint=compute_request_fingerprint(
+                    candidate_id=candidate_id,
+                    snapshot_id=snapshot.snapshot_id,
+                    snapshot_checksum=snapshot.content_checksum,
+                    selection_plan_fingerprint=sel_fp,
+                    evidence_ids=list(c.get("evidence_ids") or current_ev_ids),
+                    research_mode=eff_rmode,
+                    requested_fields=eff_target_fields,
+                    provider=pid,
+                    model=effective_model,
+                    transport=str(chunk_plan.get("transport") or "auto"),
+                    schema_version=SCHEMA_VERSION,
+                    prompt_version=PROMPT_VERSION,
+                    chunk_hash=c_hash,
+                ),
             )
             store.save_chunk_checkpoint(chunk_chk)
 
