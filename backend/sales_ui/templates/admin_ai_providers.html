@@ -1,0 +1,228 @@
+{% extends "base.html" %}
+{% block title %}AI Providers & Models — Administration{% endblock %}
+{% block content %}
+<div class="page-header" style="margin-bottom: 1.5rem;">
+  <div style="display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 1rem;">
+    <div>
+      <h1 class="page-title">AI Providers &amp; Models</h1>
+      <p class="page-subtitle">
+        Six-provider governance, credential status, commercial/privacy eligibility, quotas, six-dimension usage, and draft vs. active policy controls.
+        Raw API keys are never displayed. Credential presence does not imply availability or permission.
+      </p>
+    </div>
+    <div style="display: flex; gap: 0.5rem;">
+      <a href="/sales/settings" class="btn btn-secondary">Settings</a>
+      <a href="/sales/discovery" class="btn btn-secondary">Discovery</a>
+    </div>
+  </div>
+</div>
+
+{% if message %}
+<div class="alert alert-success" style="margin-bottom: 1.25rem;">{{ message }}</div>
+{% endif %}
+{% if error %}
+<div class="alert alert-danger" style="margin-bottom: 1.25rem;">{{ error }}</div>
+{% endif %}
+
+<!-- Global Financial Policy Banner -->
+<div class="card" style="margin-bottom: 1.5rem; padding: 1rem; border: 1px solid var(--border-color);">
+  <div style="display: flex; flex-wrap: wrap; gap: 1rem; align-items: center; justify-content: space-between;">
+    <div>
+      <strong>Global Financial Policy:</strong>
+      Daily Cap: <code>${{ "%.2f"|format(admin_view.global_policy.daily_limit_usd) }}/day</code> &bull;
+      Monthly Cap: <code>${{ "%.2f"|format(admin_view.global_policy.monthly_limit_usd) }}/month</code> &bull;
+      Per-Request Cap: <code>${{ "%.2f"|format(admin_view.global_policy.max_request_spend_usd) }}/req</code>
+    </div>
+    <div>
+      <strong>Company Budget Tiers:</strong>
+      {% for lvl, amt in admin_view.company_budget_tiers.items() %}
+        <span class="badge badge-info" style="margin-left: 0.25rem;">{{ lvl }}: ${{ "%.3f"|format(amt) }}</span>
+      {% endfor %}
+    </div>
+  </div>
+</div>
+
+<!-- Six Providers Cards -->
+<div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(460px, 1fr)); gap: 1.25rem;">
+  {% for p in admin_view.providers %}
+  {% set draft_cfg = draft_configs.get(p.provider_id) %}
+  <div class="card" style="border: 1px solid var(--border-color); padding: 1.15rem;" data-provider-card="{{ p.provider_id }}">
+    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem;">
+      <div>
+        <h2 style="margin: 0; font-size: 1.1rem;">{{ p.display_name }} <code style="font-size: 0.8rem;">{{ p.provider_id }}</code></h2>
+      </div>
+      <div style="display: flex; gap: 0.35rem; flex-wrap: wrap;">
+        <span class="badge {% if p.commercial_activation_status == 'ACTIVE' %}badge-success{% else %}badge-warning{% endif %}">
+          Activation: {{ p.commercial_activation_status }}
+        </span>
+        <span class="badge {% if p.usage_policy == 'DISABLED' %}badge-danger{% elif p.usage_policy == 'FREE_ONLY' %}badge-info{% else %}badge-primary{% endif %}">
+          Policy: {{ p.usage_policy }}
+        </span>
+      </div>
+    </div>
+
+    <!-- Governance Status Grid -->
+    <table class="data-table" style="font-size: 0.8rem; margin-bottom: 0.75rem;">
+      <tbody>
+        <tr>
+          <td style="width: 42%; font-weight: 600;">Credential Configured:</td>
+          <td>{% if p.credential_configured %}<span class="badge badge-success">Configured (Redacted)</span>{% else %}<span class="badge badge-secondary">Not Configured</span>{% endif %}</td>
+        </tr>
+        <tr>
+          <td style="font-weight: 600;">Account Tier / Entitlement:</td>
+          <td><code>{{ p.account_tier }}</code> &bull; Entitlement Verified: <strong>{{ 'Yes' if p.entitlement_verified else 'UNKNOWN / No' }}</strong></td>
+        </tr>
+        <tr>
+          <td style="font-weight: 600;">Availability / Cooldown:</td>
+          <td>
+            {% if p.cooldown and p.cooldown.cooldown_active %}
+              <span class="badge badge-danger">COOLDOWN ACTIVE</span> (Next: {{ p.cooldown.next_eligible_retry_utc or 'UNKNOWN' }})
+            {% elif p.blocking_reasons %}
+              <span class="badge badge-warning">BLOCKED</span>
+            {% else %}
+              <span class="badge badge-success">AVAILABLE</span>
+            {% endif %}
+          </td>
+        </tr>
+        <tr>
+          <td style="font-weight: 600;">Configured Quotas:</td>
+          <td>
+            {% if p.quota_limits_known %}
+              RPM: {{ p.quota_config.rpm if p.quota_config.rpm is not none else 'UNKNOWN' }} &bull;
+              TPM: {{ p.quota_config.tpm if p.quota_config.tpm is not none else 'UNKNOWN' }} &bull;
+              RPD: {{ p.quota_config.rpd if p.quota_config.rpd is not none else 'UNKNOWN' }} &bull;
+              Monthly: {{ p.quota_config.monthly_requests if p.quota_config.monthly_requests is not none else 'UNKNOWN' }}
+            {% else %}
+              <span style="color: #b45309; font-weight: 600;">UNKNOWN (Uncontrolled dispatch blocked)</span>
+            {% endif %}
+          </td>
+        </tr>
+        <tr>
+          <td style="font-weight: 600;">Locally Observed Usage:</td>
+          <td>
+            {% if p.quota_local_observed %}
+              1m: {{ p.quota_local_observed.rpm_used }} req / {{ p.quota_local_observed.tpm_used }} tok &bull;
+              24h: {{ p.quota_local_observed.rpd_used }} req / {{ p.quota_local_observed.daily_tokens_used }} tok
+              <div style="font-size: 0.72rem; color: var(--text-muted);">Local observed only (cannot guarantee external account-wide quota).</div>
+            {% else %}
+              0 observed locally
+            {% endif %}
+          </td>
+        </tr>
+        <tr>
+          <td style="font-weight: 600;">Six-Dimension Usage:</td>
+          <td>
+            Confirmed Tokens: <code>{{ p.six_dimension_usage.confirmed_tokens }}</code> &bull;
+            Paid-Eq Cost: <code>{{ '$%.6f'|format(p.six_dimension_usage.paid_equivalent_usd) if p.six_dimension_usage.paid_equivalent_usd is not none else 'UNKNOWN' }}</code> &bull;
+            Actual Billed: <code>{{ '$%.6f'|format(p.six_dimension_usage.actual_billed_usd) if p.six_dimension_usage.actual_billed_usd is not none else 'UNKNOWN' }}</code><br>
+            Active Reserved: <code>${{ '%.6f'|format(p.six_dimension_usage.active_reserved_usd) }}</code> &bull;
+            Uncertain Exposure: <code>${{ '%.6f'|format(p.six_dimension_usage.uncertain_exposure_usd) }}</code>
+          </td>
+        </tr>
+      </tbody>
+    </table>
+
+    {% if p.blocking_reasons %}
+    <div style="margin-bottom: 0.75rem; padding: 0.45rem 0.65rem; border-radius: 4px; background: #fffbeb; border: 1px solid #fcd34d; font-size: 0.78rem; color: #92400e;">
+      <strong>Exact Blocking Reasons:</strong>
+      <ul style="margin: 0.2rem 0 0 1.1rem; padding: 0;">
+        {% for br in p.blocking_reasons %}
+        <li>{{ br }}</li>
+        {% endfor %}
+      </ul>
+    </div>
+    {% endif %}
+
+    <!-- Registered Models -->
+    <details style="margin-bottom: 0.75rem;">
+      <summary style="cursor: pointer; font-weight: 600; font-size: 0.82rem;">Registered Models ({{ p.models|length }})</summary>
+      <table class="data-table" style="font-size: 0.74rem; margin-top: 0.4rem;">
+        <thead>
+          <tr>
+            <th>Model</th>
+            <th>Transport</th>
+            <th>Capability / Commercial / Privacy</th>
+            <th>Pricing &amp; Provenance</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for m in p.models %}
+          <tr>
+            <td><code>{{ m.model_id }}</code></td>
+            <td>{{ m.transport }}</td>
+            <td>
+              Cap: {{ m.capability_status }} &bull;
+              Comm: {{ 'Yes' if m.commercial_eligible else 'No' }} &bull;
+              Priv: {{ 'Yes' if m.privacy_authorized else 'No' }} &bull;
+              Ent: {{ m.entitlement_status }}
+            </td>
+            <td>
+              {% if m.input_usd_per_1m is not none %}
+                ${{ m.input_usd_per_1m }}/1M in, ${{ m.output_usd_per_1m }}/1M out
+                ({{ m.pricing_version }}, {{ m.pricing_source_date }})
+              {% else %}
+                UNKNOWN
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </details>
+
+    <!-- Draft vs Active Configuration Form -->
+    <details>
+      <summary style="cursor: pointer; font-weight: 600; font-size: 0.82rem;">Configure Draft / Active Governance Policy</summary>
+      <form method="POST" action="/sales/admin/ai-providers/save" style="margin-top: 0.5rem; padding: 0.65rem; background: var(--bg-hover); border-radius: 4px; border: 1px solid var(--border-color); font-size: 0.8rem;">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="provider_id" value="{{ p.provider_id }}">
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem; margin-bottom: 0.5rem;">
+          <div>
+            <label class="form-label" style="font-size: 0.75rem;">Account Tier</label>
+            <select name="account_tier" class="form-control" style="font-size: 0.78rem;">
+              {% for t in ('UNKNOWN', 'FREE', 'TRIAL', 'PAID') %}
+              <option value="{{ t }}" {% if (draft_cfg.account_tier.value if draft_cfg else p.account_tier) == t %}selected{% endif %}>{{ t }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div>
+            <label class="form-label" style="font-size: 0.75rem;">Usage Policy</label>
+            <select name="usage_policy" class="form-control" style="font-size: 0.78rem;">
+              {% for pol in ('DISABLED', 'FREE_ONLY', 'PAID_AUTHORIZED') %}
+              <option value="{{ pol }}" {% if (draft_cfg.usage_policy.value if draft_cfg else p.usage_policy) == pol %}selected{% endif %}>{{ pol }}</option>
+              {% endfor %}
+            </select>
+          </div>
+        </div>
+        <div style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 0.4rem; margin-bottom: 0.5rem;">
+          <div>
+            <label class="form-label" style="font-size: 0.72rem;">RPM</label>
+            <input type="number" name="quota_rpm" min="0" class="form-control" style="font-size: 0.76rem;" value="{{ p.quota_config.rpm if p.quota_config.rpm is not none else '' }}">
+          </div>
+          <div>
+            <label class="form-label" style="font-size: 0.72rem;">TPM</label>
+            <input type="number" name="quota_tpm" min="0" class="form-control" style="font-size: 0.76rem;" value="{{ p.quota_config.tpm if p.quota_config.tpm is not none else '' }}">
+          </div>
+          <div>
+            <label class="form-label" style="font-size: 0.72rem;">RPD</label>
+            <input type="number" name="quota_rpd" min="0" class="form-control" style="font-size: 0.76rem;" value="{{ p.quota_config.rpd if p.quota_config.rpd is not none else '' }}">
+          </div>
+          <div>
+            <label class="form-label" style="font-size: 0.72rem;">Monthly</label>
+            <input type="number" name="quota_monthly_requests" min="0" class="form-control" style="font-size: 0.76rem;" value="{{ p.quota_config.monthly_requests if p.quota_config.monthly_requests is not none else '' }}">
+          </div>
+        </div>
+        <div style="display: flex; gap: 0.75rem; flex-wrap: wrap; margin-bottom: 0.5rem;">
+          <label style="font-size: 0.76rem;"><input type="checkbox" name="free_only_guaranteed" value="1" {% if p.free_only_guaranteed %}checked{% endif %}> Free-Only Guaranteed</label>
+          <label style="font-size: 0.76rem;"><input type="checkbox" name="entitlement_verified" value="1" {% if p.entitlement_verified %}checked{% endif %}> Entitlement Verified</label>
+        </div>
+        <div style="display: flex; gap: 0.5rem;">
+          <button type="submit" name="save_mode" value="draft" class="btn btn-secondary" style="font-size: 0.76rem; padding: 0.25rem 0.6rem;">Save Draft Config</button>
+          <button type="submit" name="save_mode" value="active" class="btn btn-primary" style="font-size: 0.76rem; padding: 0.25rem 0.6rem;">Apply Active Policy</button>
+        </div>
+      </form>
+    </details>
+  </div>
+  {% endfor %}
+</div>
+{% endblock %}

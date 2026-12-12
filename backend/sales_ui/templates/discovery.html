@@ -149,6 +149,63 @@
         </div>
       </div>
 
+      <!-- PHASE-02M-04: Search Engine vs Analysis Provider/Model & Assessment Mode -->
+      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 0.75rem; margin-bottom: 1rem; padding: 0.75rem; border-radius: 6px; background: var(--bg-hover); border: 1px solid var(--border-color);">
+        <div>
+          <label class="form-label" style="font-size: 0.76rem; font-weight: 600;">Search Engine</label>
+          <select name="sources" class="form-control" style="font-size: 0.8rem;">
+            <option value="brave_job_search" selected>Brave Search (brave_job_search)</option>
+          </select>
+        </div>
+        <div>
+          <label class="form-label" style="font-size: 0.76rem; font-weight: 600;">Analysis Provider</label>
+          <select id="discSelectProvider" name="analysis_provider" class="form-control" style="font-size: 0.8rem;" onchange="discUpdateModels(this.value)">
+            {% if provider_matrix %}
+              {% for p in provider_matrix.providers %}
+              <option value="{{ p.provider_id }}" {% if p.provider_id == 'gemini' %}selected{% endif %}>{{ p.display_name }}{% if p.blocking_reasons %} (Unavailable){% endif %}</option>
+              {% endfor %}
+            {% else %}
+              <option value="gemini" selected>Google Gemini</option>
+            {% endif %}
+          </select>
+        </div>
+        <div>
+          <label class="form-label" style="font-size: 0.76rem; font-weight: 600;">Analysis Model</label>
+          <select id="discSelectModel" name="analysis_model" class="form-control" style="font-size: 0.8rem;">
+            <option value="gemini-3.5-flash-lite" selected>gemini-3.5-flash-lite</option>
+          </select>
+        </div>
+        <div>
+          <label class="form-label" style="font-size: 0.76rem; font-weight: 600;">Assessment Mode</label>
+          <select name="assessment_mode" class="form-control" style="font-size: 0.8rem;">
+            <option value="LOCAL" selected>LOCAL (Deterministic Scoring — Available)</option>
+            <option value="HYBRID">HYBRID (Future Default — Live Unavailable)</option>
+            <option value="AI_ASSISTED">AI_ASSISTED (Live Unavailable)</option>
+          </select>
+        </div>
+      </div>
+      {% if provider_matrix %}
+      <script>
+        var DISC_MODELS = {
+          {% for p in provider_matrix.providers %}
+          "{{ p.provider_id }}": {{ p.models|tojson }}{% if not loop.last %},{% endif %}
+          {% endfor %}
+        };
+        function discUpdateModels(pid) {
+          var sel = document.getElementById('discSelectModel');
+          if (!sel) return;
+          sel.innerHTML = '';
+          (DISC_MODELS[pid] || []).forEach(function(m) {
+            var opt = document.createElement('option');
+            opt.value = m.model_id;
+            opt.textContent = m.model_id;
+            sel.appendChild(opt);
+          });
+        }
+        document.addEventListener('DOMContentLoaded', function() { discUpdateModels('gemini'); });
+      </script>
+      {% endif %}
+
       <div style="background: rgba(0,0,0,0.03); border-radius: 6px; padding: 0.75rem; margin-bottom: 1rem; font-size: 0.8rem;">
         <label style="display: flex; align-items: flex-start; gap: 0.5rem; cursor: pointer;">
           <input type="checkbox" name="billing_confirmed" value="true" {% if billing_confirmed %}checked{% endif %} style="margin-top: 0.2rem;">

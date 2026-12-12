@@ -143,7 +143,7 @@
 
       <!-- 7. Administration -->
       <div class="nav-item nav-dropdown">
-        <button class="nav-link nav-dropdown-toggle {% if active_tab in ('excluded', 'suppression', 'watchlist', 'settings', 'users') %}active{% endif %}" type="button" aria-haspopup="true" aria-expanded="false" id="nav-admin-btn">
+        <button class="nav-link nav-dropdown-toggle {% if active_tab in ('excluded', 'suppression', 'watchlist', 'settings', 'ai_providers', 'users') %}active{% endif %}" type="button" aria-haspopup="true" aria-expanded="false" id="nav-admin-btn">
           <span>Administration</span>
           <span class="nav-dropdown-caret" aria-hidden="true">▾</span>
         </button>
@@ -160,6 +160,9 @@
           <div class="nav-dropdown-divider"></div>
           <a href="/sales/settings" class="nav-dropdown-item {% if active_tab == 'settings' %}active{% endif %}">
             <span>Settings</span>
+          </a>
+          <a href="/sales/admin/ai-providers" class="nav-dropdown-item {% if active_tab == 'ai_providers' %}active{% endif %}">
+            <span>AI Providers &amp; Models</span>
           </a>
           {% if current_user and current_user.is_admin %}
           <a href="/sales/users" class="nav-dropdown-item {% if active_tab == 'users' %}active{% endif %}">

@@ -186,6 +186,61 @@
             <input type="text" name="excluded_keywords" value="{{ preview_inputs.excluded_keywords }}" class="form-control" placeholder="e.g. academy, tutorial">
           </div>
         </div>
+        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0.55rem; margin-bottom: 0.75rem;">
+          <div>
+            <label style="font-size: 0.78rem;">Search Engine</label>
+            <select name="search_engine" class="form-control" style="font-size: 0.8rem;">
+              <option value="brave_job_search" selected>Brave Search</option>
+            </select>
+          </div>
+          <div>
+            <label style="font-size: 0.78rem;">Analysis Provider</label>
+            <select id="stratSelectProvider" name="analysis_provider" class="form-control" style="font-size: 0.8rem;" onchange="stratUpdateModels(this.value)">
+              {% if provider_matrix %}
+                {% for p in provider_matrix.providers %}
+                <option value="{{ p.provider_id }}" {% if p.provider_id == 'gemini' %}selected{% endif %}>{{ p.display_name }}{% if p.blocking_reasons %} (Unavailable){% endif %}</option>
+                {% endfor %}
+              {% else %}
+                <option value="gemini" selected>Google Gemini</option>
+              {% endif %}
+            </select>
+          </div>
+          <div>
+            <label style="font-size: 0.78rem;">Analysis Model</label>
+            <select id="stratSelectModel" name="analysis_model" class="form-control" style="font-size: 0.8rem;">
+              <option value="gemini-3.5-flash-lite" selected>gemini-3.5-flash-lite</option>
+            </select>
+          </div>
+          <div>
+            <label style="font-size: 0.78rem;">Assessment Mode</label>
+            <select name="assessment_mode" class="form-control" style="font-size: 0.8rem;">
+              <option value="LOCAL" selected>LOCAL (Available)</option>
+              <option value="HYBRID">HYBRID (Future Default — Live Unavailable)</option>
+              <option value="AI_ASSISTED">AI_ASSISTED (Live Unavailable)</option>
+            </select>
+          </div>
+        </div>
+        {% if provider_matrix %}
+        <script>
+          var STRAT_MODELS = {
+            {% for p in provider_matrix.providers %}
+            "{{ p.provider_id }}": {{ p.models|tojson }}{% if not loop.last %},{% endif %}
+            {% endfor %}
+          };
+          function stratUpdateModels(pid) {
+            var sel = document.getElementById('stratSelectModel');
+            if (!sel) return;
+            sel.innerHTML = '';
+            (STRAT_MODELS[pid] || []).forEach(function(m) {
+              var opt = document.createElement('option');
+              opt.value = m.model_id;
+              opt.textContent = m.model_id;
+              sel.appendChild(opt);
+            });
+          }
+          document.addEventListener('DOMContentLoaded', function() { stratUpdateModels('gemini'); });
+        </script>
+        {% endif %}
         <button type="submit" class="btn btn-primary">Generate Dry Run Query Preview</button>
       </form>
     </div>

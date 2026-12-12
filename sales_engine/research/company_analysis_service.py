@@ -762,6 +762,9 @@ def execute_company_analysis(
     knowledge_session: Optional[Any] = None,
     selection_overrides: Optional[Any] = None,
     expected_selection_fingerprint: Optional[str] = None,
+    transport: Optional[str] = None,
+    research_mode: Optional[str] = None,
+    selected_fields: Optional[List[str]] = None,
 ) -> CompanyAnalysisRecord:
     """
     Analyzes an existing immutable ResearchSnapshot using the LLM Gateway.
@@ -777,6 +780,41 @@ def execute_company_analysis(
     analysis_id = f"an_{uuid.uuid4().hex[:12]}"
     pid = provider_id.lower()
     effective_model = model or (DEFAULT_GEMINI_MODEL if pid == "gemini" else "default")
+
+    # 0A. Validate Research Mode (never silently substitute unimplemented modes)
+    if research_mode is not None:
+        rmode = research_mode.strip().upper()
+        if rmode in ("SELECTED_FIELDS", "CROSS_VERIFICATION"):
+            rec = CompanyAnalysisRecord(
+                analysis_id=analysis_id,
+                candidate_id=candidate_id,
+                snapshot_id=snapshot.snapshot_id,
+                provider=pid,
+                model=effective_model,
+                created_at=now_iso,
+                status="UNSUPPORTED_MODE",
+                proposed_fields={},
+                diagnostic_info=(
+                    f"Research mode '{rmode}' is not yet enabled for live execution "
+                    f"(scheduled for PHASE-02D-01 / PHASE-02M-05). Zero budget reservations or provider calls were made."
+                ),
+            )
+            store.save_analysis_record(rec)
+            return rec
+        if rmode not in ("FULL_RESEARCH", "MISSING_FIELDS"):
+            rec = CompanyAnalysisRecord(
+                analysis_id=analysis_id,
+                candidate_id=candidate_id,
+                snapshot_id=snapshot.snapshot_id,
+                provider=pid,
+                model=effective_model,
+                created_at=now_iso,
+                status="FAILED",
+                proposed_fields={},
+                diagnostic_info=f"Invalid research mode '{research_mode}'.",
+            )
+            store.save_analysis_record(rec)
+            return rec
 
     # Optional frozen knowledge context binding (PHASE-02K-04; zero prompt/payload mutation)
     kb_prov_tag = ""
@@ -965,6 +1003,93 @@ def execute_company_analysis(
                 effective_budget_cap = min(effective_budget_cap, auth_budget)
             else:
                 effective_budget_cap = auth_budget
+
+    # 2B. Unified Pre-Dispatch Governance, Entitlement, Pricing, Quota & Budget Admission (PHASE-02M-03/04)
+    from sales_engine.llm_gateway.provider_governance import (
+        ProviderAccountStore,
+        ProviderQuotaStore,
+        evaluate_pre_dispatch_admission,
+    )
+    from sales_engine.llm_gateway.six_provider_registry import ProviderTransport
+
+    acct_store = ProviderAccountStore(store.db_path)
+    acct_cfg = acct_store.get_effective_config(pid)
+    has_explicit_cfg = False
+    if store.db_path.exists():
+        try:
+            with sqlite3.connect(str(store.db_path)) as _c_chk:
+                _r_chk = _c_chk.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='provider_account_configs';"
+                ).fetchone()
+                if _r_chk:
+                    has_explicit_cfg = bool(
+                        _c_chk.execute(
+                            "SELECT 1 FROM provider_account_configs WHERE provider_id = ? AND is_draft = 0;",
+                            (pid,),
+                        ).fetchone()
+                    )
+        except Exception:
+            has_explicit_cfg = False
+
+    allow_mock_adm = bool(gateway_override is not None and not has_explicit_cfg)
+    if allow_mock_adm and pid != "gemini":
+        from sales_engine.llm_gateway.provider_governance import AccountTier, ProviderAccountConfig, ProviderQuotaConfig, UsagePolicy
+        acct_cfg = ProviderAccountConfig(
+            provider_id=pid,
+            account_tier=AccountTier.PAID,
+            usage_policy=UsagePolicy.PAID_AUTHORIZED,
+            entitlement_verified=True,
+            quota=ProviderQuotaConfig(rpm=60, tpm=1_000_000, rpd=1500),
+        )
+    quota_store = ProviderQuotaStore(store.db_path)
+    bview_adm = budget_store.get_operator_budget_view(
+        candidate_id,
+        snapshot_id=snapshot.snapshot_id,
+        provider=pid,
+        model=effective_model,
+    )
+    schema_chars_adm = len(json.dumps(LEAD_REGISTER_13_FIELDS_SCHEMA, separators=(",", ":")))
+    first_chunk_chars = len(chunks[0]["text"]) + 1250 + schema_chars_adm
+    env_var_adm = "GEMINI_API_KEY" if pid == "gemini" else f"{pid.upper()}_API_KEY"
+    key_for_adm = api_key or os.environ.get(env_var_adm) or ""
+    transport_enum = None
+    if transport:
+        try:
+            transport_enum = ProviderTransport(transport.strip().lower())
+        except ValueError:
+            transport_enum = None
+
+    adm_result = evaluate_pre_dispatch_admission(
+        provider_id=pid,
+        model_id=effective_model,
+        account_cfg=acct_cfg,
+        serialized_input_chars=first_chunk_chars,
+        max_output_tokens=2500,
+        transport=transport_enum,
+        requires_json_schema=True,
+        quota_store=quota_store,
+        company_available_micro_usd=bview_adm["available_budget_micro_usd"],
+        has_blocking_uncertain_attempt=bool(bview_adm["uncertain_replay_state"]["blocked"]),
+        uncertain_replay_approved=bool(uncertain_replay_approval),
+        api_key_for_cooldown=key_for_adm,
+        allow_mock_unverified=allow_mock_adm,
+    )
+    if not adm_result.get("admitted"):
+        adm_reason = adm_result.get("reason") or "Blocked by provider governance admission."
+        adm_status = "RESEARCH_BUDGET_EXHAUSTED" if "budget exhausted" in adm_reason.lower() else "BLOCKED_GOVERNANCE"
+        rec = CompanyAnalysisRecord(
+            analysis_id=analysis_id,
+            candidate_id=candidate_id,
+            snapshot_id=snapshot.snapshot_id,
+            provider=pid,
+            model=effective_model,
+            created_at=now_iso,
+            status=adm_status,
+            proposed_fields={},
+            diagnostic_info=adm_reason,
+        )
+        store.save_analysis_record(rec)
+        return rec
 
     # 3. Build Gateway and verify credentials
     if gateway_override:
@@ -1439,6 +1564,16 @@ def execute_company_analysis(
             try:
                 executed_chunks_count += 1
                 resp: LLMResponse = gw.generate(req)
+                try:
+                    tok_used = (getattr(resp, "input_tokens", 0) or 0) + (getattr(resp, "output_tokens", 0) or 0)
+                    quota_store.record_usage(
+                        provider_id=pid,
+                        model_id=effective_model,
+                        quota_cfg=acct_cfg.quota,
+                        token_count=max(1, tok_used),
+                    )
+                except Exception:
+                    pass
             except LLMNotConfiguredError as e:
                 rec = CompanyAnalysisRecord(
                     analysis_id=analysis_id,
@@ -1787,14 +1922,22 @@ def estimate_analysis_preflight(
     knowledge_session: Optional[Any] = None,
     approved_fields: Optional[Dict[str, Any]] = None,
     overrides: Optional[Any] = None,
+    transport: Optional[str] = None,
+    research_mode: str = "MISSING_FIELDS",
+    selected_fields: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
-    P1-B / PHASE-02C-01: Calculates official pre-inference token and cost estimates
-    using the exact Commit 69 estimator and intelligent page selection plan.
+    P1-B / PHASE-02C-01 / PHASE-02M-04: Calculates official pre-inference token and cost
+    estimates using the single authoritative provider-specific pricing & request estimator.
+    Unknown pricing is NEVER masked as Gemini pricing or $0.00.
     """
+    from sales_engine.llm_gateway.provider_governance import compute_provider_request_estimate_micro_usd
+    from sales_engine.research.pricing_config import get_strict_model_pricing
+    from sales_engine.research.research_budget import micro_to_usd
+
     pid = (provider_id or "gemini").lower()
     target_model = model or (DEFAULT_GEMINI_MODEL if pid == "gemini" else "default")
-    pricing = get_model_pricing(pid, target_model)
+    pricing = get_strict_model_pricing(pid, target_model)
 
     selected_pages, omitted, selection_meta = select_pages_for_analysis(
         snapshot,
@@ -1814,20 +1957,33 @@ def estimate_analysis_preflight(
     )
     total_chars = sum(len(c["text"]) for c in chunks)
 
-    # Conservative token estimation aligned with actual payload & reservations
     schema_chars = len(json.dumps(LEAD_REGISTER_13_FIELDS_SCHEMA, separators=(",", ":")))
     estimated_input_tokens = 0
     estimated_output_tokens = 0
-    for c in chunks:
-        estimated_input_tokens += math.ceil((len(c["text"]) + 1250 + schema_chars) / 4.0) + 250
-        estimated_output_tokens += 2500
+    total_micro_usd = 0
+    next_attempt_micro_usd: Optional[int] = None
+    pricing_known = pricing is not None
 
-    estimated_cost = calculate_cost(
-        input_tokens=estimated_input_tokens,
-        output_tokens=estimated_output_tokens,
-        provider=pid,
-        model=target_model,
-    )
+    for idx, c in enumerate(chunks):
+        ser_chars = len(c["text"]) + 1250 + schema_chars
+        estimated_input_tokens += math.ceil(ser_chars / 4.0) + 250
+        estimated_output_tokens += 2500
+        if pricing_known:
+            c_micro, _, _ = compute_provider_request_estimate_micro_usd(
+                provider_id=pid,
+                model_id=target_model,
+                serialized_input_chars=ser_chars,
+                max_output_tokens=2500,
+            )
+            if c_micro is None:
+                pricing_known = False
+            else:
+                total_micro_usd += c_micro
+                if idx == 0:
+                    next_attempt_micro_usd = c_micro
+
+    estimated_cost = micro_to_usd(total_micro_usd) if pricing_known else None
+    estimated_next_attempt_usd = micro_to_usd(next_attempt_micro_usd) if (pricing_known and next_attempt_micro_usd is not None) else None
 
     planned_chunks_count = len(chunks)
     capped_chunks_count = min(planned_chunks_count, 5)  # MAX_ALLOWED_CHUNKS = 5
@@ -1841,6 +1997,9 @@ def estimate_analysis_preflight(
     return {
         "provider": pid,
         "model": target_model,
+        "transport": transport or "auto",
+        "research_mode": (research_mode or "MISSING_FIELDS").upper(),
+        "selected_fields": list(selected_fields or []),
         "eligible_pages_count": len(eligible_pages),
         "omitted_pages_count": len(omitted),
         "chunks_count": planned_chunks_count,
@@ -1854,12 +2013,16 @@ def estimate_analysis_preflight(
         "extraction_quality_summary": eq_summary,
         "estimated_input_tokens": estimated_input_tokens,
         "estimated_output_tokens": estimated_output_tokens,
+        "pricing_known": pricing_known,
         "estimated_cost_usd": estimated_cost,
+        "estimated_next_attempt_micro_usd": next_attempt_micro_usd if pricing_known else None,
+        "estimated_next_attempt_usd": estimated_next_attempt_usd,
         "hypothetical_commercial_cost_usd": estimated_cost,
-        "pricing_catalog_tier": pricing.billing_tier,
+        "pricing_catalog_tier": pricing.billing_tier if pricing else "UNKNOWN",
         "billing_tier": "Not verified",
-        "pricing_source_date": pricing.source_date,
-        "rate_input_1m": pricing.input_usd_per_1m,
-        "rate_output_1m": pricing.output_usd_per_1m,
+        "pricing_version": pricing.pricing_version if pricing else "UNKNOWN",
+        "pricing_source_date": pricing.source_date if pricing else "UNKNOWN",
+        "rate_input_1m": pricing.input_usd_per_1m if pricing else None,
+        "rate_output_1m": pricing.output_usd_per_1m if pricing else None,
         "selection_metadata": selection_meta,
     }

@@ -312,12 +312,14 @@ function rrUpdateNormTarget(rawVal) {
       {% set is_cooldown_blocked = (budget_view and budget_view.cooldown_active) %}
       {% set is_no_usable_content = (analysis_preflight is not none and analysis_preflight.has_usable_content is defined and not analysis_preflight.has_usable_content) %}
       {% set analyze_blocked = is_budget_blocked or is_uncertain_blocked or is_cooldown_blocked or is_no_usable_content %}
-      <form method="POST" action="/sales/candidates/{{ candidate.candidate_id }}/analyze" style="display: inline-block;" id="formAnalyzeLLM" onsubmit="return confirm('Confirm Authorized Paid LLM Analysis?\n\nProvider: {{ analysis_preflight.provider|default("gemini")|upper }}\nModel: {{ analysis_preflight.model|default("gemini-3.5-flash-lite") }}\nSnapshot: {{ snapshot.snapshot_id }}\nEligible Pages: {{ analysis_preflight.eligible_pages_count|default(snapshot.pages_succeeded) }}\nChunks: {{ analysis_preflight.chunks_count|default(1) }}\nEstimated Tokens: ~{{ analysis_preflight.estimated_input_tokens|default(0) }} in / {{ analysis_preflight.estimated_output_tokens|default(1200) }} out\nHypothetical Commercial-Rate Estimate: ~${{ analysis_preflight.estimated_cost_usd|default(0.0) }} (API billing tier: Not verified)\n{% if budget_view %}Active Budget Tier: {{ budget_view.budget_level }} (${{ "%.3f"|format(budget_view.authorized_cap_usd) }} ceiling | Available: ${{ "%.6f"|format(budget_view.available_budget_usd) }} | Next Attempt Est: ~${{ "%.6f"|format(budget_view.estimated_next_attempt_usd) }})\n{% endif %}{% if active_replay_approval %}\nBOUND UNCERTAIN REPLAY APPROVAL: {{ active_replay_approval.approval_id }} (Attempt: {{ active_replay_approval.uncertain_reservation_id }}).\n{% elif chunk_stats and chunk_stats.uncertain > 0 %}\nNOTICE: {{ chunk_stats.uncertain }} chunk(s) previously timed out. Retrying an uncertain chunk may cause duplicate provider processing or billing.\n{% endif %}\nServer Authorization Token verified.');">
+      <form method="POST" action="/sales/candidates/{{ candidate.candidate_id }}/analyze" style="display: inline-block;" id="formAnalyzeLLM" onsubmit="return confirm('Confirm Authorized Paid LLM Analysis?\n\nProvider: ' + (document.getElementById('rrInputProvider').value || 'gemini').toUpperCase() + '\nModel: ' + (document.getElementById('rrInputModel').value || 'gemini-3.5-flash-lite') + '\nMode: ' + (document.getElementById('rrInputMode').value || 'FULL_RESEARCH') + '\nSnapshot: {{ snapshot.snapshot_id }}\nEligible Pages: {{ analysis_preflight.eligible_pages_count|default(snapshot.pages_succeeded) }}\nChunks: {{ analysis_preflight.chunks_count|default(1) }}\nEstimated Cost: ' + (document.getElementById('rrPreviewCostLabel') ? document.getElementById('rrPreviewCostLabel').innerText : '${{ analysis_preflight.estimated_cost_usd|default(0.0) }}') + '\nServer Authorization Token verified.');">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <input type="hidden" name="provider" value="gemini">
-        <input type="hidden" name="model" value="gemini-3.5-flash-lite">
+        <input type="hidden" name="provider" value="gemini" id="rrInputProvider">
+        <input type="hidden" name="model" value="gemini-3.5-flash-lite" id="rrInputModel">
+        <input type="hidden" name="transport" value="auto" id="rrInputTransport">
+        <input type="hidden" name="research_mode" value="{{ default_research_mode|default('FULL_RESEARCH') }}" id="rrInputMode">
         <input type="hidden" name="snapshot_id" value="{{ snapshot.snapshot_id }}">
-        <input type="hidden" name="auth_token" value="{{ analysis_auth_token }}">
+        <input type="hidden" name="auth_token" value="{{ analysis_auth_token }}" id="rrInputAuthToken">
         <input type="hidden" name="operator_confirmed" value="1">
         {% if analysis_preflight and analysis_preflight.selection_metadata %}
         <input type="hidden" name="selection_plan_fingerprint" value="{{ analysis_preflight.selection_metadata.selection_plan_fingerprint }}">
@@ -391,6 +393,190 @@ function rrUpdateNormTarget(rawVal) {
     </div>
   </div>
 
+  <!-- PHASE-02M-04: Six-Provider Selection, Research Modes & Provider-Aware Cost Preview -->
+  {% if provider_matrix %}
+  <div style="margin-top: 0.9rem; padding: 0.85rem; border-radius: 6px; background: var(--bg-hover); border: 1px solid var(--border-color); font-size: 0.82rem;" id="rrProviderPanel">
+    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.6rem;">
+      <strong>🤖 AI Provider, Model &amp; Research Mode Selection</strong>
+      <span style="font-size: 0.75rem; color: var(--text-secondary);">
+        Coverage: <strong>{{ approved_fields_count|default(0) }}/13</strong> approved fields
+        {% if not has_prior_usable_research %} &bull; <em>No prior usable research: initial research required</em>{% endif %}
+      </span>
+    </div>
+
+    <!-- Six Provider Buttons -->
+    <div style="display: flex; flex-wrap: wrap; gap: 0.4rem; margin-bottom: 0.65rem;" id="rrProviderButtons">
+      {% for p in provider_matrix.providers %}
+      {% set is_blocked_p = (p.blocking_reasons|length > 0) %}
+      <button type="button"
+              class="btn {% if p.provider_id == 'gemini' %}btn-primary{% else %}btn-secondary{% endif %} rr-prov-btn"
+              data-provider="{{ p.provider_id }}"
+              onclick="rrSelectProvider('{{ p.provider_id }}')"
+              style="font-size: 0.76rem; padding: 0.3rem 0.65rem; {% if is_blocked_p %}opacity: 0.8;{% endif %}"
+              title="{% if is_blocked_p %}Blocked: {{ p.blocking_reasons|join('; ') }}{% else %}Available{% endif %}">
+        {{ p.display_name }}{% if is_blocked_p %} (Unavailable){% endif %}
+      </button>
+      {% endfor %}
+    </div>
+
+    <!-- Synchronized Dropdowns: Provider, Model, Transport, Research Mode -->
+    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0.55rem; margin-bottom: 0.6rem;">
+      <div>
+        <label class="form-label" style="font-size: 0.74rem;">Provider</label>
+        <select id="rrSelectProvider" class="form-control" style="font-size: 0.78rem;" onchange="rrSelectProvider(this.value)">
+          {% for p in provider_matrix.providers %}
+          <option value="{{ p.provider_id }}" {% if p.provider_id == 'gemini' %}selected{% endif %}>{{ p.display_name }}{% if p.blocking_reasons %} (Unavailable){% endif %}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div>
+        <label class="form-label" style="font-size: 0.74rem;">Model</label>
+        <select id="rrSelectModel" class="form-control" style="font-size: 0.78rem;" onchange="rrRefreshPreview()"></select>
+      </div>
+      <div>
+        <label class="form-label" style="font-size: 0.74rem;">Transport</label>
+        <select id="rrSelectTransport" class="form-control" style="font-size: 0.78rem;" onchange="rrRefreshPreview()">
+          <option value="auto" selected>Auto (Provider Default)</option>
+          <option value="google_gemini_native">google_gemini_native</option>
+          <option value="openai_compat">openai_compat</option>
+          <option value="cohere_native">cohere_native</option>
+        </select>
+      </div>
+      <div>
+        <label class="form-label" style="font-size: 0.74rem;">Research Mode</label>
+        <select id="rrSelectMode" class="form-control" style="font-size: 0.78rem;" onchange="rrRefreshPreview()">
+          <option value="MISSING_FIELDS" {% if default_research_mode == 'MISSING_FIELDS' %}selected{% endif %}>MISSING_FIELDS (Default)</option>
+          <option value="FULL_RESEARCH" {% if default_research_mode == 'FULL_RESEARCH' %}selected{% endif %}>FULL_RESEARCH</option>
+          <option value="SELECTED_FIELDS">SELECTED_FIELDS (Unavailable — PHASE-02D-01)</option>
+          <option value="CROSS_VERIFICATION">CROSS_VERIFICATION (Unavailable — PHASE-02M-05)</option>
+        </select>
+      </div>
+    </div>
+
+    <!-- Provider-Aware Cost & Admission Preview (Zero Dispatch) -->
+    <div style="display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center; padding: 0.45rem 0.6rem; border-radius: 4px; background: var(--bg-card); border: 1px solid var(--border-color); font-size: 0.78rem;">
+      <span>Est. Full Cost: <strong id="rrPreviewCostLabel">{% if analysis_preflight and analysis_preflight.pricing_known %}${{ "%.6f"|format(analysis_preflight.estimated_cost_usd) }}{% else %}UNKNOWN{% endif %}</strong></span>
+      <span>Next Attempt: <strong id="rrPreviewNextLabel">{% if analysis_preflight and analysis_preflight.pricing_known and analysis_preflight.estimated_next_attempt_usd is not none %}${{ "%.6f"|format(analysis_preflight.estimated_next_attempt_usd) }}{% else %}UNKNOWN{% endif %}</strong></span>
+      <span>Pricing: <code id="rrPreviewPricingVer">{{ analysis_preflight.pricing_version|default('UNKNOWN') if analysis_preflight else 'UNKNOWN' }}</code></span>
+      <span id="rrPreviewAdmissionBadge" class="badge badge-info">Admission: Ready</span>
+    </div>
+    <div id="rrProviderBlockReason" style="margin-top: 0.4rem; color: #b45309; font-size: 0.76rem; display: none;"></div>
+  </div>
+
+  <script>
+    var RR_PROVIDER_DATA = {
+      {% for p in provider_matrix.providers %}
+      "{{ p.provider_id }}": {
+        "display_name": {{ p.display_name|tojson }},
+        "blocking_reasons": {{ p.blocking_reasons|tojson }},
+        "models": {{ p.models|tojson }}
+      }{% if not loop.last %},{% endif %}
+      {% endfor %}
+    };
+
+    function rrSelectProvider(pid) {
+      var selP = document.getElementById('rrSelectProvider');
+      if (selP) selP.value = pid;
+      document.querySelectorAll('.rr-prov-btn').forEach(function(b) {
+        if (b.getAttribute('data-provider') === pid) {
+          b.classList.remove('btn-secondary');
+          b.classList.add('btn-primary');
+        } else {
+          b.classList.remove('btn-primary');
+          b.classList.add('btn-secondary');
+        }
+      });
+      var selM = document.getElementById('rrSelectModel');
+      var pdata = RR_PROVIDER_DATA[pid];
+      if (selM && pdata) {
+        selM.innerHTML = '';
+        (pdata.models || []).forEach(function(m) {
+          var opt = document.createElement('option');
+          opt.value = m.model_id;
+          opt.textContent = m.model_id + ' [' + m.transport + ']';
+          selM.appendChild(opt);
+        });
+      }
+      var brEl = document.getElementById('rrProviderBlockReason');
+      if (brEl && pdata) {
+        if (pdata.blocking_reasons && pdata.blocking_reasons.length > 0) {
+          brEl.style.display = 'block';
+          brEl.textContent = 'Unavailable: ' + pdata.blocking_reasons.join(' | ');
+        } else {
+          brEl.style.display = 'none';
+          brEl.textContent = '';
+        }
+      }
+      rrRefreshPreview();
+    }
+
+    function rrRefreshPreview() {
+      var pid = document.getElementById('rrSelectProvider').value || 'gemini';
+      var mid = document.getElementById('rrSelectModel').value || '';
+      var tr = document.getElementById('rrSelectTransport').value || 'auto';
+      var rm = document.getElementById('rrSelectMode').value || 'FULL_RESEARCH';
+
+      document.getElementById('rrInputProvider').value = pid;
+      document.getElementById('rrInputModel').value = mid;
+      document.getElementById('rrInputTransport').value = tr;
+      document.getElementById('rrInputMode').value = rm;
+
+      var url = '/sales/candidates/{{ candidate.candidate_id }}/research/preview-estimate?provider=' + encodeURIComponent(pid)
+        + '&model=' + encodeURIComponent(mid)
+        + '&transport=' + encodeURIComponent(tr)
+        + '&research_mode=' + encodeURIComponent(rm)
+        + '&snapshot_id={{ snapshot.snapshot_id }}';
+      fetch(url, { credentials: 'same-origin' })
+        .then(function(r) { return r.json(); })
+        .then(function(data) {
+          if (!data || !data.ok) return;
+          var pf = data.preflight || {};
+          var adm = data.admission || {};
+          document.getElementById('rrPreviewCostLabel').textContent = pf.pricing_known && pf.estimated_cost_usd !== null ? ('$' + Number(pf.estimated_cost_usd).toFixed(6)) : 'UNKNOWN (Unverified)';
+          document.getElementById('rrPreviewNextLabel').textContent = pf.pricing_known && pf.estimated_next_attempt_usd !== null ? ('$' + Number(pf.estimated_next_attempt_usd).toFixed(6)) : 'UNKNOWN';
+          document.getElementById('rrPreviewPricingVer').textContent = pf.pricing_version || 'UNKNOWN';
+          var badge = document.getElementById('rrPreviewAdmissionBadge');
+          var brEl = document.getElementById('rrProviderBlockReason');
+          if (adm.admitted) {
+            badge.className = 'badge badge-success';
+            badge.textContent = 'Admission: Eligible';
+          } else {
+            badge.className = 'badge badge-danger';
+            badge.textContent = 'Admission: Blocked';
+            if (brEl && adm.reason) {
+              brEl.style.display = 'block';
+              brEl.textContent = adm.reason;
+            }
+          }
+          if (data.auth_token) {
+            document.getElementById('rrInputAuthToken').value = data.auth_token;
+          }
+        })
+        .catch(function() {});
+    }
+
+    document.addEventListener('DOMContentLoaded', function() {
+      rrSelectProvider('gemini');
+    });
+  </script>
+  {% endif %}
+
+  {% if latest_analysis and latest_analysis.status not in ('SUCCESS', '') %}
+  <div style="margin-top: 0.75rem; padding: 0.6rem 0.8rem; border-radius: 6px; background: #fef2f2; border: 1px solid #fca5a5; font-size: 0.8rem; color: #991b1b;">
+    <strong>⚠️ Last Provider Failure / Block:</strong>
+    Provider: <code>{{ latest_analysis.provider }}</code> / <code>{{ latest_analysis.model }}</code> &bull;
+    Status: <code>{{ latest_analysis.status }}</code> &bull;
+    Detail: {{ latest_analysis.diagnostic_info or 'N/A' }}
+    {% if budget_view %}
+      <br>Confirmed Exposure: <code>${{ "%.6f"|format(budget_view.confirmed_cost_usd) }}</code> &bull;
+      Uncertain Exposure: <code>${{ "%.6f"|format(budget_view.unsettled_potential_usd) }}</code> &bull;
+      Remaining Authorization: <code>${{ "%.6f"|format(budget_view.available_budget_usd) }}</code>
+      {% if budget_view.cooldown_active %} &bull; Next Retry: <code>{{ budget_view.next_eligible_retry_utc }}</code>{% endif %}
+    {% endif %}
+    <div style="margin-top: 0.25rem; color: #7f1d1d;">You may manually select another eligible provider above. No automatic fallback or reservation release occurs.</div>
+  </div>
+  {% endif %}
+
   <!-- PHASE-02R-02G: Durable Research Budget, Cooldown, Uncertain Replay & Legacy Exposure Panel -->
   {% if budget_view %}
   {% set bv = budget_view %}
@@ -463,7 +649,7 @@ function rrUpdateNormTarget(rawVal) {
 
       {% if bv.budget_level in ('STANDARD', 'EXTENDED') %}
       {% set new_avail_deep = [0.0, 0.050 - bv.confirmed_cost_usd - bv.unsettled_potential_usd]|max %}
-      <form method="POST" action="/sales/candidates/{{ candidate.candidate_id }}/research/budget-upgrade" style="display: inline-flex; align-items: center; gap: 0.35rem; flex-wrap: wrap;" id="formUpgradeDeep" onsubmit="return confirm('Confirm Cumulative Research Budget Upgrade to DEEP ($0.050 MAX)?\n\nCurrent Ceiling: ${{ "%.3f"|format(bv.authorized_cap_usd) }} ({{ bv.budget_level }})\nProposed New Ceiling: $0.050 (DEEP - Maximum)\nConfirmed Previous Cost: ${{ "%.6f"|format(bv.confirmed_cost_usd) }}\nOutstanding Reserved Exposure: ${{ "%.6f"|format(bv.unsettled_potential_usd) }}\nNew Remaining Available Budget: ${{ "%.6f"|format(new_avail_deep) }}\n\nNote: This replaces the cumulative ceiling and does NOT dispatch any Gemini request.');">
+      <form method="POST" action="/sales/candidates/{{ candidate.candidate_id }}/research/budget-upgrade" style="display: inline-flex; align-items: center; gap: 0.35rem; flex-wrap: wrap;" id="formUpgradeDeep" onsubmit="return confirm('Confirm Cumulative Research Budget Upgrade to DEEP ($0.050)?\n\nCurrent Ceiling: ${{ "%.3f"|format(bv.authorized_cap_usd) }} ({{ bv.budget_level }})\nProposed New Ceiling: $0.050 (DEEP)\nConfirmed Previous Cost: ${{ "%.6f"|format(bv.confirmed_cost_usd) }}\nOutstanding Reserved Exposure: ${{ "%.6f"|format(bv.unsettled_potential_usd) }}\nNew Remaining Available Budget: ${{ "%.6f"|format(new_avail_deep) }}\n\nNote: This replaces the cumulative ceiling and does NOT dispatch any provider request.');">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <input type="hidden" name="target_level" value="DEEP">
         <input type="hidden" name="expected_cycle_id" value="{{ bv.cycle_id or '' }}">
@@ -474,9 +660,24 @@ function rrUpdateNormTarget(rawVal) {
           ⬆️ Increase Budget to $0.050
         </button>
       </form>
+      {% endif %}
+
+      {% if bv.budget_level in ('STANDARD', 'EXTENDED', 'DEEP') %}
+      {% set new_avail_multi = [0.0, 0.150 - bv.confirmed_cost_usd - bv.unsettled_potential_usd]|max %}
+      <form method="POST" action="/sales/candidates/{{ candidate.candidate_id }}/research/budget-upgrade" style="display: inline-flex; align-items: center; gap: 0.35rem; flex-wrap: wrap;" id="formUpgradeMultiAI" onsubmit="return confirm('Confirm Cumulative Research Budget Upgrade to ADVANCED_MULTI_AI ($0.150 MAX)?\n\nCurrent Ceiling: ${{ "%.3f"|format(bv.authorized_cap_usd) }} ({{ bv.budget_level }})\nProposed New Ceiling: $0.150 (ADVANCED_MULTI_AI — Maximum Cumulative Across All Providers)\nConfirmed Previous Cost: ${{ "%.6f"|format(bv.confirmed_cost_usd) }}\nOutstanding Reserved Exposure: ${{ "%.6f"|format(bv.unsettled_potential_usd) }}\nNew Remaining Available Budget: ${{ "%.6f"|format(new_avail_multi) }}\n\nNote: This replaces the cumulative ceiling and does NOT dispatch any provider request.');">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="target_level" value="ADVANCED_MULTI_AI">
+        <input type="hidden" name="expected_cycle_id" value="{{ bv.cycle_id or '' }}">
+        <input type="hidden" name="expected_level" value="{{ bv.budget_level }}">
+        <input type="hidden" name="confirm_upgrade" value="CONFIRM">
+        <input type="text" name="reason" required placeholder="Upgrade reason..." value="Operator approved ADVANCED_MULTI_AI research tier" style="font-size: 0.76rem; padding: 0.25rem 0.45rem; border-radius: 4px; border: 1px solid var(--border-color); background: var(--bg-input); color: var(--text-primary); width: 205px;">
+        <button type="submit" class="btn btn-secondary" id="btnUpgradeMultiAI" style="font-size: 0.76rem; padding: 0.3rem 0.65rem; font-weight: 600;">
+          ⬆️ Increase Budget to $0.150 (ADVANCED_MULTI_AI)
+        </button>
+      </form>
       {% else %}
       <span style="color: var(--text-secondary);">
-        ℹ️ Maximum authorized cumulative research ceiling ($0.050 / DEEP) reached. Cycles are never silently reset or escalated.
+        ℹ️ Maximum authorized cumulative research ceiling ($0.150 / ADVANCED_MULTI_AI) reached. Cycles are never silently reset or escalated.
       </span>
       {% endif %}
     </div>

@@ -518,13 +518,35 @@ def build_admin_providers_view(
                 {
                     "model_id": m.model_id,
                     "transport": m.transport.value,
+                    "capability_status": "JSON_SCHEMA" if getattr(m, "supports_json_schema", False) else "TEXT_ONLY",
+                    "commercial_eligible": m.commercial_eligibility.value != "PROHIBITED_COMMERCIAL",
+                    "privacy_authorized": not m.openrouter_privacy_required,
                     "input_usd_per_1m": m.input_usd_per_1m,
                     "output_usd_per_1m": m.output_usd_per_1m,
                     "pricing_source_date": m.pricing_source_date,
+                    "pricing_version": getattr(get_strict_model_pricing(pid, m.model_id), "pricing_version", "UNKNOWN"),
+                    "is_verified_pricing": bool(getattr(get_strict_model_pricing(pid, m.model_id), "is_verified_pricing", False)),
                     "entitlement_status": m.entitlement_status.value,
                 }
                 for m in models
             ],
+            "approved_models": list(acfg.approved_models),
+            "free_only_guaranteed": acfg.free_only_guaranteed,
+            "quota_config": {
+                "rpm": acfg.quota.rpm,
+                "tpm": acfg.quota.tpm,
+                "rpd": acfg.quota.rpd,
+                "monthly_requests": acfg.quota.monthly_requests,
+            },
+            "six_dimension_usage": {
+                "confirmed_tokens": (local_q or {}).get("daily_tokens_used", 0),
+                "paid_equivalent_usd": None,
+                "actual_billed_usd": None,  # UNKNOWN unless verified from provider billing
+                "active_reserved_usd": 0.0,
+                "uncertain_exposure_usd": 0.0,
+                "quota_requests_24h": (local_q or {}).get("rpd_used", 0),
+            },
+            "blocking_reasons": _compute_provider_blocking_reasons(pid, spec, acfg, cred_present, cd_st),
         })
     return {
         "providers": providers_out,
@@ -537,3 +559,231 @@ def build_admin_providers_view(
             "max_request_spend_usd": 0.10,
         },
     }
+
+
+def _compute_provider_blocking_reasons(
+    pid: str,
+    spec: Any,
+    acfg: ProviderAccountConfig,
+    cred_present: bool,
+    cd_st: Dict[str, Any],
+) -> List[str]:
+    reasons: List[str] = []
+    if not cred_present:
+        reasons.append(f"Credential {spec.env_var} not configured")
+    if spec.implementation_status not in ("ACTIVE", "IMPLEMENTED"):
+        reasons.append(spec.commercial_blocker or f"Commercial activation status is {spec.implementation_status}")
+    if acfg.usage_policy == UsagePolicy.DISABLED:
+        reasons.append("Usage policy is DISABLED")
+    elif acfg.usage_policy == UsagePolicy.FREE_ONLY and (acfg.account_tier != AccountTier.FREE or not acfg.free_only_guaranteed):
+        reasons.append("FREE_ONLY policy requires verified FREE tier with free_only_guaranteed")
+    if not acfg.entitlement_verified:
+        reasons.append("Account entitlement is UNKNOWN / unverified")
+    if not any(v is not None for v in (acfg.quota.rpm, acfg.quota.tpm, acfg.quota.rpd, acfg.quota.monthly_requests)):
+        reasons.append("Provider quota bounds are UNKNOWN")
+    if cd_st.get("cooldown_active"):
+        reasons.append(f"In independent cooldown ({cd_st.get('reason') or 'active'})")
+    return reasons
+
+
+class ProviderAccountStore:
+    """
+    Additive SQLite persistence for Administration -> AI Providers & Models settings.
+    Separates draft configuration from active configuration and never stores raw secrets.
+    """
+
+    def __init__(self, db_path: Path | str, init_db: bool = True):
+        self.db_path = Path(db_path)
+        if init_db:
+            self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode = WAL;")
+        return conn
+
+    def _init_db(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS provider_account_configs (
+                    provider_id TEXT NOT NULL,
+                    is_draft INTEGER NOT NULL DEFAULT 0,
+                    account_tier TEXT NOT NULL DEFAULT 'UNKNOWN',
+                    usage_policy TEXT NOT NULL DEFAULT 'DISABLED',
+                    free_only_guaranteed INTEGER NOT NULL DEFAULT 0,
+                    entitlement_verified INTEGER NOT NULL DEFAULT 0,
+                    approved_models_json TEXT NOT NULL DEFAULT '[]',
+                    quota_rpm INTEGER,
+                    quota_tpm INTEGER,
+                    quota_rpd INTEGER,
+                    quota_monthly_requests INTEGER,
+                    updated_by TEXT,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (provider_id, is_draft)
+                );
+
+                CREATE TABLE IF NOT EXISTS provider_config_audit_events (
+                    event_id TEXT PRIMARY KEY,
+                    provider_id TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    actor_id TEXT NOT NULL,
+                    details_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.commit()
+
+    def get_effective_config(self, provider_id: str, *, is_draft: bool = False) -> ProviderAccountConfig:
+        pid = (provider_id or "").strip().lower()
+        row = None
+        if self.db_path.exists():
+            with self._connect() as conn:
+                tbl = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='provider_account_configs';"
+                ).fetchone()
+                if tbl:
+                    row = conn.execute(
+                        "SELECT * FROM provider_account_configs WHERE provider_id = ? AND is_draft = ?;",
+                        (pid, 1 if is_draft else 0),
+                    ).fetchone()
+        if row:
+            try:
+                models = tuple(json.loads(row["approved_models_json"] or "[]"))
+            except Exception:
+                models = ()
+            return ProviderAccountConfig(
+                provider_id=pid,
+                account_tier=AccountTier(row["account_tier"]),
+                usage_policy=UsagePolicy(row["usage_policy"]),
+                free_only_guaranteed=bool(row["free_only_guaranteed"]),
+                entitlement_verified=bool(row["entitlement_verified"]),
+                approved_models=models,
+                quota=ProviderQuotaConfig(
+                    rpm=row["quota_rpm"],
+                    tpm=row["quota_tpm"],
+                    rpd=row["quota_rpd"],
+                    monthly_requests=row["quota_monthly_requests"],
+                ),
+            )
+        if pid == "gemini" and not is_draft:
+            return ProviderAccountConfig(
+                provider_id="gemini",
+                account_tier=AccountTier.PAID,
+                usage_policy=UsagePolicy.PAID_AUTHORIZED,
+                free_only_guaranteed=False,
+                entitlement_verified=True,
+                approved_models=("gemini-3.5-flash-lite",),
+                quota=ProviderQuotaConfig(rpm=60, tpm=1_000_000, rpd=1500),
+            )
+        return ProviderAccountConfig(provider_id=pid)
+
+    def get_all_effective_configs(self, *, is_draft: bool = False) -> Dict[str, ProviderAccountConfig]:
+        return {pid: self.get_effective_config(pid, is_draft=is_draft) for pid in SIX_PROVIDER_SPECS}
+
+    def save_config(
+        self,
+        *,
+        provider_id: str,
+        account_tier: str,
+        usage_policy: str,
+        free_only_guaranteed: bool = False,
+        entitlement_verified: bool = False,
+        approved_models: Optional[List[str]] = None,
+        quota_rpm: Optional[int] = None,
+        quota_tpm: Optional[int] = None,
+        quota_rpd: Optional[int] = None,
+        quota_monthly_requests: Optional[int] = None,
+        is_draft: bool = True,
+        actor_id: str,
+    ) -> Tuple[bool, str]:
+        pid = (provider_id or "").strip().lower()
+        if pid not in SIX_PROVIDER_SPECS:
+            return False, f"Unknown provider '{provider_id}'."
+        if not actor_id or not actor_id.strip():
+            return False, "Authenticated operator actor_id is required."
+
+        try:
+            tier_enum = AccountTier(account_tier.strip().upper())
+            policy_enum = UsagePolicy(usage_policy.strip().upper())
+        except ValueError as exc:
+            return False, f"Invalid account_tier or usage_policy: {exc}"
+
+        spec = SIX_PROVIDER_SPECS[pid]
+        if not is_draft and policy_enum != UsagePolicy.DISABLED:
+            if spec.implementation_status not in ("ACTIVE", "IMPLEMENTED"):
+                return False, (
+                    f"Cannot activate '{spec.display_name}' ({spec.implementation_status}): "
+                    f"{spec.commercial_blocker or 'commercial/privacy activation prerequisites not met.'}"
+                )
+            if policy_enum == UsagePolicy.FREE_ONLY and (tier_enum != AccountTier.FREE or not free_only_guaranteed):
+                return False, "FREE_ONLY active policy requires AccountTier=FREE and free_only_guaranteed=True."
+
+        valid_models = {m.model_id for m in MODEL_CAPABILITY_CATALOG.values() if m.provider_id == pid}
+        clean_models = [m.strip() for m in (approved_models or []) if m and m.strip()]
+        invalid_models = [m for m in clean_models if m not in valid_models]
+        if invalid_models:
+            return False, f"Invalid model(s) for '{pid}': {', '.join(invalid_models)}"
+
+        for qname, qval in (("RPM", quota_rpm), ("TPM", quota_tpm), ("RPD", quota_rpd), ("Monthly", quota_monthly_requests)):
+            if qval is not None and int(qval) < 0:
+                return False, f"Quota {qname} must be non-negative."
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute(
+                """
+                INSERT INTO provider_account_configs (
+                    provider_id, is_draft, account_tier, usage_policy, free_only_guaranteed,
+                    entitlement_verified, approved_models_json,
+                    quota_rpm, quota_tpm, quota_rpd, quota_monthly_requests,
+                    updated_by, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(provider_id, is_draft) DO UPDATE SET
+                    account_tier = excluded.account_tier,
+                    usage_policy = excluded.usage_policy,
+                    free_only_guaranteed = excluded.free_only_guaranteed,
+                    entitlement_verified = excluded.entitlement_verified,
+                    approved_models_json = excluded.approved_models_json,
+                    quota_rpm = excluded.quota_rpm,
+                    quota_tpm = excluded.quota_tpm,
+                    quota_rpd = excluded.quota_rpd,
+                    quota_monthly_requests = excluded.quota_monthly_requests,
+                    updated_by = excluded.updated_by,
+                    updated_at = excluded.updated_at;
+                """,
+                (
+                    pid, 1 if is_draft else 0, tier_enum.value, policy_enum.value,
+                    1 if free_only_guaranteed else 0, 1 if entitlement_verified else 0,
+                    json.dumps(clean_models),
+                    quota_rpm, quota_tpm, quota_rpd, quota_monthly_requests,
+                    actor_id, now_iso,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO provider_config_audit_events (
+                    event_id, provider_id, action, actor_id, details_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    f"pcfg_{uuid.uuid4().hex[:14]}", pid,
+                    "SAVE_DRAFT" if is_draft else "ACTIVATE_CONFIG",
+                    actor_id,
+                    json.dumps({
+                        "account_tier": tier_enum.value,
+                        "usage_policy": policy_enum.value,
+                        "free_only_guaranteed": free_only_guaranteed,
+                        "entitlement_verified": entitlement_verified,
+                        "approved_models": clean_models,
+                    }),
+                    now_iso,
+                ),
+            )
+            conn.commit()
+        mode_lbl = "draft" if is_draft else "active"
+        return True, f"Saved {mode_lbl} governance configuration for {spec.display_name}."

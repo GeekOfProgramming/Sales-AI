@@ -2674,12 +2674,26 @@ async def discovery_view(
         if target_scope:
             preview_plan = preview_discovery_plan(target_scope, registry=registry)
 
+    # Read-only six-provider matrix for Discovery UI (zero DB mutations)
+    discovery_provider_matrix = None
+    try:
+        from sales_engine.llm_gateway.provider_governance import ProviderAccountStore, ProviderQuotaStore, build_admin_providers_view
+        from sales_engine.research.research_store import ResearchSnapshotStore
+        snap_ro = ResearchSnapshotStore(init_db=False)
+        discovery_provider_matrix = build_admin_providers_view(
+            account_configs=ProviderAccountStore(snap_ro.db_path, init_db=False).get_all_effective_configs(is_draft=False),
+            quota_store=ProviderQuotaStore(snap_ro.db_path, init_db=False),
+        )
+    except Exception:
+        discovery_provider_matrix = None
+
     return render_console_template(
         request=request,
         name="discovery.html",
         context={
             "request": request,
             "active_tab": "discovery",
+            "provider_matrix": discovery_provider_matrix,
             "profiles": profiles,
             "recent_runs": recent_runs,
             "sources": sources_list,
@@ -2952,12 +2966,24 @@ async def discovery_strategy_view(
 ):
     svcs = get_console_services()
     ctx_data = _load_strategy_ui_context(svcs)
+    discovery_provider_matrix = None
+    try:
+        from sales_engine.llm_gateway.provider_governance import ProviderAccountStore, ProviderQuotaStore, build_admin_providers_view
+        from sales_engine.research.research_store import ResearchSnapshotStore
+        snap_ro = ResearchSnapshotStore(init_db=False)
+        discovery_provider_matrix = build_admin_providers_view(
+            account_configs=ProviderAccountStore(snap_ro.db_path, init_db=False).get_all_effective_configs(is_draft=False),
+            quota_store=ProviderQuotaStore(snap_ro.db_path, init_db=False),
+        )
+    except Exception:
+        discovery_provider_matrix = None
     return render_console_template(
         request=request,
         name="discovery_strategy.html",
         context={
             "request": request,
             "active_tab": "discovery",
+            "provider_matrix": discovery_provider_matrix,
             "active_strategy": ctx_data["active_strategy"],
             "edit_strategy": ctx_data["versions"][0] if ctx_data["versions"] else ctx_data["active_strategy"],
             "versions": ctx_data["versions"],
@@ -3417,6 +3443,9 @@ async def trigger_discovery_run_action(
     confirm_live: Optional[str] = Form(None),
     billing_confirmed: Optional[str] = Form(None),
     idempotency_token: Optional[str] = Form(None),
+    analysis_provider: Optional[str] = Form("gemini"),
+    analysis_model: Optional[str] = Form("gemini-3.5-flash-lite"),
+    assessment_mode: str = Form("LOCAL"),
     csrf: None = Depends(validate_csrf),
 ):
     svcs = get_console_services()
@@ -3459,6 +3488,15 @@ async def trigger_discovery_run_action(
 
     # Compute deterministic parameter token for the current parameters
     param_token = hashlib.sha256(f"{full_query}:{country or ''}:{city or ''}:{category or ''}".encode("utf-8")).hexdigest()[:16]
+
+    eff_assess_mode = (assessment_mode or "LOCAL").strip().upper()
+    if eff_assess_mode not in ("LOCAL", "AI_ASSISTED", "HYBRID"):
+        raise HTTPException(status_code=400, detail=f"Invalid assessment_mode '{assessment_mode}'.")
+    if confirm_live and not is_preview and eff_assess_mode in ("AI_ASSISTED", "HYBRID"):
+        return RedirectResponse(
+            f"/sales/discovery?error={quote(f'Assessment mode {eff_assess_mode} is not yet enabled for live execution; never silently substituting LOCAL.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
 
     if is_preview or not confirm_live:
         exclusions_str = ", ".join(applied_exclusions) if applied_exclusions else "None"
@@ -6262,13 +6300,16 @@ async def candidate_research_view(
                 overrides=sel_overrides,
             )
             chunks_planned = max(1, int(analysis_preflight.get("chunks_count", 1) or 1))
-            avg_chunk_chars = int(analysis_preflight.get("total_context_chars", 0) or 0) // chunks_planned
-            est_next_attempt_micro = calculate_cost_micro_usd(
-                input_tokens=int(avg_chunk_chars / 4.0) + 500,
-                output_tokens=1500,
-                provider="gemini",
-                model="gemini-3.5-flash-lite",
-            )
+            if analysis_preflight.get("estimated_next_attempt_micro_usd") is not None:
+                est_next_attempt_micro = int(analysis_preflight["estimated_next_attempt_micro_usd"])
+            else:
+                avg_chunk_chars = int(analysis_preflight.get("total_context_chars", 0) or 0) // chunks_planned
+                est_next_attempt_micro = calculate_cost_micro_usd(
+                    input_tokens=int(avg_chunk_chars / 4.0) + 500,
+                    output_tokens=2500,
+                    provider="gemini",
+                    model="gemini-3.5-flash-lite",
+                )
             # Generate cryptographic authorization token for operator's confirmation
             analysis_auth_token = generate_analysis_auth_token(
                 candidate_id=candidate_id,
@@ -6487,6 +6528,26 @@ async def candidate_research_view(
         frontier_view = None
         proposed_domain_mismatch = None
 
+    # Read-only six-provider governance & quota matrix for Research Review UI (zero DB mutations)
+    provider_matrix = None
+    try:
+        from sales_engine.llm_gateway.provider_governance import (
+            ProviderAccountStore,
+            ProviderQuotaStore,
+            build_admin_providers_view,
+        )
+        acct_store_rr = ProviderAccountStore(snap_store.db_path, init_db=False)
+        quota_store_rr = ProviderQuotaStore(snap_store.db_path, init_db=False)
+        provider_matrix = build_admin_providers_view(
+            account_configs=acct_store_rr.get_all_effective_configs(is_draft=False),
+            quota_store=quota_store_rr,
+        )
+    except Exception:
+        provider_matrix = None
+
+    has_prior_usable_research = bool(current_reg and (valid_field_reviews or latest_successful_analysis))
+    default_research_mode = "MISSING_FIELDS" if has_prior_usable_research else "FULL_RESEARCH"
+
     return render_console_template(
         request=request,
         name="company_research_review.html",
@@ -6510,6 +6571,10 @@ async def candidate_research_view(
             "analysis_auth_token": analysis_auth_token,
             "active_page_selection": active_page_selection,
             "budget_view": budget_view,
+            "provider_matrix": provider_matrix,
+            "has_prior_usable_research": has_prior_usable_research,
+            "default_research_mode": default_research_mode,
+            "approved_fields_count": len(valid_field_reviews),
             "frontier_view": frontier_view,
             "domain_migration_view": domain_migration_view,
             "proposed_domain_mismatch": proposed_domain_mismatch,
@@ -7036,11 +7101,140 @@ async def save_research_page_selection_action(
     )
 
 
+@router.get("/candidates/{candidate_id}/research/preview-estimate")
+async def preview_research_estimate_action(
+    candidate_id: str,
+    provider: str = "gemini",
+    model: Optional[str] = None,
+    transport: Optional[str] = None,
+    research_mode: str = "MISSING_FIELDS",
+    snapshot_id: Optional[str] = None,
+    operator: OperatorUser = Depends(require_authenticated_operator),
+):
+    """
+    Read-only, zero-dispatch, zero-DB-mutation provider-aware request cost & admission preview.
+    Recalculates whenever Provider, Model, Transport, or Research Mode changes.
+    """
+    from fastapi.responses import JSONResponse
+    from sales_engine.llm_gateway.provider_governance import (
+        ProviderAccountStore,
+        ProviderQuotaStore,
+        evaluate_pre_dispatch_admission,
+    )
+    from sales_engine.llm_gateway.six_provider_registry import (
+        MODEL_CAPABILITY_CATALOG,
+        ProviderTransport,
+        SIX_PROVIDER_SPECS,
+    )
+    from sales_engine.research.company_analysis_service import (
+        LEAD_REGISTER_13_FIELDS_SCHEMA,
+        estimate_analysis_preflight,
+    )
+    from sales_engine.research.pricing_config import generate_analysis_auth_token
+    from sales_engine.research.research_store import ResearchSnapshotStore
+
+    svcs = get_console_services()
+    cand = svcs["cand_store"].get_by_id(candidate_id)
+    if not cand:
+        raise HTTPException(status_code=404, detail="Candidate not found")
+
+    pid = (provider or "gemini").strip().lower()
+    if pid not in SIX_PROVIDER_SPECS:
+        return JSONResponse({"ok": False, "error": f"Unknown provider '{provider}'."}, status_code=400)
+
+    models_for_p = [m.model_id for m in MODEL_CAPABILITY_CATALOG.values() if m.provider_id == pid]
+    eff_model = (model or "").strip() or (models_for_p[0] if models_for_p else "")
+    if eff_model not in models_for_p:
+        return JSONResponse(
+            {"ok": False, "error": f"Model '{eff_model}' is not registered for provider '{pid}'."},
+            status_code=400,
+        )
+
+    snap_store = ResearchSnapshotStore(init_db=False)
+    snap = snap_store.get_snapshot_by_id(snapshot_id) if snapshot_id else snap_store.get_latest_snapshot(candidate_id)
+    if not snap or snap.candidate_id != candidate_id or snap.pages_succeeded == 0:
+        return JSONResponse({"ok": False, "error": "No usable saved snapshot found."}, status_code=404)
+
+    preflight = estimate_analysis_preflight(
+        snap,
+        provider_id=pid,
+        model=eff_model,
+        transport=transport,
+        research_mode=research_mode,
+    )
+
+    acct_store = ProviderAccountStore(snap_store.db_path, init_db=False)
+    quota_store = ProviderQuotaStore(snap_store.db_path, init_db=False)
+    acct_cfg = acct_store.get_effective_config(pid)
+    bstore_ro = snap_store.get_budget_store(apply_migrations=False)
+    bview = bstore_ro.get_operator_budget_view(
+        candidate_id,
+        snapshot_id=snap.snapshot_id,
+        provider=pid,
+        model=eff_model,
+        estimated_next_attempt_micro_usd=preflight.get("estimated_next_attempt_micro_usd") or 0,
+    )
+    schema_chars = len(json.dumps(LEAD_REGISTER_13_FIELDS_SCHEMA, separators=(",", ":")))
+    first_chunk_chars = (
+        int(preflight.get("total_context_chars", 0) or 0) // max(1, int(preflight.get("chunks_count", 1) or 1))
+    ) + 1250 + schema_chars
+    t_enum = None
+    if transport and transport != "auto":
+        try:
+            t_enum = ProviderTransport(transport.strip().lower())
+        except ValueError:
+            t_enum = None
+
+    adm = evaluate_pre_dispatch_admission(
+        provider_id=pid,
+        model_id=eff_model,
+        account_cfg=acct_cfg,
+        serialized_input_chars=first_chunk_chars,
+        max_output_tokens=2500,
+        transport=t_enum,
+        requires_json_schema=True,
+        quota_store=quota_store,
+        company_available_micro_usd=bview["available_budget_micro_usd"],
+        has_blocking_uncertain_attempt=bool(bview["uncertain_replay_state"]["blocked"]),
+        allow_mock_unverified=False,
+    )
+
+    rmode = (research_mode or "MISSING_FIELDS").strip().upper()
+    if rmode in ("SELECTED_FIELDS", "CROSS_VERIFICATION"):
+        adm = {"admitted": False, "reason": f"Research mode '{rmode}' is prepared UI only and not yet enabled for live execution."}
+
+    auth_token = generate_analysis_auth_token(
+        candidate_id=candidate_id,
+        snapshot_id=snap.snapshot_id,
+        provider=pid,
+        model=eff_model,
+        max_budget_usd=max(0.20, float(preflight.get("estimated_cost_usd") or 0.0) * 2.0),
+    )
+
+    return JSONResponse({
+        "ok": True,
+        "provider": pid,
+        "model": eff_model,
+        "transport": transport or "auto",
+        "research_mode": rmode,
+        "preflight": preflight,
+        "admission": {
+            "admitted": bool(adm.get("admitted")),
+            "reason": adm.get("reason"),
+            "estimated_paid_equivalent_micro_usd": adm.get("estimated_paid_equivalent_micro_usd"),
+            "expected_actual_billed_micro_usd": adm.get("expected_actual_billed_micro_usd"),
+        },
+        "auth_token": auth_token,
+    })
+
+
 @router.post("/candidates/{candidate_id}/analyze")
 async def analyze_candidate_snapshot_action(
     candidate_id: str,
     provider: Optional[str] = Form("gemini"),
     model: Optional[str] = Form("gemini-3.5-flash-lite"),
+    transport: Optional[str] = Form(None),
+    research_mode: Optional[str] = Form(None),
     snapshot_id: Optional[str] = Form(None),
     auth_token: Optional[str] = Form(None),
     operator_confirmed: Optional[str] = Form(None),
@@ -7107,8 +7301,21 @@ async def analyze_candidate_snapshot_action(
             status_code=status.HTTP_303_SEE_OTHER,
         )
 
-    eff_provider = provider or "gemini"
-    eff_model = model or "gemini-3.5-flash-lite"
+    eff_provider = (provider or "gemini").strip().lower()
+    eff_model = (model or "gemini-3.5-flash-lite").strip()
+
+    from sales_engine.llm_gateway.six_provider_registry import MODEL_CAPABILITY_CATALOG, SIX_PROVIDER_SPECS
+    if eff_provider not in SIX_PROVIDER_SPECS:
+        return RedirectResponse(
+            f"/sales/candidates/{candidate_id}/research?error={quote(f'Unknown or unauthorized provider: {eff_provider}')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+    valid_models_for_p = {m.model_id for m in MODEL_CAPABILITY_CATALOG.values() if m.provider_id == eff_provider}
+    if eff_model not in valid_models_for_p:
+        return RedirectResponse(
+            f"/sales/candidates/{candidate_id}/research?error={quote(f'Model {eff_model} is not registered for provider {eff_provider}.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
 
     # Concurrency and duplicate browser submission guard (bounded execution)
     import asyncio
@@ -7166,6 +7373,8 @@ async def analyze_candidate_snapshot_action(
             operator_id=operator.username,
             uncertain_replay_approval=replay_approval_payload,
             expected_selection_fingerprint=(selection_plan_fingerprint.strip() if selection_plan_fingerprint else None),
+            transport=transport,
+            research_mode=research_mode,
         )
     finally:
         _ANALYSIS_SUBMISSION_LOCKS.discard(lock_key)
@@ -7228,9 +7437,9 @@ async def upgrade_research_budget_action(
         )
 
     tgt = (target_level or "").strip().upper()
-    if tgt not in ("EXTENDED", "DEEP"):
+    if tgt not in ("EXTENDED", "DEEP", "ADVANCED_MULTI_AI"):
         return RedirectResponse(
-            f"/sales/candidates/{candidate_id}/research?error={quote('Budget upgrade rejected: only approved tiers EXTENDED ($0.025) and DEEP ($0.050 max) are permitted.')}",
+            f"/sales/candidates/{candidate_id}/research?error={quote('Budget upgrade rejected: only approved tiers EXTENDED ($0.025), DEEP ($0.050), and ADVANCED_MULTI_AI ($0.150 max) are permitted.')}",
             status_code=status.HTTP_303_SEE_OTHER,
         )
 
@@ -11916,6 +12125,103 @@ async def send_reply_action(
 # ---------------------------------------------------------------------------
 # 12. SETTINGS & SAFE STATUS (ZERO SECRETS EXPOSURE)
 # ---------------------------------------------------------------------------
+@router.get("/admin/ai-providers", response_class=HTMLResponse)
+async def admin_ai_providers_view(
+    request: Request,
+    message: Optional[str] = None,
+    error: Optional[str] = None,
+    operator: OperatorUser = Depends(require_authenticated_operator),
+):
+    """Administration -> AI Providers & Models (read-only, zero DB mutations, zero raw secrets)."""
+    from sales_engine.llm_gateway.provider_governance import (
+        ProviderAccountStore,
+        ProviderQuotaStore,
+        build_admin_providers_view,
+    )
+    from sales_engine.research.research_store import ResearchSnapshotStore
+
+    snap_store = ResearchSnapshotStore(init_db=False)
+    acct_store = ProviderAccountStore(snap_store.db_path, init_db=False)
+    quota_store = ProviderQuotaStore(snap_store.db_path, init_db=False)
+    active_cfgs = acct_store.get_all_effective_configs(is_draft=False)
+    draft_cfgs = acct_store.get_all_effective_configs(is_draft=True)
+    admin_view = build_admin_providers_view(
+        account_configs=active_cfgs,
+        quota_store=quota_store,
+    )
+    return render_console_template(
+        request=request,
+        name="admin_ai_providers.html",
+        context={
+            "request": request,
+            "active_tab": "ai_providers",
+            "admin_view": admin_view,
+            "draft_configs": draft_cfgs,
+            "message": message,
+            "error": error,
+        },
+    )
+
+
+@router.post("/admin/ai-providers/save")
+async def admin_ai_providers_save_action(
+    request: Request,
+    provider_id: str = Form(...),
+    account_tier: str = Form("UNKNOWN"),
+    usage_policy: str = Form("DISABLED"),
+    quota_rpm: Optional[str] = Form(None),
+    quota_tpm: Optional[str] = Form(None),
+    quota_rpd: Optional[str] = Form(None),
+    quota_monthly_requests: Optional[str] = Form(None),
+    free_only_guaranteed: Optional[str] = Form(None),
+    entitlement_verified: Optional[str] = Form(None),
+    save_mode: str = Form("draft"),
+    operator: OperatorUser = Depends(require_authenticated_operator),
+    csrf: None = Depends(validate_csrf),
+):
+    """Save draft or active governance policy for a provider with strict server-side validation."""
+    from sales_engine.llm_gateway.provider_governance import ProviderAccountStore
+    from sales_engine.research.research_store import ResearchSnapshotStore
+
+    def _opt_int(val: Optional[str]) -> Optional[int]:
+        if val is None or not str(val).strip():
+            return None
+        return int(str(val).strip())
+
+    try:
+        rpm_i = _opt_int(quota_rpm)
+        tpm_i = _opt_int(quota_tpm)
+        rpd_i = _opt_int(quota_rpd)
+        mon_i = _opt_int(quota_monthly_requests)
+    except ValueError:
+        return RedirectResponse(
+            f"/sales/admin/ai-providers?error={quote('Quota limits must be valid non-negative integers.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    is_draft = (save_mode or "draft").strip().lower() != "active"
+    snap_store = ResearchSnapshotStore()
+    acct_store = ProviderAccountStore(snap_store.db_path)
+    ok, msg = acct_store.save_config(
+        provider_id=provider_id,
+        account_tier=account_tier,
+        usage_policy=usage_policy,
+        free_only_guaranteed=(free_only_guaranteed == "1"),
+        entitlement_verified=(entitlement_verified == "1"),
+        quota_rpm=rpm_i,
+        quota_tpm=tpm_i,
+        quota_rpd=rpd_i,
+        quota_monthly_requests=mon_i,
+        is_draft=is_draft,
+        actor_id=operator.username,
+    )
+    param = "message" if ok else "error"
+    return RedirectResponse(
+        f"/sales/admin/ai-providers?{param}={quote(msg)}",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
 @router.get("/settings", response_class=HTMLResponse)
 async def settings_view(request: Request):
     svcs = get_console_services()

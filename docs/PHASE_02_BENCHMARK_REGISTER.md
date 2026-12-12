@@ -227,3 +227,14 @@
   - Added `Change Official Domain` UI button + confirmation modal in Candidate Detail and Research Review (prefilling mismatched `official_website` proposals without auto-applying).
   - Added authenticated, CSRF-protected `POST /sales/candidates/{candidate_id}/change-domain` backed by `DomainMigrationStore.apply_manual_domain_correction()`, enforcing SSRF/hostname validation, target-domain collision checks, and `INCORRECT_REJECTED` vs `HISTORICAL_ALIAS` semantics.
   - Updated `crawl_candidate_website_action`, `Continue Crawl`, `analyze_candidate_snapshot_action`, `save_research_page_selection_action`, `company_research_review`, and `validate_research_finalization` to enforce authorized canonical domain compatibility while preserving `candidate_id`, approved fields, outreach history, snapshots, and budget exposure.
+
+---
+
+## 10. `PHASE-02M-04` Provider & Model Selection UI + Runtime Admission Integration
+
+- **Runtime Admission Wiring:** Wired `evaluate_pre_dispatch_admission()`, `ProviderAccountStore`, and `ProviderQuotaStore` directly into `execute_company_analysis()`, and unified `estimate_analysis_preflight()` onto `get_strict_model_pricing()` + `compute_provider_request_estimate_micro_usd()` (unknown pricing renders `UNKNOWN`, never `$0.00` or Gemini fallback).
+- **UI Surfaces Added:**
+  - Administration `AI Providers & Models` (`/sales/admin/ai-providers`): all 6 providers, redacted credentials, `UNKNOWN` states, 6-dimension usage, blocking reasons, draft vs. active policy persistence.
+  - Research Review: 6 provider buttons + synchronized dropdowns, 4 research modes, 4 budget tiers (`$0.010`–`$0.150`), read-only `/research/preview-estimate`, failure/switching banner.
+  - Discovery & Strategy: Search Engine (`Brave Search`), Analysis Provider/Model, Assessment Mode (`LOCAL` active; `HYBRID`/`AI_ASSISTED` live fail-closed), Dry Run zero-cost preservation.
+- **QA & Limitations:** Verified via authenticated FastAPI `TestClient` + mocked providers; live browser click-through deferred; non-Gemini providers remain commercially inactive. Next: `PHASE-02D-01` (Incremental Budget-Aware Research, 20+20 ceilings).
