@@ -119,9 +119,21 @@ Extend existing `sales_engine/llm_gateway/` without creating a competing gateway
 
 | Milestone | Scope | Key Deliverables |
 | :--- | :--- | :--- |
-| **`02M-01`** *(Current)* | Provider Inventory & Capability Audit | This roadmap (`docs/PHASE_02M_MULTI_PROVIDER_ROADMAP.md`) + `PROGET IMPIANTI` benchmark registration. |
-| **`02M-02`** | Unified Provider Gateway | Wire `Groq`, `OpenAI`, `OpenRouter`, `Cohere`, `NVIDIA` into `build_analysis_gateway` & `ModelCatalog`; generalize `ProviderReliabilityPolicy` + independent cooldowns; OpenRouter routing/provenance guards. |
-| **`02M-03`** | Provider-Aware Budget & Quota | Add `ADVANCED_MULTI_AI` (`USD 0.150`), verified pricing catalog entries, free-vs-paid equivalent accounting, and provider quota/commercial-license gates. |
+| **`02M-01`** *(Completed)* | Provider Inventory & Capability Audit | This roadmap (`docs/PHASE_02M_MULTI_PROVIDER_ROADMAP.md`) + `PROGET IMPIANTI` benchmark registration. |
+| **`02M-02`** *(Completed — Mock Verified)* | Unified Provider Gateway | Implemented `sales_engine/llm_gateway/six_provider_registry.py`, wired `build_analysis_gateway` for all 6 providers (`OpenAIProvider` + native `CohereProvider`), hardened OpenRouter `allow_fallbacks=false` + `require_parameters=true` + `data_collection="deny"` + upstream provenance, isolated multi-provider cooldowns, and fail-closed entitlement/pricing/commercial admission gates. |
+| **`02M-03`** *(Next)* | Provider-Aware Budget & Quota | Free/Trial/Paid/Unknown quota tracking, pricing provenance, actual vs paid-equivalent vs uncertain cost separation, and future `ADVANCED_MULTI_AI` (`USD 0.150`) cumulative tier (preserving global `USD 0.10/req` limit). |
+
+### 7.1 `PHASE-02M-02` Six-Provider Implementation & Activation Matrix
+*(Mocked HTTP transport verified only — zero live provider calls executed.)*
+
+| Provider | Adapter / Transport | Mocked Runtime Status | Pricing & Capability Prerequisites | Entitlement & Commercial Prerequisites | Live Activation Status |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Google Gemini** | `OpenAIProvider` (`openai_compatible`) + prepared `gemini_native` | `IMPLEMENTED` / `MOCK_VERIFIED` | `gemini-3.5-flash-lite` & `2.5-flash-lite` priced | Operational baseline (`GEMINI_API_KEY`) | **Operational Baseline** (unchanged) |
+| **OpenAI** | `OpenAIProvider` (`openai_compatible`) | `IMPLEMENTED` / `MOCK_VERIFIED` | `gpt-4o-mini` priced; `gpt-4.1-mini` output price `UNKNOWN` | `OWNER_VERIFICATION_REQUIRED` (account tier & credits) | `LIVE_VERIFICATION_PENDING` |
+| **GroqCloud** | `OpenAIProvider` (`openai_compatible`, `api.groq.com`) | `IMPLEMENTED` / `MOCK_VERIFIED` | SKU pricing `UNKNOWN` (blocks live dispatch) | `OWNER_VERIFICATION_REQUIRED` (Free vs Developer tier) | `LIVE_VERIFICATION_PENDING` |
+| **OpenRouter** | `OpenAIProvider` (`openai_compatible`, `openrouter.ai`) + `allow_fallbacks=false`, `require_parameters=true`, `data_collection=deny` | `IMPLEMENTED` / `MOCK_VERIFIED` | `openai/gpt-4o-mini` priced | `OWNER_VERIFICATION_REQUIRED` (credits + ZDR/upstream policy) | `LIVE_VERIFICATION_PENDING` |
+| **Cohere** | Native `CohereProvider` (`cohere_v2`, `api.cohere.com/v2`) + `to_cohere_json_schema` | `IMPLEMENTED` / `MOCK_VERIFIED` | `command-r-08-2024` priced | **Production key required** (Trial keys 1K/mo non-commercial) | `COMMERCIAL_ACTIVATION_BLOCKED` |
+| **NVIDIA NIM** | `OpenAIProvider` (`openai_compatible`, `integrate.api.nvidia.com`) | `IMPLEMENTED` / `MOCK_VERIFIED` | Schema & pricing `UNKNOWN` | **NVIDIA AI Enterprise / paid partner required** (Free hosted non-commercial) | `COMMERCIAL_ACTIVATION_BLOCKED` |
 | **`02M-04`** | Provider & Model Selection UI | Admin `AI Providers & Models` page, Research Review 6-provider selector + 4 modes (default `Missing Fields`), Discovery `Hybrid` + Brave controls. |
 | **`02M-05`** | Multi-Model Research & Verification | Missing-field targeting, cross-verification proposal comparison UI, per-proposal provenance, non-overwrite guarantees. |
 | **`02M-06`** | Provider Quality, Reliability & Cost Benchmark | Controlled 6-provider benchmark execution (requires separate owner authorization & financial bounds). |

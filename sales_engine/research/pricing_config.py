@@ -123,6 +123,26 @@ MODEL_PRICING_CATALOG: Dict[str, ModelPricing] = {
         source_date="2026-11-02",
         official_source_url="https://openai.com/api/pricing",
     ),
+    # Cohere command-r-08-2024 ($0.15/1M input, $0.60/1M output — Production key only)
+    "cohere:command-r-08-2024": ModelPricing(
+        provider="cohere",
+        model="command-r-08-2024",
+        input_usd_per_1m=0.15,
+        output_usd_per_1m=0.60,
+        billing_tier="Production Pay-as-you-go (Trial Non-Commercial)",
+        source_date="2026-12-11",
+        official_source_url="https://cohere.com/pricing",
+    ),
+    # OpenRouter openai/gpt-4o-mini ($0.15/1M input, $0.60/1M output — Upstream verified)
+    "openrouter:openai/gpt-4o-mini": ModelPricing(
+        provider="openrouter",
+        model="openai/gpt-4o-mini",
+        input_usd_per_1m=0.15,
+        output_usd_per_1m=0.60,
+        billing_tier="OpenRouter Routed Paid",
+        source_date="2026-12-11",
+        official_source_url="https://openrouter.ai/docs/features/provider-routing",
+    ),
 }
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"

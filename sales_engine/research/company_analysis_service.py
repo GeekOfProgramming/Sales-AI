@@ -317,61 +317,26 @@ def build_analysis_gateway(
     api_key: Optional[str] = None,
     client: Optional[Any] = None,
     transport: Optional[Any] = None,
+    allow_mock_unverified: Optional[bool] = None,
 ) -> Tuple[LLMProviderGateway, str]:
     """
-    Builds or configures the LLMProviderGateway with explicit provider registration.
+    PHASE-02M-02: Builds the unified LLMProviderGateway via six_provider_registry
+    for any of the six registered providers (Gemini, Groq, OpenAI, OpenRouter,
+    Cohere v2 native, NVIDIA NIM). Fail-closed on unknown models, missing pricing,
+    unverified entitlements, or commercial-use blockers.
     Returns (gateway, effective_model).
     """
-    reg = ProviderRegistry()
-    pid = provider_id.lower()
+    from sales_engine.llm_gateway.six_provider_registry import build_six_provider_gateway
 
-    if pid == "gemini":
-        target_model = model or DEFAULT_GEMINI_MODEL
-        prov = OpenAIProvider(
-            provider_id="gemini",
-            api_key=api_key,
-            base_url="https://generativelanguage.googleapis.com/v1beta/openai",
-            allowed_hosts={"generativelanguage.googleapis.com"},
-            env_var="GEMINI_API_KEY",
-            default_model=target_model,
-            model_capabilities={target_model: {"supports_structured_schema": True, "supports_json_mode": True}},
-            client=client,
-            transport=transport,
-        )
-        reg.register(prov)
-    elif pid == "openai":
-        target_model = model or "gpt-4o-mini"
-        prov = OpenAIProvider(
-            provider_id="openai",
-            api_key=api_key,
-            base_url="https://api.openai.com/v1",
-            allowed_hosts={"api.openai.com"},
-            env_var="OPENAI_API_KEY",
-            default_model=target_model,
-            model_capabilities={target_model: {"supports_structured_schema": True, "supports_json_mode": True}},
-            client=client,
-            transport=transport,
-        )
-        reg.register(prov)
-    else:
-        target_model = model or "default"
-        prov = OpenAIProvider(
-            provider_id=pid,
-            api_key=api_key,
-            default_model=target_model,
-            client=client,
-            transport=transport,
-        )
-        reg.register(prov)
-
-    config = GatewayConfig(
-        enabled=True,
-        default_provider=pid,
-        default_model=target_model,
-        default_timeout_seconds=60.0,
-        max_request_chars=150_000,
+    gw, target_model, _ = build_six_provider_gateway(
+        provider_id=provider_id,
+        model=model,
+        api_key=api_key,
+        client=client,
+        transport=transport,
+        requires_json_schema=True,
+        allow_mock_unverified=allow_mock_unverified,
     )
-    gw = LLMProviderGateway(registry=reg, config=config)
     return gw, target_model
 
 
@@ -410,6 +375,8 @@ def partition_snapshot_into_chunks(
     knowledge_session: Optional[Any] = None,
     approved_fields: Optional[Dict[str, Any]] = None,
     overrides: Optional[Any] = None,
+    preselected_pages: Optional[List[Any]] = None,
+    preselected_omitted: Optional[Dict[str, str]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Any], Dict[str, str]]:
     """
     Partitions pages of a snapshot into bounded chunks.
@@ -419,7 +386,10 @@ def partition_snapshot_into_chunks(
     Returns:
       (chunks, eligible_pages, omitted_pages_reasons)
     """
-    if use_page_selection:
+    if preselected_pages is not None:
+        eligible_pages = list(preselected_pages)
+        omitted_pages_reasons = dict(preselected_omitted or {})
+    elif use_page_selection:
         eligible_pages, omitted_pages_reasons, _ = select_pages_for_analysis(
             snapshot,
             knowledge_session=knowledge_session,
@@ -883,7 +853,7 @@ def execute_company_analysis(
                     override_actor=saved_sel.get("operator_id"),
                 )
 
-    _, _, sel_meta = select_pages_for_analysis(
+    pre_sel_pages, pre_sel_omitted, sel_meta = select_pages_for_analysis(
         snapshot,
         knowledge_session=knowledge_session,
         overrides=effective_overrides,
@@ -927,6 +897,8 @@ def execute_company_analysis(
         chunk_size_chars=chunk_size_chars,
         knowledge_session=knowledge_session,
         overrides=effective_overrides,
+        preselected_pages=pre_sel_pages,
+        preselected_omitted=pre_sel_omitted,
     )
     if not chunks:
         eq_sum = sel_meta.get("extraction_quality_summary", {})
@@ -1837,6 +1809,8 @@ def estimate_analysis_preflight(
         knowledge_session=knowledge_session,
         approved_fields=approved_fields,
         overrides=overrides,
+        preselected_pages=selected_pages,
+        preselected_omitted=omitted,
     )
     total_chars = sum(len(c["text"]) for c in chunks)
 

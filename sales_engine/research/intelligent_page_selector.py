@@ -195,11 +195,11 @@ def classify_page_multilabel(
     path_low = (urllib.parse.urlsplit(url).path or "/").lower()
 
     # 2. VocabularyConsumerAdapter analysis strictly grounded in body content
-    # (pass body_text so capabilities are NOT inferred from URL/title alone!)
+    # (bounded to first 2,500 chars for fast deterministic classification)
     vocab_body = intelligence_ctx.vocab_adapter.analyze_for_page_selection(
         url="",
         title="",
-        body_text=body,
+        body_text=body[:2500],
     )
     matched_concepts = sorted({m.concept_id for m in (vocab_body.matches or [])})
     pybim_services = sorted({
@@ -717,11 +717,21 @@ def run_intelligent_page_selection(
         chosen_new_fields = chosen["field_coverage"] - covered_fields
         chosen_new_qual = chosen["qual_coverage"] - covered_qual_cats
         chosen_new_anchors = _anchor_union(chosen["classification"]["anchors"]) - seen_anchors
+        chosen_primary = chosen["classification"]["primary_category"]
+        is_distinct_core_page = (
+            not chosen["classification"]["is_privacy_boilerplate"]
+            and not chosen["classification"]["is_generic_news"]
+            and (
+                chosen_primary in ("SERVICES", "ABOUT_COMPANY", "CONTACT", "PROJECTS", "BIM_CAPABILITIES", "CAREERS", "TEAM")
+                or p_len >= 1000
+            )
+        )
         has_marginal_value = bool(
             chosen_new_fields
             or chosen_new_qual
             or chosen_new_anchors
             or chosen["url"] in force_inc
+            or is_distinct_core_page
             or (
                 not chosen["classification"]["is_privacy_boilerplate"]
                 and not chosen["classification"]["is_generic_news"]

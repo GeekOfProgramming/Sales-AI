@@ -274,14 +274,24 @@ class OpenAIProvider(BaseLLMProvider):
                         "schema": request.response_schema,
                     },
                 }
+            elif has_detailed_schema and cap.get("require_strict_schema"):
+                raise LLMInvalidSchemaError(
+                    message=f"Model '{model}' on provider '{self._provider_id}' does not support strict JSON Schema; refusing silent downgrade.",
+                    provider=self._provider_id,
+                    task_id=request.task_id,
+                )
             else:
                 payload["response_format"] = {"type": "json_object"}
 
-        # OpenRouter-specific routing controls (Hardened S3.5.3B)
-        # Explicitly disable OpenRouter provider fallback with provider.allow_fallbacks=false
-        # Ensures no unexpected paid-provider or cross-model routing can occur
+        # OpenRouter-specific routing & privacy controls (Hardened S3.5.3B / PHASE-02M-02)
+        # Explicitly disable fallback, require parameter support, and deny upstream data collection.
         if self._provider_id == "openrouter" or cap.get("provider_fallbacks") is False:
-            payload["provider"] = {"allow_fallbacks": False}
+            or_provider_cfg: Dict[str, Any] = {"allow_fallbacks": False}
+            if self._provider_id == "openrouter" or cap.get("openrouter_require_parameters"):
+                or_provider_cfg["require_parameters"] = True
+            if self._provider_id == "openrouter" or cap.get("openrouter_data_collection"):
+                or_provider_cfg["data_collection"] = cap.get("openrouter_data_collection", "deny")
+            payload["provider"] = or_provider_cfg
 
         return payload
 
@@ -478,10 +488,24 @@ class OpenAIProvider(BaseLLMProvider):
                 # Keep parsed_json as None; S2.5 handles schema repair retries
                 pass
 
-        # Sanitized metadata
+        # Sanitized normalized provenance metadata (PHASE-02M-02)
+        actual_model = data.get("model") if isinstance(data.get("model"), str) else None
+        actual_upstream = (
+            data.get("provider")
+            or resp.headers.get("x-openrouter-provider")
+            or (self._provider_id if self._provider_id != "openrouter" else None)
+        )
+        usage_certainty = "CONFIRMED" if (input_tokens is not None and output_tokens is not None) else "UNKNOWN"
         raw_meta = {
             "status_code": resp.status_code,
             "system_fingerprint": data.get("system_fingerprint"),
+            "requested_provider": self._provider_id,
+            "requested_model": model,
+            "actual_model": actual_model,
+            "actual_upstream_provider": actual_upstream,
+            "upstream_identity_verified": bool(actual_upstream) if self._provider_id == "openrouter" else True,
+            "transport": "openai_compatible",
+            "usage_certainty": usage_certainty,
         }
         if "x-request-id" in resp.headers:
             raw_meta["x-request-id"] = resp.headers["x-request-id"]
