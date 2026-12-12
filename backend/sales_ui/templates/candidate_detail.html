@@ -318,7 +318,33 @@
       <table class="data-table" style="font-size: 0.85rem;">
         <tbody>
           <tr><td style="width: 38%; font-weight: 600;">Legal / Trade Name:</td><td>{{ detail.candidate.company_name }}</td></tr>
-          <tr><td style="font-weight: 600;">Official Domain:</td><td>{% if detail.candidate.domain %}<a href="https://{{ detail.candidate.domain }}" target="_blank" rel="noopener noreferrer" style="color:var(--border-focus);">{{ detail.candidate.domain }} ↗</a>{% else %}<span style="color:var(--text-muted);">None</span>{% endif %}</td></tr>
+          <tr>
+            <td style="font-weight: 600;">Official Domain:</td>
+            <td>
+              <div style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
+                {% if detail.candidate.domain %}
+                  <a href="https://{{ detail.candidate.domain }}" target="_blank" rel="noopener noreferrer" style="color:var(--border-focus);">{{ detail.candidate.domain }} ↗</a>
+                {% else %}
+                  <span style="color:var(--text-muted);">None</span>
+                {% endif %}
+                <button type="button" class="btn btn-secondary" style="font-size: 0.72rem; padding: 0.15rem 0.5rem;" onclick="document.getElementById('change-domain-modal').classList.add('active')">✏️ Change Official Domain</button>
+              </div>
+              {% if proposed_domain_mismatch %}
+              <div style="margin-top: 0.35rem; font-size: 0.76rem; color: #b45309; background: #fffbeb; border: 1px solid #fcd34d; padding: 0.25rem 0.45rem; border-radius: 4px;">
+                ⚠️ Website mismatch: Lead Register has <code>{{ proposed_domain_mismatch.proposed_website }}</code> (<code>{{ proposed_domain_mismatch.proposed_domain }}</code>) vs registered <code>{{ proposed_domain_mismatch.current_domain }}</code>.
+                <button type="button" class="btn btn-link" style="font-size: 0.75rem; padding: 0 0.25rem;" onclick="document.getElementById('change-domain-modal').classList.add('active')">Review &amp; Apply</button>
+              </div>
+              {% endif %}
+              {% if domain_migration_view and domain_migration_view.aliases %}
+              <div style="margin-top: 0.3rem; font-size: 0.73rem; color: var(--text-muted);">
+                Domain history:
+                {% for al in domain_migration_view.aliases %}
+                  <span class="badge" style="font-size: 0.68rem; {% if al.alias_role == 'INCORRECT_REJECTED' %}background:#fee2e2; color:#991b1b;{% elif al.alias_role == 'ACTIVE_CANONICAL' %}background:#dbeafe; color:#1e40af;{% else %}background:#f1f5f9; color:#334155;{% endif %}">{{ al.domain }} ({{ al.alias_role }})</span>
+                {% endfor %}
+              </div>
+              {% endif %}
+            </td>
+          </tr>
           <tr><td style="font-weight: 600;">Country / City:</td><td>{{ detail.candidate.country or 'Not Verified' }} / {{ detail.candidate.city or 'Not Verified' }}</td></tr>
           <tr><td style="font-weight: 600;">Legal Form:</td><td>{{ detail.legal_form or '-' }}</td></tr>
           <tr><td style="font-weight: 600;">Employee Size Hint:</td><td>{{ detail.employee_size_hint or '-' }}</td></tr>
@@ -1620,6 +1646,74 @@
     </form>
   </div>
 </div>
+
+<!-- Change Official Domain Modal (PHASE-02B-05B) -->
+<div id="change-domain-modal" class="modal-overlay">
+  <div class="modal-card" style="max-width: 540px;">
+    <div class="modal-header">
+      <h3 class="modal-title">Change Official Domain</h3>
+    </div>
+    <form method="POST" action="/sales/candidates/{{ detail.candidate.candidate_id }}/change-domain">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="return_to" value="detail">
+      <div class="modal-body">
+        <div class="form-group">
+          <label class="form-label">Current Registered Domain</label>
+          <input type="text" class="form-control" value="{{ detail.candidate.domain or 'None' }}" readonly>
+        </div>
+        <div class="form-group">
+          <label class="form-label">Proposed Official Website</label>
+          <input type="text" id="cd-proposed-website" name="proposed_website" class="form-control" value="{{ proposed_domain_mismatch.proposed_website if proposed_domain_mismatch else '' }}" placeholder="https://www.company.it/" required oninput="updateNormalizedTargetDomain(this.value, 'cd-normalized-target')">
+        </div>
+        <div class="form-group">
+          <label class="form-label">Normalized Target Domain</label>
+          <input type="text" id="cd-normalized-target" class="form-control" value="{{ proposed_domain_mismatch.proposed_domain if proposed_domain_mismatch else '' }}" readonly>
+        </div>
+        <div class="form-group">
+          <label class="form-label">Correction Type</label>
+          <select name="correction_type" class="form-control" required>
+            <option value="WRONG_INITIAL_DOMAIN">WRONG_INITIAL_DOMAIN — Initial domain was incorrect (mark old domain INCORRECT_REJECTED, not a trusted alias)</option>
+            <option value="VERIFIED_MIGRATION">VERIFIED_MIGRATION — Company migrated websites (preserve old domain as HISTORICAL_ALIAS)</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label class="form-label">Reason for Correction</label>
+          <input type="text" name="reason" class="form-control" placeholder="e.g. Operator verified actual company website" required>
+        </div>
+        <div class="form-group">
+          <label class="form-label">Identity Verification Evidence</label>
+          <select name="evidence_type" class="form-control" style="margin-bottom: 0.4rem;">
+            <option value="OFFICIAL_WEBSITE_REFERENCE">Official Website Reference</option>
+            <option value="LEGAL_REGISTRATION_ID_MATCH">Legal Registration ID Match</option>
+            <option value="VAT_ID_MATCH">VAT / P.IVA Match</option>
+            <option value="EXISTING_APPROVED_RECORD_MATCH">Existing Approved Record Match</option>
+          </select>
+          <input type="text" name="evidence_detail" class="form-control" placeholder="Verification reference (e.g. VAT/P.IVA, official footer, registry)">
+        </div>
+        <div class="form-group" style="display: flex; align-items: flex-start; gap: 0.5rem;">
+          <input type="checkbox" id="cd-operator-confirmed" name="operator_confirmed" value="1" required style="margin-top: 0.25rem;">
+          <label for="cd-operator-confirmed" style="font-size: 0.84rem; margin: 0;">
+            I confirm this domain change preserves the stable Candidate ID (<code>{{ detail.candidate.candidate_id }}</code>) and updates authorized crawl/research scope.
+          </label>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" onclick="document.getElementById('change-domain-modal').classList.remove('active')">Cancel</button>
+        <button type="submit" class="btn btn-primary">Confirm Domain Change</button>
+      </div>
+    </form>
+  </div>
+</div>
+<script>
+function updateNormalizedTargetDomain(rawVal, outId) {
+  var el = document.getElementById(outId);
+  if (!el) return;
+  var s = (rawVal || '').trim().toLowerCase();
+  s = s.replace(/^https?:\/\//, '').split('/')[0].split('?')[0].split('#')[0].split(':')[0];
+  if (s.startsWith('www.')) s = s.slice(4);
+  el.value = s;
+}
+</script>
 
 <!-- Exclude Company Modal (HV-01) -->
 <div id="exclude-modal" class="modal-overlay">

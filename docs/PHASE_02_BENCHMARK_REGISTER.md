@@ -210,3 +210,20 @@
 - **Execution Outcome:** `3` planned chunks, `0` completed; **HTTP 503** with `Cooldown=True`.
 - **Financial State:** Confirmed cost `USD 0.000000`; Uncertain exposure `USD 0.009604`; Full estimate `USD 0.027826`.
 - **Selection Quality Observation:** `20` `SERVICES` slots were consumed by repeated geographic service pages, while high-value `PROJECTS`, `CERTIFICATIONS`, and `CAREERS` pages were omitted — motivating geographic/template deduplication and category quota balancing alongside multi-provider manual fallback (`PHASE-02M`).
+
+---
+
+## 9. Studio Termotecnico Ing. Gaetano Trovato (`PHASE-02B-05A` / `PHASE-02B-05B`)
+
+- **Company:** Studio Termotecnico Ing. Gaetano Trovato
+- **Candidate ID:** `cand:domain:studiotermotecnicotrovato.it` (must remain stable across domain corrections)
+- **Incorrect Initial Domain:** `studiotermotecnicotrovato.it`
+- **Operator-Identified Correct Website:** `https://studioingtrovato.it/`
+- **Confirmed Defects (`PHASE-02B-05A`):**
+  1. Saving `official_website` in Lead Register only populated `cand.company_domain` when empty; it could not correct an existing `company_domain` or update crawler scope.
+  2. `DomainMigrationStore` previously required an observed HTTP redirect (`record_observed_cross_domain_redirect`) and lacked an operator-initiated manual domain correction action (`WRONG_INITIAL_DOMAIN` vs `VERIFIED_MIGRATION`), causing incorrect initial domains to be treated as trusted aliases if migrated.
+  3. `analyze_candidate_snapshot_action` compared `target_snapshot.canonical_domain != cand.company_domain`, which could reject snapshots crawled on a migrated `ACTIVE_CANONICAL` domain; wrong-domain snapshots also remained visible in Research Review and eligible for `Continue Crawl`.
+- **Resolution (`PHASE-02B-05B`):**
+  - Added `Change Official Domain` UI button + confirmation modal in Candidate Detail and Research Review (prefilling mismatched `official_website` proposals without auto-applying).
+  - Added authenticated, CSRF-protected `POST /sales/candidates/{candidate_id}/change-domain` backed by `DomainMigrationStore.apply_manual_domain_correction()`, enforcing SSRF/hostname validation, target-domain collision checks, and `INCORRECT_REJECTED` vs `HISTORICAL_ALIAS` semantics.
+  - Updated `crawl_candidate_website_action`, `Continue Crawl`, `analyze_candidate_snapshot_action`, `save_research_page_selection_action`, `company_research_review`, and `validate_research_finalization` to enforce authorized canonical domain compatibility while preserving `candidate_id`, approved fields, outreach history, snapshots, and budget exposure.

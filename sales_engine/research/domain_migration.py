@@ -82,6 +82,12 @@ class AliasRole(str, Enum):
     PRIMARY_REGISTERED = "PRIMARY_REGISTERED"
     ACTIVE_CANONICAL = "ACTIVE_CANONICAL"
     HISTORICAL_ALIAS = "HISTORICAL_ALIAS"
+    INCORRECT_REJECTED = "INCORRECT_REJECTED"
+
+
+class CorrectionType(str, Enum):
+    WRONG_INITIAL_DOMAIN = "WRONG_INITIAL_DOMAIN"
+    VERIFIED_MIGRATION = "VERIFIED_MIGRATION"
 
 
 # ---------------------------------------------------------------------------
@@ -441,21 +447,60 @@ class DomainMigrationStore:
         candidate_id: str,
         registered_domain: Optional[str] = None,
     ) -> List[str]:
-        """Return all known domains (registered, active canonical, historical aliases) for governance checks."""
+        """Return all trusted domains (active canonical, historical aliases, and non-rejected registered) for governance checks."""
         domains: List[str] = []
-        reg_norm = strip_www_prefix(registered_domain)
-        if reg_norm:
-            domains.append(reg_norm)
         with self._get_connection() as conn:
             rows = conn.execute(
-                "SELECT domain FROM candidate_domain_aliases WHERE candidate_id = ? ORDER BY created_at ASC;",
+                "SELECT domain, alias_role, is_active FROM candidate_domain_aliases WHERE candidate_id = ? ORDER BY created_at ASC;",
                 (candidate_id,),
             ).fetchall()
+        rejected: Set[str] = set()
         for r in rows:
             d = str(r["domain"]).strip().lower()
+            role = str(r["alias_role"] or "").upper()
+            if role == AliasRole.INCORRECT_REJECTED.value or not r["is_active"]:
+                if d:
+                    rejected.add(d)
+                continue
             if d and d not in domains:
                 domains.append(d)
+        reg_norm = strip_www_prefix(registered_domain)
+        if reg_norm and reg_norm not in rejected and reg_norm not in domains:
+            domains.insert(0, reg_norm)
         return domains
+
+    def get_incorrect_rejected_domains(self, candidate_id: str) -> Set[str]:
+        """Return domains explicitly marked INCORRECT_REJECTED for this candidate."""
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT domain FROM candidate_domain_aliases
+                WHERE candidate_id = ? AND alias_role = 'INCORRECT_REJECTED';
+                """,
+                (candidate_id,),
+            ).fetchall()
+        return {str(r["domain"]).strip().lower() for r in rows if r["domain"]}
+
+    def is_snapshot_domain_compatible(
+        self,
+        candidate_id: str,
+        snapshot_domain: Optional[str],
+        registered_domain: Optional[str] = None,
+    ) -> bool:
+        """
+        Verify whether a snapshot's canonical_domain is authorized for current research/analysis.
+        Rejects domains marked INCORRECT_REJECTED or mismatched against active canonical domain.
+        """
+        norm_snap = strip_www_prefix(snapshot_domain)
+        if not norm_snap:
+            return False
+        rejected = self.get_incorrect_rejected_domains(candidate_id)
+        if norm_snap in rejected:
+            return False
+        auth = self.get_authorized_crawl_domain(candidate_id, registered_domain)
+        if not auth:
+            return True
+        return is_same_registrable_domain(norm_snap, auth) or norm_snap == strip_www_prefix(auth)
 
     def list_aliases(self, candidate_id: str) -> List[Dict[str, Any]]:
         with self._get_connection() as conn:
@@ -873,6 +918,180 @@ class DomainMigrationStore:
             conn.commit()
         return True, f"Rejected proposed domain migration {row['source_domain']} -> {row['target_domain']}."
 
+    def apply_manual_domain_correction(
+        self,
+        *,
+        candidate_id: str,
+        proposed_website: str,
+        correction_type: str,
+        reason: str,
+        evidence_type: str = "OFFICIAL_WEBSITE_REFERENCE",
+        evidence_detail: str = "",
+        actor_id: str,
+        candidate_store: Any,
+        validate_network_ssrf: bool = True,
+    ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+        """
+        Operator-initiated manual domain correction without requiring an observed HTTP redirect.
+        Distinguishes WRONG_INITIAL_DOMAIN (marks previous domain INCORRECT_REJECTED, never a trusted alias)
+        from VERIFIED_MIGRATION (preserves previous domain as HISTORICAL_ALIAS).
+        Preserves stable candidate_id, snapshots, budgets, and outreach history.
+        """
+        if not actor_id or not actor_id.strip():
+            return False, "Authenticated operator actor_id is required.", None
+        ctype = (correction_type or "").strip().upper()
+        if ctype not in (CorrectionType.WRONG_INITIAL_DOMAIN.value, CorrectionType.VERIFIED_MIGRATION.value):
+            return False, f"Invalid correction_type '{correction_type}'. Must be WRONG_INITIAL_DOMAIN or VERIFIED_MIGRATION.", None
+        clean_reason = (reason or "").strip()
+        if not clean_reason:
+            return False, "Reason for domain correction is required.", None
+        etype = (evidence_type or "").strip().upper()
+        if etype not in (STRONG_EVIDENCE_TYPES - {"PERMANENT_REDIRECT"}):
+            return False, f"Invalid or insufficient identity verification evidence type '{evidence_type}'.", None
+
+        norm_host = normalize_hostname(proposed_website)
+        norm_tgt = strip_www_prefix(norm_host) if norm_host else None
+        if not norm_tgt:
+            return False, f"Proposed official website '{proposed_website}' has an invalid or disallowed domain.", None
+
+        if validate_network_ssrf:
+            try:
+                validate_public_url(f"https://{norm_tgt}")
+            except SSRFValidationError as exc:
+                return False, f"SSRF security check rejected target domain '{norm_tgt}': {exc}", None
+
+        cand = candidate_store.get_by_id(candidate_id) if candidate_store is not None else None
+        if not cand:
+            return False, f"Candidate '{candidate_id}' not found.", None
+        if getattr(cand, "archived_at", None):
+            return False, "Cannot correct domain: Candidate is archived.", None
+
+        old_reg = strip_www_prefix(getattr(cand, "company_domain", None) or getattr(cand, "domain", None) or "")
+        old_active = self.get_authorized_crawl_domain(candidate_id, old_reg)
+        old_domain = old_active or old_reg or ""
+
+        if old_domain and norm_tgt == old_domain:
+            return False, f"Target domain '{norm_tgt}' is already the active official domain.", None
+
+        evidence = [{
+            "type": etype,
+            "detail": (evidence_detail or "").strip() or clean_reason,
+            "proposed_website": proposed_website.strip(),
+        }]
+        ver = evaluate_migration_evidence(old_domain, norm_tgt, evidence)
+        if not ver["eligible_for_approval"]:
+            return False, f"Domain correction cannot be approved: {ver['summary']}", ver
+
+        collision = self.check_domain_collision(norm_tgt, candidate_id, candidate_store=candidate_store)
+        if collision:
+            return False, f"Domain collision detected: {collision['detail']} No automatic merge or overwrite.", collision
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        pid = f"dmig_{uuid.uuid4().hex[:14]}"
+        old_role = (
+            AliasRole.INCORRECT_REJECTED.value
+            if ctype == CorrectionType.WRONG_INITIAL_DOMAIN.value
+            else AliasRole.HISTORICAL_ALIAS.value
+        )
+        old_is_active = 0 if ctype == CorrectionType.WRONG_INITIAL_DOMAIN.value else 1
+        old_revoked_at = now_iso if ctype == CorrectionType.WRONG_INITIAL_DOMAIN.value else None
+
+        with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            if old_domain:
+                conn.execute(
+                    """
+                    INSERT INTO candidate_domain_aliases (
+                        alias_id, candidate_id, domain, alias_role, is_active,
+                        approved_by, approved_at, revoked_at, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(candidate_id, domain) DO UPDATE SET
+                        alias_role = excluded.alias_role,
+                        is_active = excluded.is_active,
+                        revoked_at = excluded.revoked_at;
+                    """,
+                    (
+                        f"dmal_{uuid.uuid4().hex[:14]}", candidate_id, old_domain,
+                        old_role, old_is_active, actor_id, now_iso, old_revoked_at, now_iso,
+                    ),
+                )
+            conn.execute(
+                """
+                UPDATE candidate_domain_aliases
+                SET alias_role = ?, is_active = ?, revoked_at = COALESCE(?, revoked_at)
+                WHERE candidate_id = ? AND alias_role = 'ACTIVE_CANONICAL' AND domain != ?;
+                """,
+                (old_role, old_is_active, old_revoked_at, candidate_id, norm_tgt),
+            )
+            conn.execute(
+                """
+                INSERT INTO candidate_domain_aliases (
+                    alias_id, candidate_id, domain, alias_role, is_active,
+                    approved_by, approved_at, revoked_at, created_at
+                ) VALUES (?, ?, ?, 'ACTIVE_CANONICAL', 1, ?, ?, NULL, ?)
+                ON CONFLICT(candidate_id, domain) DO UPDATE SET
+                    alias_role = 'ACTIVE_CANONICAL',
+                    is_active = 1,
+                    approved_by = excluded.approved_by,
+                    approved_at = excluded.approved_at,
+                    revoked_at = NULL;
+                """,
+                (f"dmal_{uuid.uuid4().hex[:14]}", candidate_id, norm_tgt, actor_id, now_iso, now_iso),
+            )
+            conn.execute(
+                """
+                INSERT INTO domain_migration_proposals (
+                    proposal_id, candidate_id, source_domain, target_domain,
+                    observed_redirect_url, http_status, status,
+                    evidence_json, verification_summary_json, conflicting_candidate_id,
+                    actor_id, review_notes, created_at, updated_at, decided_at
+                ) VALUES (?, ?, ?, ?, ?, NULL, 'APPROVED', ?, ?, NULL, ?, ?, ?, ?, ?);
+                """,
+                (
+                    pid, candidate_id, old_domain, norm_tgt,
+                    proposed_website.strip(),
+                    json.dumps(evidence, ensure_ascii=False),
+                    json.dumps(ver, ensure_ascii=False),
+                    actor_id, f"[{ctype}] {clean_reason}",
+                    now_iso, now_iso, now_iso,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO domain_migration_audit_events (
+                    event_id, proposal_id, candidate_id, source_domain, target_domain,
+                    action, actor_id, details_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    f"dmev_{uuid.uuid4().hex[:14]}", pid, candidate_id, old_domain, norm_tgt,
+                    f"MANUAL_CORRECTION_{ctype}", actor_id,
+                    json.dumps({
+                        "correction_type": ctype,
+                        "reason": clean_reason,
+                        "proposed_website": proposed_website.strip(),
+                        "old_domain_role": old_role,
+                        "evidence": evidence,
+                    }, ensure_ascii=False),
+                    now_iso,
+                ),
+            )
+            conn.commit()
+
+        # Update candidate's company_domain while preserving stable candidate_id
+        cand.company_domain = norm_tgt
+        candidate_store.save_candidate(cand)
+
+        return True, f"Official domain updated to '{norm_tgt}' ({ctype}; candidate {candidate_id} preserved).", {
+            "proposal_id": pid,
+            "candidate_id": candidate_id,
+            "old_domain": old_domain,
+            "new_domain": norm_tgt,
+            "correction_type": ctype,
+            "old_domain_role": old_role,
+            "proposed_website": f"https://{norm_tgt}/" if "://" not in proposed_website else proposed_website.strip(),
+        }
+
     def build_operator_view(
         self,
         candidate_id: str,
@@ -883,10 +1102,12 @@ class DomainMigrationStore:
         aliases = self.list_aliases(candidate_id)
         proposals = self.list_proposals(candidate_id)
         pending = [p for p in proposals if p["status"] in ("PROPOSED", "COLLISION_PENDING")]
+        incorrect_rejected = [a["domain"] for a in aliases if a.get("alias_role") == AliasRole.INCORRECT_REJECTED.value]
         return {
             "registered_domain": strip_www_prefix(registered_domain) or registered_domain,
             "active_canonical_domain": active_canonical,
             "aliases": aliases,
+            "incorrect_rejected_domains": incorrect_rejected,
             "proposals": proposals,
             "pending_proposals": pending,
             "has_pending_migration": len(pending) > 0,

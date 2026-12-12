@@ -1169,6 +1169,8 @@ def validate_research_finalization(
     field_reviews: Dict[str, Any],
     latest_snapshot: Optional[Any] = None,
     latest_analysis: Optional[Any] = None,
+    authorized_domain: Optional[str] = None,
+    incorrect_domains: Optional[Set[str]] = None,
 ) -> Tuple[bool, List[str], Dict[str, bool]]:
     """
     Validates minimum requirements for Research Finalization:
@@ -1198,7 +1200,8 @@ def validate_research_finalization(
         return False, errors, checks
 
     cand_name = getattr(cand, "company_name", None) or ""
-    cand_domain = getattr(cand, "company_domain", None) or ""
+    cand_domain = authorized_domain or getattr(cand, "company_domain", None) or ""
+    bad_domains = {d.strip().lower() for d in (incorrect_domains or set()) if d}
 
     # 1. Company identity check
     c_name = (getattr(reg_record, "company_name", None) or cand_name or "").strip()
@@ -1232,7 +1235,16 @@ def validate_research_finalization(
 
     # 4. Adequate traceable source evidence
     has_ev_urls = bool(getattr(reg_record, "evidence_urls", None))
-    has_snapshot = bool(latest_snapshot and getattr(latest_snapshot, "pages_succeeded", 0) > 0)
+    snap_dom = (getattr(latest_snapshot, "canonical_domain", None) or "").strip().lower() if latest_snapshot else ""
+    snap_is_wrong_domain = bool(
+        latest_snapshot
+        and snap_dom
+        and (
+            snap_dom in bad_domains
+            or (cand_domain and not is_canonical_domain_match(snap_dom, cand_domain))
+        )
+    )
+    has_snapshot = bool(latest_snapshot and getattr(latest_snapshot, "pages_succeeded", 0) > 0 and not snap_is_wrong_domain)
     has_prov = (getattr(reg_record, "provenance_source", None) or "").lower() in (
         "operator_edited", "operator_researched", "manual_entry", "pilot_research", "historical_import"
     )
@@ -1264,6 +1276,12 @@ def validate_research_finalization(
         curr_checksum = compute_field_checksum(current_val)
         if rev.value_checksum != curr_checksum:
             stale_reviews.append(f"{fn} (value changed after review; checksum mismatch)")
+            continue
+        # Reject field reviews supported only by an incorrect/rejected domain
+        ev_u = (getattr(rev, "evidence_url", None) or "").strip()
+        if ev_u and bad_domains and any(is_canonical_domain_match(ev_u, bd) for bd in bad_domains):
+            if not (cand_domain and is_canonical_domain_match(ev_u, cand_domain)):
+                stale_reviews.append(f"{fn} (supported only by incorrect domain; re-verification required)")
 
     # Explicit trustworthy legacy compatibility path:
     # Requires:
@@ -6017,6 +6035,27 @@ async def candidate_detail_view(
     trusted_senders = get_trusted_senders()
     default_sender_name = (os.environ.get("SMTP_FROM_NAME") or "pyBIM Team").strip()
 
+    domain_migration_view = None
+    proposed_domain_mismatch = None
+    try:
+        from sales_engine.research.domain_migration import DomainMigrationStore, normalize_hostname, strip_www_prefix
+        dm_store_ro = DomainMigrationStore(svcs["cand_store"].db_path)
+        reg_dom_ro = getattr(cand, "company_domain", None) or getattr(cand, "domain", None) or ""
+        domain_migration_view = dm_store_ro.build_operator_view(candidate_id, reg_dom_ro)
+        active_dom = domain_migration_view.get("active_canonical_domain") or strip_www_prefix(reg_dom_ro)
+        reg_site = (getattr(company_lead_record, "official_website", None) or "").strip() if company_lead_record else ""
+        if reg_site and reg_site.lower() not in ("not found", "none", "null"):
+            prop_host = strip_www_prefix(normalize_hostname(reg_site))
+            if prop_host and active_dom and prop_host != active_dom:
+                proposed_domain_mismatch = {
+                    "proposed_website": reg_site,
+                    "proposed_domain": prop_host,
+                    "current_domain": active_dom,
+                }
+    except Exception:
+        domain_migration_view = None
+        proposed_domain_mismatch = None
+
     return render_console_template(
         request=request,
         name="candidate_detail.html",
@@ -6065,6 +6104,8 @@ async def candidate_detail_view(
             "name_matched_exclusions": svcs["exclusion_store"].find_active_exclusions_by_name(cand_name) if is_excluded else [],
             "exclusion_record": exclusion_record,
             "exclusion_audit_events": exclusion_audit_events,
+            "domain_migration_view": domain_migration_view,
+            "proposed_domain_mismatch": proposed_domain_mismatch,
             "return_params": {
                 "queue": return_queue or "active",
                 "q": q or "",
@@ -6125,8 +6166,18 @@ async def candidate_research_view(
     reg_store = LeadRegisterStore(db_path=svcs["cand_store"].db_path)
     current_reg = reg_store.get_record(candidate_id)
 
-    # 1. Check in-memory session cache first
+    from sales_engine.research.domain_migration import DomainMigrationStore, normalize_hostname, strip_www_prefix
+    dm_store_rr = DomainMigrationStore(svcs["cand_store"].db_path)
+    domain_migration_view = dm_store_rr.build_operator_view(candidate_id, cdom or "")
+    authorized_domain = domain_migration_view.get("active_canonical_domain") or strip_www_prefix(cdom) or domain
+    incorrect_domains = set(domain_migration_view.get("incorrect_rejected_domains") or [])
+
+    # 1. Check in-memory session cache first (only if compatible with authorized domain)
     research_res = _RESEARCH_SESSION_CACHE.get(candidate_id)
+    if research_res and not dm_store_rr.is_snapshot_domain_compatible(
+        candidate_id, getattr(research_res, "canonical_domain", None), cdom
+    ):
+        research_res = None
 
     # 2. If not in memory, check persistent ResearchSnapshotStore (zero external network calls, zero DDL on GET!)
     snap_store = ResearchSnapshotStore(init_db=False)
@@ -6136,12 +6187,21 @@ async def candidate_research_view(
         try:
             if not research_res:
                 latest_snapshot = snap_store.get_latest_snapshot(candidate_id)
+                if latest_snapshot and not dm_store_rr.is_snapshot_domain_compatible(
+                    candidate_id, latest_snapshot.canonical_domain, cdom
+                ):
+                    latest_snapshot = snap_store.get_latest_snapshot_for_domain(candidate_id, authorized_domain)
                 if latest_snapshot:
                     research_res = load_research_from_snapshot(latest_snapshot, use_llm=False)
                     _RESEARCH_SESSION_CACHE[candidate_id] = research_res
             else:
                 if research_res.snapshot_id:
                     latest_snapshot = snap_store.get_snapshot_by_id(research_res.snapshot_id)
+                    if latest_snapshot and not dm_store_rr.is_snapshot_domain_compatible(
+                        candidate_id, latest_snapshot.canonical_domain, cdom
+                    ):
+                        latest_snapshot = snap_store.get_latest_snapshot_for_domain(candidate_id, authorized_domain)
+                        research_res = load_research_from_snapshot(latest_snapshot, use_llm=False) if latest_snapshot else None
         except Exception:
             latest_snapshot = None
 
@@ -6327,6 +6387,8 @@ async def candidate_research_view(
         field_reviews=field_reviews,
         latest_snapshot=latest_snapshot,
         latest_analysis=latest_analysis,
+        authorized_domain=authorized_domain,
+        incorrect_domains=incorrect_domains,
     )
 
     # Derive pipeline status for clear UX display
@@ -6402,24 +6464,28 @@ async def candidate_research_view(
             "can_retry_first_chunk": (c_done == 0 and c_unc > 0 and latest_analysis.status in ("TIMEOUT", "FAILED")),
         }
 
-    # Read-only durable crawl frontier, domain migration & rendering availability view (PHASE-02B-02/03/04)
+    # Read-only durable crawl frontier & rendering availability view (PHASE-02B-02/03/04)
     frontier_view = None
-    domain_migration_view = None
     rendering_availability = None
+    proposed_domain_mismatch = None
     try:
-        from sales_engine.candidates.candidate_store import canonicalize_domain
-        from sales_engine.research.domain_migration import DomainMigrationStore
         from sales_engine.research.content_recovery import get_local_browser_rendering_availability
         rendering_availability = get_local_browser_rendering_availability().to_dict()
-        dm_store = DomainMigrationStore(svcs["cand_store"].db_path)
-        reg_dom = getattr(cand, "company_domain", None) or getattr(cand, "domain", None) or ""
-        domain_migration_view = dm_store.build_operator_view(candidate_id, reg_dom)
-        dom_for_frontier = domain_migration_view.get("active_canonical_domain") or canonicalize_domain(reg_dom)
+        dom_for_frontier = authorized_domain
         if dom_for_frontier:
             frontier_view = snap_store.get_frontier_summary(candidate_id, dom_for_frontier)
+        reg_site = (getattr(current_reg, "official_website", None) or "").strip() if current_reg else ""
+        if reg_site and reg_site.lower() not in ("not found", "none", "null"):
+            prop_host = strip_www_prefix(normalize_hostname(reg_site))
+            if prop_host and authorized_domain and prop_host != authorized_domain:
+                proposed_domain_mismatch = {
+                    "proposed_website": reg_site,
+                    "proposed_domain": prop_host,
+                    "current_domain": authorized_domain,
+                }
     except Exception:
         frontier_view = None
-        domain_migration_view = None
+        proposed_domain_mismatch = None
 
     return render_console_template(
         request=request,
@@ -6446,6 +6512,7 @@ async def candidate_research_view(
             "budget_view": budget_view,
             "frontier_view": frontier_view,
             "domain_migration_view": domain_migration_view,
+            "proposed_domain_mismatch": proposed_domain_mismatch,
             "rendering_availability": rendering_availability,
             "pipeline_status": pipeline_status,
             "chunk_stats": chunk_stats,
@@ -6509,6 +6576,15 @@ async def crawl_candidate_website_action(
     if resume == "1":
         latest_snap = snap_store.get_latest_snapshot(candidate_id)
         if latest_snap and latest_snap.pages_succeeded > 0:
+            if not dm_store.is_snapshot_domain_compatible(candidate_id, latest_snap.canonical_domain, cand.company_domain):
+                err_msg = (
+                    f"Cannot continue crawl from snapshot #{latest_snap.snapshot_id} on '{latest_snap.canonical_domain}': "
+                    f"current authorized domain is '{domain}'. Start a fresh Crawl Website instead."
+                )
+                return RedirectResponse(
+                    f"/sales/candidates/{candidate_id}/research?error={quote(err_msg)}",
+                    status_code=status.HTTP_303_SEE_OTHER,
+                )
             resume_snap_id = latest_snap.snapshot_id
 
     budget = get_crawl_budget_for_profile(profile_name=crawl_profile, max_pages_override=max_pages)
@@ -6596,6 +6672,161 @@ async def crawl_candidate_website_action(
     )
     return RedirectResponse(
         f"/sales/candidates/{candidate_id}/research?message={quote(msg)}",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+@router.post("/candidates/{candidate_id}/change-domain")
+async def change_official_domain_action(
+    request: Request,
+    candidate_id: str,
+    proposed_website: str = Form(...),
+    correction_type: str = Form(...),
+    reason: str = Form(...),
+    evidence_type: str = Form("OFFICIAL_WEBSITE_REFERENCE"),
+    evidence_detail: str = Form(""),
+    operator_confirmed: str = Form("0"),
+    return_to: str = Form("detail"),
+    csrf: None = Depends(validate_csrf),
+):
+    """
+    Operator-initiated manual official domain correction (PHASE-02B-05B).
+    Preserves stable candidate_id, approved fields, outreach history, snapshots, and budgets.
+    """
+    from sales_engine.leads.register_models import FieldReviewRecord
+    from sales_engine.leads.register_store import LeadRegisterStore
+    from sales_engine.research.domain_migration import DomainMigrationStore
+    from sales_engine.research.research_store import ResearchSnapshotStore
+
+    redirect_base = (
+        f"/sales/candidates/{candidate_id}/research"
+        if (return_to or "").strip().lower() == "research"
+        else f"/sales/candidates/{candidate_id}"
+    )
+
+    if operator_confirmed != "1":
+        return RedirectResponse(
+            f"{redirect_base}?error={quote('Explicit operator confirmation is required to change the official domain.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    svcs = get_console_services()
+    cand = svcs["cand_store"].get_by_id(candidate_id)
+    if not cand:
+        raise HTTPException(status_code=404, detail="Candidate not found")
+
+    current_user = getattr(request.state, "current_user", None)
+    actor_id = (
+        (current_user.username if current_user else None)
+        or getattr(getattr(request, "state", None), "operator_user", None)
+        or "authenticated_operator"
+    )
+
+    dm_store = DomainMigrationStore(svcs["cand_store"].db_path)
+    ok, msg, details = dm_store.apply_manual_domain_correction(
+        candidate_id=candidate_id,
+        proposed_website=proposed_website,
+        correction_type=correction_type,
+        reason=reason,
+        evidence_type=evidence_type,
+        evidence_detail=evidence_detail,
+        actor_id=str(actor_id),
+        candidate_store=svcs["cand_store"],
+    )
+    if not ok:
+        return RedirectResponse(
+            f"{redirect_base}?error={quote(msg)}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    # Clear any stale in-memory research cache for this candidate
+    _RESEARCH_SESSION_CACHE.pop(candidate_id, None)
+
+    # Update Lead Register official_website as part of confirmed correction, preserving history
+    # and flagging fields supported only by an incorrect domain for operator re-review.
+    old_domain = (details or {}).get("old_domain") or ""
+    new_domain = (details or {}).get("new_domain") or ""
+    ctype = (details or {}).get("correction_type") or ""
+    new_website_url = (details or {}).get("proposed_website") or f"https://{new_domain}/"
+
+    reg_store = LeadRegisterStore(db_path=svcs["cand_store"].db_path)
+    existing_reg = reg_store.get_explicit_record(candidate_id)
+    if existing_reg:
+        existing_reviews = reg_store.get_field_reviews(candidate_id)
+        fields_to_invalidate: List[str] = []
+        if existing_reg.official_website != new_website_url and "official_website" in existing_reviews:
+            fields_to_invalidate.append("official_website")
+
+        if ctype == "WRONG_INITIAL_DOMAIN" and old_domain:
+            snap_store = ResearchSnapshotStore(init_db=False)
+            for fn, rev in existing_reviews.items():
+                if fn == "official_website":
+                    continue
+                ev_url = (getattr(rev, "evidence_url", None) or "").strip()
+                bad_url = bool(
+                    ev_url
+                    and is_canonical_domain_match(ev_url, old_domain)
+                    and not is_canonical_domain_match(ev_url, new_domain)
+                )
+                bad_snap = False
+                if getattr(rev, "snapshot_id", None) and snap_store.db_path.exists():
+                    s_obj = snap_store.get_snapshot_by_id(rev.snapshot_id)
+                    if s_obj and is_canonical_domain_match(s_obj.canonical_domain or "", old_domain) and not is_canonical_domain_match(s_obj.canonical_domain or "", new_domain):
+                        bad_snap = True
+                if bad_url or bad_snap:
+                    fields_to_invalidate.append(fn)
+
+        updated_reg = LeadRegisterRecord(
+            candidate_id=existing_reg.candidate_id,
+            record_number=existing_reg.record_number,
+            priority_level=existing_reg.priority_level,
+            priority_rationale=existing_reg.priority_rationale,
+            company_name=existing_reg.company_name,
+            legal_identity=existing_reg.legal_identity,
+            geographic_location=existing_reg.geographic_location,
+            telephone_numbers=existing_reg.telephone_numbers,
+            business_activities=existing_reg.business_activities,
+            official_website=new_website_url,
+            responsible_person=existing_reg.responsible_person,
+            descriptions_and_notes=existing_reg.descriptions_and_notes,
+            job_advertisement_links=existing_reg.job_advertisement_links,
+            other_links_and_references=existing_reg.other_links_and_references,
+            contact_email_addresses=existing_reg.contact_email_addresses,
+            provenance_source="operator_edited",
+            research_date=existing_reg.research_date,
+            verification_status=(
+                "NEEDS_CORRECTION"
+                if (ctype == "WRONG_INITIAL_DOMAIN" and existing_reg.verification_status in ("OPERATOR_REVIEWED", "VERIFIED"))
+                else existing_reg.verification_status
+            ),
+            confidence_score=existing_reg.confidence_score,
+            evidence_urls=existing_reg.evidence_urls,
+            created_at=existing_reg.created_at,
+        )
+        reg_store.update_record_and_invalidate_reviews(
+            record=updated_reg,
+            fields_to_invalidate=fields_to_invalidate,
+            superseded_reason=f"domain_corrected_{ctype.lower()}:{old_domain}->{new_domain}",
+        )
+        now_iso = datetime.now(timezone.utc).isoformat()
+        website_rev = FieldReviewRecord(
+            candidate_id=candidate_id,
+            field_name="official_website",
+            approved_value=new_website_url,
+            value_checksum=compute_field_checksum(new_website_url),
+            review_state="OPERATOR_CORRECTED",
+            reviewed_at=now_iso,
+            source_type="operator_manual",
+            snapshot_id=None,
+            analysis_id=None,
+            evidence_url=new_website_url,
+            evidence_excerpt=None,
+            operator_note=f"Confirmed {ctype} domain correction ({old_domain} -> {new_domain}): {reason.strip()}",
+        )
+        reg_store.save_field_review(website_rev)
+
+    return RedirectResponse(
+        f"{redirect_base}?message={quote(msg)}",
         status_code=status.HTTP_303_SEE_OTHER,
     )
 
@@ -6736,6 +6967,13 @@ async def save_research_page_selection_action(
             f"/sales/candidates/{candidate_id}/research?error={quote('Snapshot not found or does not belong to this candidate.')}",
             status_code=status.HTTP_303_SEE_OTHER,
         )
+    from sales_engine.research.domain_migration import DomainMigrationStore
+    dm_store = DomainMigrationStore(svcs["cand_store"].db_path)
+    if not dm_store.is_snapshot_domain_compatible(candidate_id, snap.canonical_domain, cand.company_domain):
+        return RedirectResponse(
+            f"/sales/candidates/{candidate_id}/research?error={quote('Cannot save page selection for a snapshot on an incorrect or non-authorized domain.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
 
     act = (action or "save").strip().lower()
     if act == "restore":
@@ -6843,11 +7081,22 @@ async def analyze_candidate_snapshot_action(
             status_code=status.HTTP_303_SEE_OTHER,
         )
 
-    # Candidate and Snapshot Ownership Validation: reject cross-candidate snapshot reference
-    if target_snapshot.candidate_id != candidate_id or (cand.company_domain and target_snapshot.canonical_domain != cand.company_domain):
+    # Candidate and Snapshot Ownership & Domain Compatibility Validation
+    from sales_engine.research.domain_migration import DomainMigrationStore
+    dm_store = DomainMigrationStore(svcs["cand_store"].db_path)
+    if target_snapshot.candidate_id != candidate_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Cross-candidate snapshot reference prohibited. Snapshot belongs to '{target_snapshot.candidate_id}'.",
+        )
+    if not dm_store.is_snapshot_domain_compatible(candidate_id, target_snapshot.canonical_domain, cand.company_domain):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                f"Snapshot '{target_snapshot.snapshot_id}' belongs to non-authorized or rejected domain "
+                f"'{target_snapshot.canonical_domain}' (current authorized domain: "
+                f"'{dm_store.get_authorized_crawl_domain(candidate_id, cand.company_domain)}')."
+            ),
         )
 
     # Explicit server-side operator confirmation check
@@ -7602,7 +7851,15 @@ async def finalize_candidate_research_action(
             f"/sales/candidates/{candidate_id}/research?error={quote(err_msg)}",
             status_code=status.HTTP_303_SEE_OTHER,
         )
+    from sales_engine.research.domain_migration import DomainMigrationStore
+    dm_store = DomainMigrationStore(svcs["cand_store"].db_path)
+    cdom = getattr(cand, "company_domain", None) or getattr(cand, "domain", None) or ""
+    authorized_domain = dm_store.get_authorized_crawl_domain(candidate_id, cdom)
+    incorrect_domains = dm_store.get_incorrect_rejected_domains(candidate_id)
+
     latest_snapshot = snap_store.get_latest_snapshot(candidate_id)
+    if latest_snapshot and not dm_store.is_snapshot_domain_compatible(candidate_id, latest_snapshot.canonical_domain, cdom):
+        latest_snapshot = snap_store.get_latest_snapshot_for_domain(candidate_id, authorized_domain or cdom)
     latest_analysis = None
     if latest_snapshot:
         latest_analysis = snap_store.get_latest_analysis(candidate_id, snapshot_id=latest_snapshot.snapshot_id)
@@ -7615,6 +7872,8 @@ async def finalize_candidate_research_action(
         field_reviews=field_reviews,
         latest_snapshot=latest_snapshot,
         latest_analysis=latest_analysis,
+        authorized_domain=authorized_domain,
+        incorrect_domains=incorrect_domains,
     )
 
     if not is_eligible:

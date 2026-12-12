@@ -718,6 +718,33 @@ class ResearchSnapshotStore:
 
             return self._build_snapshot_from_row(conn, row, load_raw_html=load_raw_html)
 
+    def get_latest_snapshot_for_domain(
+        self,
+        candidate_id: str,
+        canonical_domain: str,
+        load_raw_html: bool = False,
+    ) -> Optional[ResearchSnapshot]:
+        """Retrieve the most recent snapshot for a candidate matching the given canonical/registrable domain."""
+        from sales_engine.research.domain_migration import is_same_registrable_domain, strip_www_prefix
+
+        target_norm = strip_www_prefix(canonical_domain)
+        if not target_norm:
+            return None
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM research_snapshots
+                WHERE candidate_id = ?
+                ORDER BY created_at DESC;
+                """,
+                (candidate_id,),
+            ).fetchall()
+            for row in rows:
+                row_dom = strip_www_prefix(row["canonical_domain"])
+                if row_dom and (row_dom == target_norm or is_same_registrable_domain(row_dom, target_norm)):
+                    return self._build_snapshot_from_row(conn, row, load_raw_html=load_raw_html)
+        return None
+
     def get_snapshot_by_id(self, snapshot_id: str, load_raw_html: bool = False) -> Optional[ResearchSnapshot]:
         """Retrieve a specific snapshot by its unique ID."""
         with self._get_connection() as conn:

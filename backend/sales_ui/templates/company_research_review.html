@@ -132,7 +132,8 @@
       <h1 class="page-title">Company Research &amp; Enrichment Review</h1>
       <p class="page-subtitle">
         Candidate: <strong style="color: var(--text-primary);">{{ research.company_name if research else candidate.company_name }}</strong> |
-        Domain: <code>{{ research.canonical_domain if research else (candidate.company_domain or 'Unverified website') }}</code> |
+        Domain: <code>{{ (domain_migration_view.active_canonical_domain if domain_migration_view and domain_migration_view.active_canonical_domain else (research.canonical_domain if research else (candidate.company_domain or 'Unverified website'))) }}</code>
+        <button type="button" class="btn btn-secondary" style="font-size: 0.72rem; padding: 0.12rem 0.45rem; margin-left: 0.25rem;" onclick="document.getElementById('rr-change-domain-modal').classList.add('active')">✏️ Change Official Domain</button> |
         Candidate ID: <code>{{ candidate.candidate_id }}</code>
         {% if current_record and (current_record.provenance_source == 'research_lead_excel' or 'excel' in current_record.provenance_source|lower) %}
           <span class="badge badge-info" style="margin-left: 0.5rem; font-size: 0.75rem;">📊 Source: Research Excel</span>
@@ -162,6 +163,84 @@
   {{ error }}
 </div>
 {% endif %}
+
+{% if proposed_domain_mismatch %}
+<div class="alert alert-warning" style="margin-bottom: 1.25rem; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem;">
+  <div>
+    <strong>⚠️ Official Website / Domain Mismatch:</strong>
+    Lead Register website <code>{{ proposed_domain_mismatch.proposed_website }}</code> (<code>{{ proposed_domain_mismatch.proposed_domain }}</code>) differs from registered domain <code>{{ proposed_domain_mismatch.current_domain }}</code>.
+  </div>
+  <button type="button" class="btn btn-primary" style="font-size: 0.8rem; padding: 0.3rem 0.65rem;" onclick="document.getElementById('rr-change-domain-modal').classList.add('active')">Change Official Domain</button>
+</div>
+{% endif %}
+
+<!-- Change Official Domain Modal (PHASE-02B-05B) -->
+<div id="rr-change-domain-modal" class="modal-overlay">
+  <div class="modal-card" style="max-width: 540px;">
+    <div class="modal-header">
+      <h3 class="modal-title">Change Official Domain</h3>
+    </div>
+    <form method="POST" action="/sales/candidates/{{ candidate.candidate_id }}/change-domain">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="return_to" value="research">
+      <div class="modal-body">
+        <div class="form-group">
+          <label class="form-label">Current Registered Domain</label>
+          <input type="text" class="form-control" value="{{ (domain_migration_view.active_canonical_domain if domain_migration_view and domain_migration_view.active_canonical_domain else candidate.company_domain) or 'None' }}" readonly>
+        </div>
+        <div class="form-group">
+          <label class="form-label">Proposed Official Website</label>
+          <input type="text" id="rr-cd-proposed-website" name="proposed_website" class="form-control" value="{{ proposed_domain_mismatch.proposed_website if proposed_domain_mismatch else '' }}" placeholder="https://www.company.it/" required oninput="rrUpdateNormTarget(this.value)">
+        </div>
+        <div class="form-group">
+          <label class="form-label">Normalized Target Domain</label>
+          <input type="text" id="rr-cd-normalized-target" class="form-control" value="{{ proposed_domain_mismatch.proposed_domain if proposed_domain_mismatch else '' }}" readonly>
+        </div>
+        <div class="form-group">
+          <label class="form-label">Correction Type</label>
+          <select name="correction_type" class="form-control" required>
+            <option value="WRONG_INITIAL_DOMAIN">WRONG_INITIAL_DOMAIN — Initial domain was incorrect (mark old domain INCORRECT_REJECTED)</option>
+            <option value="VERIFIED_MIGRATION">VERIFIED_MIGRATION — Company migrated websites (preserve old domain as HISTORICAL_ALIAS)</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label class="form-label">Reason for Correction</label>
+          <input type="text" name="reason" class="form-control" placeholder="e.g. Operator verified actual company website" required>
+        </div>
+        <div class="form-group">
+          <label class="form-label">Identity Verification Evidence</label>
+          <select name="evidence_type" class="form-control" style="margin-bottom: 0.4rem;">
+            <option value="OFFICIAL_WEBSITE_REFERENCE">Official Website Reference</option>
+            <option value="LEGAL_REGISTRATION_ID_MATCH">Legal Registration ID Match</option>
+            <option value="VAT_ID_MATCH">VAT / P.IVA Match</option>
+            <option value="EXISTING_APPROVED_RECORD_MATCH">Existing Approved Record Match</option>
+          </select>
+          <input type="text" name="evidence_detail" class="form-control" placeholder="Verification reference">
+        </div>
+        <div class="form-group" style="display: flex; align-items: flex-start; gap: 0.5rem;">
+          <input type="checkbox" id="rr-cd-operator-confirmed" name="operator_confirmed" value="1" required style="margin-top: 0.25rem;">
+          <label for="rr-cd-operator-confirmed" style="font-size: 0.84rem; margin: 0;">
+            I confirm this domain change preserves Candidate ID (<code>{{ candidate.candidate_id }}</code>) and updates authorized crawl/research scope.
+          </label>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" onclick="document.getElementById('rr-change-domain-modal').classList.remove('active')">Cancel</button>
+        <button type="submit" class="btn btn-primary">Confirm Domain Change</button>
+      </div>
+    </form>
+  </div>
+</div>
+<script>
+function rrUpdateNormTarget(rawVal) {
+  var el = document.getElementById('rr-cd-normalized-target');
+  if (!el) return;
+  var s = (rawVal || '').trim().toLowerCase();
+  s = s.replace(/^https?:\/\//, '').split('/')[0].split('?')[0].split('#')[0].split(':')[0];
+  if (s.startsWith('www.')) s = s.slice(4);
+  el.value = s;
+}
+</script>
 
 {% if research.is_dnc_or_restricted %}
 <div class="alert alert-warning" style="margin-bottom: 1.25rem; border-left: 5px solid #d9534f; background-color: #fdf7f7; color: #b52b27; padding: 1rem;">
