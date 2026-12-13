@@ -6094,6 +6094,21 @@ async def candidate_detail_view(
         domain_migration_view = None
         proposed_domain_mismatch = None
 
+    qual_assessment = None
+    try:
+        from sales_engine.research.domain_migration import DomainMigrationStore, strip_www_prefix
+        dm_qual = DomainMigrationStore(svcs["cand_store"].db_path)
+        reg_dom_qual = getattr(cand, "company_domain", None) or getattr(cand, "domain", None) or ""
+        active_dom_qual = dm_qual.get_authorized_crawl_domain(candidate_id, reg_dom_qual) or strip_www_prefix(reg_dom_qual)
+        snap_checksum_qual = getattr(latest_snapshot, "content_checksum", None) if latest_snapshot else None
+        qual_assessment = snap_store.get_latest_qualification_assessment(
+            candidate_id,
+            current_snapshot_checksum=snap_checksum_qual,
+            current_domain=active_dom_qual,
+        )
+    except Exception:
+        qual_assessment = None
+
     return render_console_template(
         request=request,
         name="candidate_detail.html",
@@ -6144,6 +6159,7 @@ async def candidate_detail_view(
             "exclusion_audit_events": exclusion_audit_events,
             "domain_migration_view": domain_migration_view,
             "proposed_domain_mismatch": proposed_domain_mismatch,
+            "qual_assessment": qual_assessment,
             "return_params": {
                 "queue": return_queue or "active",
                 "q": q or "",
@@ -8532,6 +8548,37 @@ async def batch_research_candidates_action(
     )
 
 
+@router.post("/candidates/{candidate_id}/qualify-assess")
+async def qualify_assess_candidate_action(
+    candidate_id: str,
+    csrf: None = Depends(validate_csrf),
+):
+    svcs = get_console_services()
+    cand = svcs["cand_store"].get_by_id(candidate_id)
+    if not cand:
+        raise HTTPException(status_code=404, detail="Candidate not found")
+
+    cdom = getattr(cand, "company_domain", None) or getattr(cand, "domain", None)
+    cname = getattr(cand, "company_name", None) or getattr(cand, "name", "")
+    if svcs["exclusion_store"].is_company_excluded(candidate_id=candidate_id, company_domain=cdom, company_name=cname):
+        err_msg = "Cannot evaluate qualification: Company is currently in the Excluded Companies Registry."
+        return RedirectResponse(f"/sales/candidates/{candidate_id}?error={quote(err_msg)}", status_code=status.HTTP_303_SEE_OTHER)
+
+    from sales_engine.leads.register_store import LeadRegisterStore
+    from sales_engine.research.company_qualification import evaluate_and_persist_company_qualification
+    from sales_engine.research.research_store import ResearchSnapshotStore
+
+    ok, msg, _ = evaluate_and_persist_company_qualification(
+        candidate_id=candidate_id,
+        cand_store=svcs["cand_store"],
+        reg_store=LeadRegisterStore(db_path=svcs["cand_store"].db_path),
+        snap_store=ResearchSnapshotStore(),
+        actor_id="operator",
+    )
+    param_key = "message" if ok else "error"
+    return RedirectResponse(f"/sales/candidates/{candidate_id}?{param_key}={quote(msg)}", status_code=status.HTTP_303_SEE_OTHER)
+
+
 @router.post("/candidates/{candidate_id}/qualify")
 async def qualify_candidate_action(candidate_id: str, csrf: None = Depends(validate_csrf)):
     svcs = get_console_services()
@@ -10195,6 +10242,7 @@ async def leads_view(
     paged_leads = filtered_leads[start_idx:end_idx]
 
     # Phase 4 Pagination Performance: Generate full copy payloads ONLY for leads on the current page
+    qual_snap_store = ResearchSnapshotStore()
     for item in paged_leads:
         if not item.get("is_invalid_id"):
             raw_c = item.get("_raw_cand")
@@ -10212,6 +10260,18 @@ async def leads_view(
             item["copy_ai_brief_text"] = generate_ai_brief_text(
                 raw_c, reg_rec, snap, r_info, res_info, strict_brief_gate=True
             )
+            try:
+                cid_item = item.get("candidate_id") or getattr(raw_c, "candidate_id", None)
+                snap_chk = getattr(snap, "content_checksum", None) if snap else None
+                cur_dom = getattr(raw_c, "company_domain", None) or getattr(raw_c, "domain", None)
+                qual_row = qual_snap_store.get_latest_qualification_assessment(
+                    cid_item,
+                    current_snapshot_checksum=snap_chk,
+                    current_domain=cur_dom,
+                ) if cid_item else None
+                item["qual_summary"] = qual_row or {"effective_status": "NOT_EVALUATED"}
+            except Exception:
+                item["qual_summary"] = {"effective_status": "NOT_EVALUATED"}
 
     return render_console_template(
         request=request,

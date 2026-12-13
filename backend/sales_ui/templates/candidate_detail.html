@@ -475,6 +475,71 @@
   </div>
   {% endif %}
 
+  <!-- Company Qualification (Proposed — PHASE-02D-02B) -->
+  <div class="card" style="margin-bottom: 1.25rem; padding: 1.25rem;" id="company-qualification-card">
+    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.75rem;">
+      <div>
+        <strong style="font-size: 1rem;">🎯 Company Qualification (Proposed Assessment)</strong>
+        {% if qual_assessment %}
+          <span class="badge {% if qual_assessment.effective_status == 'EVALUATED' %}badge-success{% elif qual_assessment.effective_status == 'OPERATOR_REVIEWED' %}badge-primary{% elif qual_assessment.effective_status == 'STALE' %}badge-warning{% else %}badge-secondary{% endif %}" style="margin-left: 0.4rem;">
+            {{ qual_assessment.effective_status }} (v{{ qual_assessment.assessment_version }})
+          </span>
+        {% else %}
+          <span class="badge badge-secondary" style="margin-left: 0.4rem;">NOT_EVALUATED</span>
+        {% endif %}
+      </div>
+      <form method="POST" action="/sales/candidates/{{ detail.candidate.candidate_id }}/qualify-assess" style="margin: 0;">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="btn btn-primary" style="font-size: 0.8rem; padding: 0.35rem 0.75rem;">
+          {% if qual_assessment %}🔄 Re-evaluate{% else %}⚡ Evaluate Company{% endif %}
+        </button>
+      </form>
+    </div>
+    {% if qual_assessment and qual_assessment.assessment %}
+      {% set qa = qual_assessment.assessment %}
+      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0.6rem; font-size: 0.82rem; margin-bottom: 0.75rem;">
+        <div><strong>Company Type / Industry:</strong> {{ qa.company_type }} ({{ qa.industry_and_entity_type }})</div>
+        <div><strong>Disciplines:</strong> {{ qa.engineering_disciplines|join(', ') if qa.engineering_disciplines else 'Unknown' }}</div>
+        <div><strong>CompanyTier (Proposed):</strong> <code>{{ qa.company_tier }}</code></div>
+        <div><strong>Scale &amp; Capacity:</strong> {{ qa.company_scale_and_capacity }}</div>
+        <div><strong>Project Complexity:</strong> {{ qa.project_complexity }}</div>
+        <div><strong>BIM Maturity:</strong> <code>{{ qa.bim_maturity }}</code></div>
+        <div><strong>Revit &amp; Digital:</strong> {{ qa.revit_and_digital_capabilities|join(', ') if qa.revit_and_digital_capabilities else 'Unknown' }}</div>
+        <div><strong>Strategic Relevance:</strong> {{ qa.strategic_relevance_score }}/100 (Fit: <strong>{{ qa.strategic_fit_band }}</strong>)</div>
+        <div><strong>Priority (Proposed):</strong> <code>{{ qa.priority_recommendation }}</code></div>
+        <div><strong>Confidence / Coverage:</strong> {{ '%.2f'|format(qa.evidence_confidence) }} / {{ '%.2f'|format(qa.evidence_coverage) }}</div>
+      </div>
+      <div style="font-size: 0.8rem; margin-bottom: 0.5rem;">
+        <strong>Relevant pyBIM Services:</strong>
+        {% if qa.relevant_service_details %}
+          {% for sd in qa.relevant_service_details %}
+            <span class="badge badge-info">{{ sd.service_id }} ({{ sd.approved_status }})</span>
+          {% endfor %}
+        {% else %}
+          <span style="color: var(--text-muted);">None matched</span>
+        {% endif %}
+      </div>
+      <div style="font-size: 0.8rem; margin-bottom: 0.5rem;">
+        <strong>Commercial Hypotheses:</strong>
+        {{ qa.potential_commercial_relationships|join(', ') if qa.potential_commercial_relationships else 'None' }}
+        {% if qa.missing_evidence %} &bull; <strong>Missing:</strong> {{ qa.missing_evidence|join(', ') }}{% endif %}
+        {% if qa.contradictory_evidence %} &bull; <strong style="color:#b91c1c;">Contradictions:</strong> {{ qa.contradictory_evidence|join('; ') }}{% endif %}
+      </div>
+      {% if qa.evidence_items %}
+      <details style="font-size: 0.78rem;">
+        <summary style="cursor: pointer; font-weight: 600;">Inspect Evidence Breakdown ({{ qa.evidence_items|length }} items: Observed Facts vs Inferences vs Hypotheses)</summary>
+        <ul style="margin: 0.4rem 0 0 1.1rem; padding: 0;">
+          {% for ei in qa.evidence_items %}
+          <li><span class="badge badge-secondary" style="font-size: 0.68rem;">{{ ei.category }}</span> {{ ei.claim }}{% if ei.source_url %} (<code>{{ ei.source_url }}</code>){% endif %}</li>
+          {% endfor %}
+        </ul>
+      </details>
+      {% endif %}
+    {% else %}
+      <p style="margin: 0; font-size: 0.82rem; color: var(--text-secondary);">No deterministic qualification assessment recorded yet. Click <strong>Evaluate Company</strong> to assess saved evidence (zero LLM calls).</p>
+    {% endif %}
+  </div>
+
   <!-- Quick Action Copy Toolbar -->
   <div class="card" style="margin-bottom: 1.25rem; padding: 1.25rem;">
     <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 1rem;">

@@ -456,3 +456,102 @@ def assess_company_qualification(
         knowledge_provenance=kb_prov_dict,
         auto_decision_applied=False,
     )
+
+
+def evaluate_and_persist_company_qualification(
+    *,
+    candidate_id: str,
+    cand_store: Any,
+    reg_store: Any,
+    snap_store: Any,
+    actor_id: str = "system",
+    knowledge_session: Optional[Any] = None,
+) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+    """
+    Runtime integration for PHASE-02D-02B:
+    - Uses DomainMigrationStore to exclude rejected-domain snapshots.
+    - Uses saved eligible website pages, reviewed 13-field records, and VALID provider proposals
+      (excluding QUARANTINED / unsupported AI claims).
+    - Zero LLM calls, zero approved-field overwrites, zero outreach status changes.
+    """
+    import hashlib
+    import json
+    from sales_engine.research.domain_migration import DomainMigrationStore
+
+    cand = cand_store.get_by_id(candidate_id)
+    if not cand:
+        return False, "Candidate not found.", None
+
+    cdom = getattr(cand, "company_domain", None) or getattr(cand, "domain", None) or ""
+    dm_store = DomainMigrationStore(cand_store.db_path)
+    auth_domain = dm_store.get_authorized_crawl_domain(candidate_id, cdom) or cdom
+
+    # Load compatible snapshot only (never rejected-domain snapshots!)
+    snap = None
+    if snap_store is not None and snap_store.db_path.exists():
+        snap = snap_store.get_latest_snapshot(candidate_id)
+        if snap and not dm_store.is_snapshot_domain_compatible(candidate_id, snap.canonical_domain, cdom):
+            snap = snap_store.get_latest_snapshot_for_domain(candidate_id, auth_domain)
+
+    pages = list(getattr(snap, "pages", None) or []) if snap else []
+    eligible_pages = [
+        p for p in pages
+        if getattr(p, "retrieval_status", "") == "FETCH_SUCCESS"
+        and (getattr(p, "cleaned_text", None) or "").strip()
+    ]
+
+    reg_record = reg_store.get_record(candidate_id) if reg_store else None
+    field_reviews = reg_store.get_field_reviews(candidate_id) if reg_store else {}
+    valid_reviews = {}
+    if reg_record and field_reviews:
+        for fn, rev in field_reviews.items():
+            if getattr(rev, "review_state", "") in ("OPERATOR_APPROVED", "OPERATOR_CORRECTED"):
+                valid_reviews[fn] = rev
+
+    proposals: List[Dict[str, Any]] = []
+    if snap and hasattr(snap_store, "list_provider_field_proposals"):
+        proposals = [
+            p for p in snap_store.list_provider_field_proposals(candidate_id, snap.snapshot_id)
+            if p.get("validation_status") == "VALID"
+        ]
+
+    profile = DiscoveryStrategyProfile()
+    assessment = assess_company_qualification(
+        candidate_id=candidate_id,
+        canonical_domain=auth_domain,
+        company_name=getattr(cand, "company_name", None) or auth_domain or candidate_id,
+        pages=eligible_pages,
+        reg_record=reg_record,
+        field_reviews=valid_reviews,
+        provider_proposals=proposals,
+        strategy_profile=profile,
+        knowledge_session=knowledge_session,
+    )
+    ass_dict = assessment.to_dict()
+
+    fp_payload = {
+        "snapshot_id": getattr(snap, "snapshot_id", None) if snap else None,
+        "snapshot_checksum": getattr(snap, "content_checksum", None) if snap else None,
+        "canonical_domain": auth_domain,
+        "reg_updated_at": getattr(reg_record, "updated_at", None) if reg_record else None,
+        "review_checksums": {fn: getattr(r, "value_checksum", "") for fn, r in sorted(valid_reviews.items())},
+        "proposal_ids": sorted(p.get("proposal_id", "") for p in proposals),
+    }
+    ev_fp = hashlib.sha256(json.dumps(fp_payload, sort_keys=True).encode("utf-8")).hexdigest()[:32]
+    kb_ver = (assessment.knowledge_provenance or {}).get("snapshot_id") or "default"
+    strat_ver = f"{profile.strategy_id}:{profile.version}"
+
+    saved = snap_store.save_qualification_assessment(
+        candidate_id=candidate_id,
+        snapshot_id=getattr(snap, "snapshot_id", None) if snap else None,
+        snapshot_checksum=getattr(snap, "content_checksum", None) if snap else None,
+        canonical_domain=auth_domain,
+        evidence_fingerprint=ev_fp,
+        knowledge_version=kb_ver,
+        strategy_version=strat_ver,
+        vocabulary_version=assessment.vocabulary_version,
+        assessment_dict=ass_dict,
+        evaluated_by=actor_id,
+        operator_review_status="OPERATOR_REVIEWED" if (reg_record and getattr(reg_record, "verification_status", "") in ("OPERATOR_REVIEWED", "VERIFIED")) else "UNREVIEWED",
+    )
+    return True, f"Company qualification evaluated ({saved['assessment_status']}, v{saved['assessment_version']}).", saved

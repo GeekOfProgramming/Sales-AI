@@ -93,3 +93,14 @@ Read-only verification against `GeekOfProgramming/pyBIM` (`development/pybim-con
 - **Master Commercial Baseline (`pyBIM_Master_Service_Catalog_v2.5.json`):** `62` service lines across `6` service families (`S1: 9, S2: 13, S3: 12, S4: 8, S5: 12, S6: 8`) and `3` cross-cutting packages (`34 user_confirmed_ready`, `18 catalogued_phase1`, `10 user_confirmed_conditional`).
 - **Website Editorial Structure (`lib/data/servicesPageData.js` & live `/services`):** Each language (`en`, `it`, `de`) publishes `3` high-level `coreCapabilities` cards (`Model Quality & Information Verification`, `Revit Automation & Parameter Management`, `Multidisciplinary BIM Coordination`), `3` `roadmap` phases (`Phase I: BIM Engineering Services`, `Phase II: pyBIM Cloud Connect`, `Phase III: Sovereign Enterprise Edge AI`), `4` `executionPipeline` steps, and `3` `engineeringOutcomes` columns, yielding `33` observed page headings per language.
 - **Reconciliation Invariant:** The `33` live website headings are marketing/editorial page sections, **not** a 1-to-1 enumeration of the `62` catalog service lines. Reconciliation preserves all `62` approved catalog services without treating the 33-heading editorial summary as service removals.
+
+---
+
+## 4. `PHASE-02D-02` Implementation Status
+
+- **`PHASE-02D-02A` (Completed):** Deterministic qualification engine in `sales_engine/research/company_qualification.py` (`assess_company_qualification`, `CompanyQualificationAssessment`, `QualificationEvidenceItem`), reusing `CompanyTier`, `BIMMaturity`, `StrategicRelevanceScorer`, `QualificationKnowledgeContract`, and multilingual vocabulary v1.0.0.
+- **`PHASE-02D-02B` (Completed):**
+  - Durable `company_qualification_assessments` table in `ResearchSnapshotStore` with idempotency, version history, and `STALE` detection.
+  - Zero-LLM `evaluate_and_persist_company_qualification()` excluding rejected-domain snapshots (`DomainMigrationStore`) and `QUARANTINED` provider proposals, and preserving all `OPERATOR_APPROVED` / `OPERATOR_CORRECTED` fields.
+  - Automatic post-research qualification trigger on `execute_company_analysis()` (`SUCCESS` with `reg_record`), plus authenticated `POST /sales/candidates/{candidate_id}/qualify-assess` (`Evaluate Company` / `Re-evaluate`), Candidate Detail `#company-qualification-card`, and Qualified Leads `qual_summary` badges (`NOT_EVALUATED`, `EVALUATED`, `INSUFFICIENT_EVIDENCE`, `STALE`, `OPERATOR_REVIEWED`) with zero GET-side DB writes and unchanged `Ready to Email` queue membership.
+- **Next:** `PHASE-02E`.

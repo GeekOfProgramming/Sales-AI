@@ -2221,6 +2221,39 @@ def execute_company_analysis(
         if pfp_rows:
             store.save_provider_field_proposals(pfp_rows)
 
+    # PHASE-02D-02B: Trigger deterministic qualification after eligible completed research
+    # without altering operator approvals or outreach status (zero LLM calls).
+    if rec.status == "SUCCESS" and hasattr(store, "save_qualification_assessment") and reg_record is not None:
+        try:
+            from sales_engine.research.company_qualification import assess_company_qualification
+            import hashlib as _hl
+            ass = assess_company_qualification(
+                candidate_id=candidate_id,
+                canonical_domain=snapshot.canonical_domain,
+                company_name=snapshot.company_name,
+                pages=eligible_pages,
+                reg_record=reg_record,
+                field_reviews=field_reviews,
+                provider_proposals=store.list_provider_field_proposals(candidate_id, snapshot.snapshot_id) if hasattr(store, "list_provider_field_proposals") else [],
+                knowledge_session=knowledge_session,
+            )
+            ass_d = ass.to_dict()
+            ev_fp = _hl.sha256(f"{snapshot.snapshot_id}:{snapshot.content_checksum}:{rec.analysis_id}".encode("utf-8")).hexdigest()[:32]
+            store.save_qualification_assessment(
+                candidate_id=candidate_id,
+                snapshot_id=snapshot.snapshot_id,
+                snapshot_checksum=snapshot.content_checksum,
+                canonical_domain=snapshot.canonical_domain,
+                evidence_fingerprint=ev_fp,
+                knowledge_version=(ass.knowledge_provenance or {}).get("snapshot_id") or "default",
+                strategy_version="default",
+                vocabulary_version=ass.vocabulary_version,
+                assessment_dict=ass_d,
+                evaluated_by=operator_id,
+            )
+        except Exception:
+            pass
+
     return rec
 
 

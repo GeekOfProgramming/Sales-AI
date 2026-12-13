@@ -341,6 +341,14 @@
                 Not Evaluated
               {% endif %}
             </div>
+            {% if l.qual_summary %}
+            <div style="font-size: 0.7rem; margin-top: 3px; padding-top: 2px; border-top: 1px dashed var(--border-color);">
+              <span class="badge badge-secondary" style="font-size: 0.65rem;">{{ l.qual_summary.effective_status }}</span>
+              {% if l.qual_summary.effective_status != 'NOT_EVALUATED' %}
+                <span>{{ l.qual_summary.company_type }} &bull; {{ l.qual_summary.company_tier }} &bull; Fit: {{ l.qual_summary.strategic_fit_band }} &bull; Pri: {{ l.qual_summary.priority_recommendation }}</span>
+              {% endif %}
+            </div>
+            {% endif %}
           </td>
 
           <!-- Research Readiness -->

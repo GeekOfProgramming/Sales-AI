@@ -406,6 +406,34 @@ class ResearchSnapshotStore:
 
                 CREATE INDEX IF NOT EXISTS idx_pfp_cand_snap
                     ON provider_field_proposals (candidate_id, snapshot_id, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS company_qualification_assessments (
+                    assessment_id TEXT PRIMARY KEY,
+                    assessment_version INTEGER NOT NULL DEFAULT 1,
+                    candidate_id TEXT NOT NULL,
+                    snapshot_id TEXT,
+                    snapshot_checksum TEXT,
+                    canonical_domain TEXT NOT NULL,
+                    evidence_fingerprint TEXT NOT NULL,
+                    knowledge_version TEXT,
+                    strategy_version TEXT,
+                    vocabulary_version TEXT,
+                    assessment_status TEXT NOT NULL,
+                    company_type TEXT NOT NULL,
+                    company_tier TEXT NOT NULL,
+                    strategic_relevance_score REAL NOT NULL,
+                    strategic_fit_band TEXT NOT NULL,
+                    priority_recommendation TEXT NOT NULL,
+                    evidence_confidence REAL NOT NULL,
+                    evidence_coverage REAL NOT NULL,
+                    assessment_json TEXT NOT NULL,
+                    operator_review_status TEXT NOT NULL DEFAULT 'UNREVIEWED',
+                    evaluated_by TEXT,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_qual_assess_cand
+                    ON company_qualification_assessments (candidate_id, assessment_version DESC, created_at DESC);
             """)
             self._ensure_incremental_columns(conn)
             # Migrate company_analysis_records for new columns if they do not exist
@@ -1469,6 +1497,165 @@ class ResearchSnapshotStore:
                 (proposal_id,),
             ).fetchone()
         return dict(row) if row else None
+
+    def save_qualification_assessment(
+        self,
+        *,
+        candidate_id: str,
+        snapshot_id: Optional[str],
+        snapshot_checksum: Optional[str],
+        canonical_domain: str,
+        evidence_fingerprint: str,
+        knowledge_version: Optional[str],
+        strategy_version: Optional[str],
+        vocabulary_version: Optional[str],
+        assessment_dict: Dict[str, Any],
+        evaluated_by: str = "system",
+        operator_review_status: str = "UNREVIEWED",
+    ) -> Dict[str, Any]:
+        """
+        Idempotently persist a qualification assessment.
+        - Identical (evidence_fingerprint, knowledge_version, strategy_version, vocabulary_version)
+          returns the existing assessment without creating a duplicate version.
+        - Changed evidence or policy marks prior assessments STALE (preserving them)
+          and increments assessment_version.
+        """
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            latest = conn.execute(
+                """
+                SELECT * FROM company_qualification_assessments
+                WHERE candidate_id = ?
+                ORDER BY assessment_version DESC, created_at DESC
+                LIMIT 1;
+                """,
+                (candidate_id,),
+            ).fetchone()
+            if latest and (
+                latest["evidence_fingerprint"] == evidence_fingerprint
+                and (latest["knowledge_version"] or "") == (knowledge_version or "")
+                and (latest["strategy_version"] or "") == (strategy_version or "")
+                and (latest["vocabulary_version"] or "") == (vocabulary_version or "")
+                and latest["assessment_status"] != "STALE"
+            ):
+                conn.commit()
+                d = dict(latest)
+                d["assessment"] = json.loads(d["assessment_json"])
+                d["idempotent_reused"] = True
+                return d
+
+            next_ver = (int(latest["assessment_version"]) + 1) if latest else 1
+            if latest:
+                conn.execute(
+                    """
+                    UPDATE company_qualification_assessments
+                    SET assessment_status = 'STALE'
+                    WHERE candidate_id = ? AND assessment_status != 'STALE';
+                    """,
+                    (candidate_id,),
+                )
+
+            has_sufficient = bool(
+                assessment_dict.get("evidence_confidence", 0.0) > 0.0
+                and (assessment_dict.get("company_type") or "unknown") != "unknown"
+            )
+            status_val = "EVALUATED" if has_sufficient else "INSUFFICIENT_EVIDENCE"
+            if operator_review_status == "OPERATOR_REVIEWED":
+                status_val = "OPERATOR_REVIEWED"
+
+            aid = f"qual_{uuid.uuid4().hex[:14]}"
+            conn.execute(
+                """
+                INSERT INTO company_qualification_assessments (
+                    assessment_id, assessment_version, candidate_id, snapshot_id, snapshot_checksum,
+                    canonical_domain, evidence_fingerprint, knowledge_version, strategy_version,
+                    vocabulary_version, assessment_status, company_type, company_tier,
+                    strategic_relevance_score, strategic_fit_band, priority_recommendation,
+                    evidence_confidence, evidence_coverage, assessment_json,
+                    operator_review_status, evaluated_by, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    aid,
+                    next_ver,
+                    candidate_id,
+                    snapshot_id,
+                    snapshot_checksum,
+                    canonical_domain,
+                    evidence_fingerprint,
+                    knowledge_version,
+                    strategy_version,
+                    vocabulary_version,
+                    status_val,
+                    str(assessment_dict.get("company_type") or "unknown"),
+                    str(assessment_dict.get("company_tier") or "unknown"),
+                    float(assessment_dict.get("strategic_relevance_score") or 0.0),
+                    str(assessment_dict.get("strategic_fit_band") or "low"),
+                    str(assessment_dict.get("priority_recommendation") or "UNASSIGNED"),
+                    float(assessment_dict.get("evidence_confidence") or 0.0),
+                    float(assessment_dict.get("evidence_coverage") or 0.0),
+                    json.dumps(assessment_dict, ensure_ascii=False),
+                    operator_review_status,
+                    evaluated_by,
+                    now_iso,
+                ),
+            )
+            conn.commit()
+        return {
+            "assessment_id": aid,
+            "assessment_version": next_ver,
+            "candidate_id": candidate_id,
+            "snapshot_id": snapshot_id,
+            "assessment_status": status_val,
+            "company_type": str(assessment_dict.get("company_type") or "unknown"),
+            "company_tier": str(assessment_dict.get("company_tier") or "unknown"),
+            "strategic_relevance_score": float(assessment_dict.get("strategic_relevance_score") or 0.0),
+            "strategic_fit_band": str(assessment_dict.get("strategic_fit_band") or "low"),
+            "priority_recommendation": str(assessment_dict.get("priority_recommendation") or "UNASSIGNED"),
+            "assessment": assessment_dict,
+            "idempotent_reused": False,
+        }
+
+    def get_latest_qualification_assessment(
+        self,
+        candidate_id: str,
+        *,
+        current_snapshot_checksum: Optional[str] = None,
+        current_domain: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Read-only lookup of the latest qualification assessment (zero DB mutations)."""
+        if not self.db_path.exists():
+            return None
+        with self._get_connection() as conn:
+            tbl = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='company_qualification_assessments';"
+            ).fetchone()
+            if not tbl:
+                return None
+            row = conn.execute(
+                """
+                SELECT * FROM company_qualification_assessments
+                WHERE candidate_id = ?
+                ORDER BY assessment_version DESC, created_at DESC
+                LIMIT 1;
+                """,
+                (candidate_id,),
+            ).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        try:
+            d["assessment"] = json.loads(d.get("assessment_json") or "{}")
+        except Exception:
+            d["assessment"] = {}
+        is_stale = d["assessment_status"] == "STALE"
+        if current_snapshot_checksum and d.get("snapshot_checksum") and d["snapshot_checksum"] != current_snapshot_checksum:
+            is_stale = True
+        if current_domain and d.get("canonical_domain") and d["canonical_domain"].lower() != current_domain.lower():
+            is_stale = True
+        d["effective_status"] = "STALE" if is_stale else d["assessment_status"]
+        return d
 
     def get_analysis_by_id(self, analysis_id: str) -> Optional[CompanyAnalysisRecord]:
         """Retrieve an analysis record by its ID."""

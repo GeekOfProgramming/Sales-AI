@@ -268,4 +268,11 @@
 
 - **Module:** [company_qualification.py](file:///C:/Sales-AI-Dev/SalesAI/sales_engine/research/company_qualification.py) (`assess_company_qualification`, `CompanyQualificationAssessment`, `QualificationEvidenceItem`).
 - **Reused Contracts:** `CompanyTier` / `BIMMaturity` (`sales_engine/candidates/models.py`), `score_strategic_relevance` (`40/30/20/5/5/0` weights), `QualificationKnowledgeContract` (62 services / 6 families / 3 packages, excluding withdrawn services), and multilingual vocabulary v1.0.0 (`IT/EN/DE/FR/NL`).
-- **Evidence & Uncertainty Semantics:** Preserves `CompanyTier.unknown` and `BIMMaturity.unknown` when scale/BIM evidence is absent; never invents headcount, revenue, or outsourcing demand; keeps `company_tier`, `strategic_relevance_score`, and `priority_recommendation` distinct; never auto-rejects or auto-approves (`auto_decision_applied=False`). Next: `PHASE-02D-02B` (Qualification Runtime & UI Integration).
+- **Evidence & Uncertainty Semantics:** Preserves `CompanyTier.unknown` and `BIMMaturity.unknown` when scale/BIM evidence is absent; never invents headcount, revenue, or outsourcing demand; keeps `company_tier`, `strategic_relevance_score`, and `priority_recommendation` distinct; never auto-rejects or auto-approves (`auto_decision_applied=False`).
+
+---
+
+## 14. `PHASE-02D-02B` Company Qualification Runtime & UI Integration
+
+- **Persistence & Idempotency:** Added `company_qualification_assessments` in [research_store.py](file:///C:/Sales-AI-Dev/SalesAI/sales_engine/research/research_store.py) with evidence/knowledge/strategy/vocabulary versioning, idempotent reuse on unchanged evidence, and `STALE` transition on snapshot/domain changes.
+- **Runtime & UI Integration:** Wired `evaluate_and_persist_company_qualification()` after completed eligible `execute_company_analysis()` runs, added zero-LLM `POST /sales/candidates/{candidate_id}/qualify-assess` + `#company-qualification-card` in Candidate Detail, and added compact `qual_summary` badges (`NOT_EVALUATED`, `EVALUATED`, `INSUFFICIENT_EVIDENCE`, `STALE`, `OPERATOR_REVIEWED`) in Qualified Leads without altering `Ready to Email` queue filtering or performing GET-side DB writes. Next: `PHASE-02E`.
