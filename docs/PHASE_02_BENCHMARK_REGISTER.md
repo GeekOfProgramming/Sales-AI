@@ -261,3 +261,11 @@
 - **Four Active Modes & Provider Switching:** Implemented `FULL_RESEARCH`, `MISSING_FIELDS`, `SELECTED_FIELDS`, and `CROSS_VERIFICATION` in [multi_provider_research.py](file:///C:/Sales-AI-Dev/SalesAI/sales_engine/research/multi_provider_research.py) and `company_analysis_service.py`, with explicit provider switching across the same saved snapshot and single cumulative budget cycle (no recrawl, no auto-fallback, no cycle reset).
 - **Field Proposals & Consolidation:** Added `provider_field_proposals` table in `ResearchSnapshotStore`, identical-source deduplication (`(source_url, source_content_sha256)`), conflict detection (`CONFLICTING_VALUE` without model voting), cross-verification outcomes (`SUPPORTED`, `CONTRADICTED`, `INSUFFICIENT_EVIDENCE`, `UNVERIFIABLE`), and explicit `/research/accept-proposal` UI action.
 - **Retained Open Items:** Native Gemini live verification, non-Gemini account entitlements, real browser UI QA, `AI_ASSISTED`/`HYBRID` Discovery runtime, selector late-page coverage, browser rendering security blocker, alias-aware governance checks, and historical financial exposure remain explicitly tracked. Next: `PHASE-02D-02`.
+
+---
+
+## 13. `PHASE-02D-02A` Intelligent Company Qualification Core
+
+- **Module:** [company_qualification.py](file:///C:/Sales-AI-Dev/SalesAI/sales_engine/research/company_qualification.py) (`assess_company_qualification`, `CompanyQualificationAssessment`, `QualificationEvidenceItem`).
+- **Reused Contracts:** `CompanyTier` / `BIMMaturity` (`sales_engine/candidates/models.py`), `score_strategic_relevance` (`40/30/20/5/5/0` weights), `QualificationKnowledgeContract` (62 services / 6 families / 3 packages, excluding withdrawn services), and multilingual vocabulary v1.0.0 (`IT/EN/DE/FR/NL`).
+- **Evidence & Uncertainty Semantics:** Preserves `CompanyTier.unknown` and `BIMMaturity.unknown` when scale/BIM evidence is absent; never invents headcount, revenue, or outsourcing demand; keeps `company_tier`, `strategic_relevance_score`, and `priority_recommendation` distinct; never auto-rejects or auto-approves (`auto_decision_applied=False`). Next: `PHASE-02D-02B` (Qualification Runtime & UI Integration).
