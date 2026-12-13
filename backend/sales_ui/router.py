@@ -6585,6 +6585,25 @@ async def candidate_research_view(
         field_coverage = None
         supplementary_plan = None
 
+    # Read-only Multi-Provider Field Proposals & Consolidation (PHASE-02M-05, zero DB mutations)
+    provider_proposals = []
+    consolidated_proposals = {}
+    research_13_fields_list: List[str] = []
+    try:
+        from sales_engine.research.intelligent_page_selector import RESEARCH_13_FIELDS
+        from sales_engine.research.multi_provider_research import consolidate_field_proposals
+        research_13_fields_list = list(RESEARCH_13_FIELDS)
+        if latest_snapshot and has_snap_db:
+            provider_proposals = snap_store.list_provider_field_proposals(candidate_id, latest_snapshot.snapshot_id)
+        consolidated_proposals = consolidate_field_proposals(
+            proposals=provider_proposals,
+            reg_record=current_reg,
+            field_reviews=valid_field_reviews,
+        )
+    except Exception:
+        provider_proposals = []
+        consolidated_proposals = {}
+
     return render_console_template(
         request=request,
         name="company_research_review.html",
@@ -6615,6 +6634,9 @@ async def candidate_research_view(
             "incremental_plan_view": incremental_plan_view,
             "field_coverage": field_coverage,
             "supplementary_plan": supplementary_plan,
+            "provider_proposals": provider_proposals,
+            "consolidated_proposals": consolidated_proposals,
+            "research_13_fields": research_13_fields_list,
             "frontier_view": frontier_view,
             "domain_migration_view": domain_migration_view,
             "proposed_domain_mismatch": proposed_domain_mismatch,
@@ -7240,8 +7262,9 @@ async def preview_research_estimate_action(
     )
 
     rmode = (research_mode or "MISSING_FIELDS").strip().upper()
-    if rmode in ("SELECTED_FIELDS", "CROSS_VERIFICATION"):
-        adm = {"admitted": False, "reason": f"Research mode '{rmode}' is prepared UI only and not yet enabled for live execution."}
+    from sales_engine.research.multi_provider_research import VALID_RESEARCH_MODES
+    if rmode not in VALID_RESEARCH_MODES:
+        adm = {"admitted": False, "reason": f"Invalid research mode '{research_mode}'."}
 
     auth_token = generate_analysis_auth_token(
         candidate_id=candidate_id,
@@ -7276,6 +7299,7 @@ async def analyze_candidate_snapshot_action(
     transport: Optional[str] = Form(None),
     research_mode: Optional[str] = Form(None),
     stage: str = Form("INITIAL"),
+    selected_fields: Optional[List[str]] = Form(None),
     supplementary_evidence_ids: Optional[List[str]] = Form(None),
     snapshot_id: Optional[str] = Form(None),
     auth_token: Optional[str] = Form(None),
@@ -7433,6 +7457,7 @@ async def analyze_candidate_snapshot_action(
             expected_selection_fingerprint=(selection_plan_fingerprint.strip() if selection_plan_fingerprint else None),
             transport=transport,
             research_mode=research_mode,
+            selected_fields=selected_fields,
             stage=eff_stage,
             selection_overrides=sel_override_an,
             reg_record=current_reg_an,
@@ -7461,6 +7486,87 @@ async def analyze_candidate_snapshot_action(
     msg = f"LLM analysis completed successfully ({rec.provider}/{rec.model}). Review proposed 13 fields below."
     return RedirectResponse(
         f"/sales/candidates/{candidate_id}/research?message={quote(msg)}",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+@router.post("/candidates/{candidate_id}/research/accept-proposal")
+async def accept_provider_proposal_action(
+    candidate_id: str,
+    proposal_id: str = Form(...),
+    operator_confirmed: str = Form("0"),
+    operator: OperatorUser = Depends(require_authenticated_operator),
+    csrf: None = Depends(validate_csrf),
+):
+    """
+    PHASE-02M-05: Explicit operator acceptance of a grounded provider-specific field proposal.
+    Never auto-finalizes; preserves provider/model provenance and source evidence.
+    """
+    from sales_engine.leads.register_models import FieldReviewRecord
+    from sales_engine.leads.register_store import LeadRegisterStore
+    from sales_engine.research.domain_migration import DomainMigrationStore
+    from sales_engine.research.research_store import ResearchSnapshotStore
+
+    if operator_confirmed != "1":
+        return RedirectResponse(
+            f"/sales/candidates/{candidate_id}/research?error={quote('Explicit operator confirmation is required to accept a proposal.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+    svcs = get_console_services()
+    cand = svcs["cand_store"].get_by_id(candidate_id)
+    if not cand:
+        raise HTTPException(status_code=404, detail="Candidate not found")
+    gov_block = _check_research_governance_block(svcs, cand)
+    if gov_block is not None:
+        return gov_block
+
+    snap_store = ResearchSnapshotStore(init_db=False)
+    prop = snap_store.get_provider_field_proposal_by_id(proposal_id)
+    if not prop or prop["candidate_id"] != candidate_id:
+        return RedirectResponse(
+            f"/sales/candidates/{candidate_id}/research?error={quote('Proposal not found for this candidate.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+    if prop.get("validation_status") == "QUARANTINED":
+        return RedirectResponse(
+            f"/sales/candidates/{candidate_id}/research?error={quote('Cannot accept a quarantined/unsupported claim.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+    snap = snap_store.get_snapshot_by_id(prop["snapshot_id"])
+    dm_store = DomainMigrationStore(svcs["cand_store"].db_path)
+    if not snap or not dm_store.is_snapshot_domain_compatible(candidate_id, snap.canonical_domain, cand.company_domain):
+        return RedirectResponse(
+            f"/sales/candidates/{candidate_id}/research?error={quote('Proposal belongs to an incompatible or rejected domain snapshot.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    fn = prop["field_name"]
+    val = str(prop.get("proposed_value") or "").strip()
+    reg_store = LeadRegisterStore(db_path=svcs["cand_store"].db_path)
+    rec = reg_store.get_explicit_record(candidate_id)
+    if rec and hasattr(rec, fn):
+        setattr(rec, fn, val)
+        rec.updated_at = datetime.now(timezone.utc).isoformat()
+        reg_store.save_record(rec)
+
+    frev = FieldReviewRecord(
+        candidate_id=candidate_id,
+        field_name=fn,
+        approved_value=val,
+        value_checksum=compute_field_checksum(val),
+        review_state="OPERATOR_APPROVED",
+        reviewed_at=datetime.now(timezone.utc).isoformat(),
+        source_type=f"llm_analysis:{prop['provider']}",
+        snapshot_id=prop["snapshot_id"],
+        analysis_id=prop["analysis_id"],
+        evidence_url=prop.get("source_url"),
+        evidence_excerpt=prop.get("evidence_excerpt"),
+        operator_note=f"Explicitly accepted {prop['provider']}/{prop['model']} proposal ({proposal_id})",
+    )
+    reg_store.save_field_review(frev)
+    prov_name = prop["provider"]
+    return RedirectResponse(
+        f"/sales/candidates/{candidate_id}/research?message={quote(f'Accepted {prov_name} proposal for {fn}.')}",
         status_code=status.HTTP_303_SEE_OTHER,
     )
 

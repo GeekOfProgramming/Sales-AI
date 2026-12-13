@@ -382,6 +382,30 @@ class ResearchSnapshotStore:
 
                 CREATE INDEX IF NOT EXISTS idx_research_plans_cand_snap
                     ON research_plans (candidate_id, snapshot_id, updated_at DESC);
+
+                CREATE TABLE IF NOT EXISTS provider_field_proposals (
+                    proposal_id TEXT PRIMARY KEY,
+                    candidate_id TEXT NOT NULL,
+                    snapshot_id TEXT NOT NULL,
+                    analysis_id TEXT NOT NULL,
+                    chunk_record_id TEXT,
+                    field_name TEXT NOT NULL,
+                    proposed_value TEXT,
+                    provider TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    transport TEXT,
+                    source_url TEXT,
+                    evidence_excerpt TEXT,
+                    source_content_sha256 TEXT,
+                    evidence_strength TEXT NOT NULL DEFAULT 'MODERATE',
+                    task_mode TEXT NOT NULL DEFAULT 'FULL_RESEARCH',
+                    validation_status TEXT NOT NULL DEFAULT 'VALID',
+                    verification_outcome TEXT,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_pfp_cand_snap
+                    ON provider_field_proposals (candidate_id, snapshot_id, created_at DESC);
             """)
             self._ensure_incremental_columns(conn)
             # Migrate company_analysis_records for new columns if they do not exist
@@ -1356,6 +1380,95 @@ class ResearchSnapshotStore:
             except Exception:
                 d[short_k] = []
         return d
+
+    def save_provider_field_proposals(self, proposals: List[Dict[str, Any]]) -> None:
+        """Persist immutable provider-specific field proposals (never auto-approves)."""
+        if not proposals:
+            return
+        with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            for p in proposals:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO provider_field_proposals (
+                        proposal_id, candidate_id, snapshot_id, analysis_id, chunk_record_id,
+                        field_name, proposed_value, provider, model, transport,
+                        source_url, evidence_excerpt, source_content_sha256,
+                        evidence_strength, task_mode, validation_status,
+                        verification_outcome, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        p.get("proposal_id") or f"pfp_{uuid.uuid4().hex[:14]}",
+                        p["candidate_id"],
+                        p["snapshot_id"],
+                        p["analysis_id"],
+                        p.get("chunk_record_id"),
+                        p["field_name"],
+                        p.get("proposed_value"),
+                        p["provider"],
+                        p["model"],
+                        p.get("transport"),
+                        p.get("source_url"),
+                        p.get("evidence_excerpt"),
+                        p.get("source_content_sha256"),
+                        p.get("evidence_strength") or "MODERATE",
+                        p.get("task_mode") or "FULL_RESEARCH",
+                        p.get("validation_status") or "VALID",
+                        p.get("verification_outcome"),
+                        p.get("created_at") or datetime.now(timezone.utc).isoformat(),
+                    ),
+                )
+            conn.commit()
+
+    def list_provider_field_proposals(
+        self,
+        candidate_id: str,
+        snapshot_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Read-only retrieval of provider-specific field proposals (zero DB mutations)."""
+        if not self.db_path.exists():
+            return []
+        with self._get_connection() as conn:
+            tbl = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='provider_field_proposals';"
+            ).fetchone()
+            if not tbl:
+                return []
+            if snapshot_id:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM provider_field_proposals
+                    WHERE candidate_id = ? AND snapshot_id = ?
+                    ORDER BY created_at DESC;
+                    """,
+                    (candidate_id, snapshot_id),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM provider_field_proposals
+                    WHERE candidate_id = ?
+                    ORDER BY created_at DESC;
+                    """,
+                    (candidate_id,),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_provider_field_proposal_by_id(self, proposal_id: str) -> Optional[Dict[str, Any]]:
+        if not self.db_path.exists():
+            return None
+        with self._get_connection() as conn:
+            tbl = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='provider_field_proposals';"
+            ).fetchone()
+            if not tbl:
+                return None
+            row = conn.execute(
+                "SELECT * FROM provider_field_proposals WHERE proposal_id = ?;",
+                (proposal_id,),
+            ).fetchone()
+        return dict(row) if row else None
 
     def get_analysis_by_id(self, analysis_id: str) -> Optional[CompanyAnalysisRecord]:
         """Retrieve an analysis record by its ID."""

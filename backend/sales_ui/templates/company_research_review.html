@@ -494,14 +494,27 @@ function rrUpdateNormTarget(rawVal) {
       </div>
       <div>
         <label class="form-label" style="font-size: 0.74rem;">Research Mode</label>
-        <select id="rrSelectMode" class="form-control" style="font-size: 0.78rem;" onchange="rrRefreshPreview()">
+        <select id="rrSelectMode" class="form-control" style="font-size: 0.78rem;" onchange="rrToggleSelectedFields(); rrRefreshPreview()">
           <option value="MISSING_FIELDS" {% if default_research_mode == 'MISSING_FIELDS' %}selected{% endif %}>MISSING_FIELDS (Default)</option>
           <option value="FULL_RESEARCH" {% if default_research_mode == 'FULL_RESEARCH' %}selected{% endif %}>FULL_RESEARCH</option>
-          <option value="SELECTED_FIELDS">SELECTED_FIELDS (Unavailable — PHASE-02D-01)</option>
-          <option value="CROSS_VERIFICATION">CROSS_VERIFICATION (Unavailable — PHASE-02M-05)</option>
+          <option value="SELECTED_FIELDS">SELECTED_FIELDS (Target Specific Fields)</option>
+          <option value="CROSS_VERIFICATION">CROSS_VERIFICATION (Verify Existing Claims)</option>
         </select>
       </div>
     </div>
+
+    {% if research_13_fields %}
+    <div id="rrSelectedFieldsBox" style="display: none; margin-bottom: 0.6rem; padding: 0.5rem; border-radius: 4px; background: var(--bg-card); border: 1px solid var(--border-color);">
+      <strong style="font-size: 0.76rem;">Target Fields for SELECTED_FIELDS / CROSS_VERIFICATION:</strong>
+      <div style="display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.35rem;">
+        {% for fn in research_13_fields %}
+        <label style="font-size: 0.73rem;">
+          <input type="checkbox" name="selected_fields" form="formAnalyzeLLM" value="{{ fn }}"> {{ fn }}
+        </label>
+        {% endfor %}
+      </div>
+    </div>
+    {% endif %}
 
     <!-- Provider-Aware Cost & Admission Preview (Zero Dispatch) -->
     <div style="display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center; padding: 0.45rem 0.6rem; border-radius: 4px; background: var(--bg-card); border: 1px solid var(--border-color); font-size: 0.78rem;">
@@ -605,10 +618,72 @@ function rrUpdateNormTarget(rawVal) {
         .catch(function() {});
     }
 
+    function rrToggleSelectedFields() {
+      var box = document.getElementById('rrSelectedFieldsBox');
+      var rm = document.getElementById('rrSelectMode');
+      if (box && rm) {
+        box.style.display = (rm.value === 'SELECTED_FIELDS' || rm.value === 'CROSS_VERIFICATION') ? 'block' : 'none';
+      }
+    }
+
     document.addEventListener('DOMContentLoaded', function() {
       rrSelectProvider('gemini');
+      rrToggleSelectedFields();
     });
   </script>
+  {% endif %}
+
+  {% if provider_proposals %}
+  <details style="margin-top: 0.75rem; padding: 0.65rem; border-radius: 6px; background: var(--bg-card); border: 1px solid var(--border-color); font-size: 0.78rem;" id="rrMultiProviderProposalsPanel">
+    <summary style="cursor: pointer; font-weight: 700;">
+      🔀 Multi-Provider Field Proposals &amp; Cross-Verification ({{ provider_proposals|length }} proposal(s))
+    </summary>
+    <div style="margin-top: 0.5rem; overflow-x: auto;">
+      <table class="data-table" style="font-size: 0.74rem;">
+        <thead>
+          <tr>
+            <th>Field</th>
+            <th>Consolidation</th>
+            <th>Provider / Model / Mode</th>
+            <th>Proposed Value &amp; Evidence</th>
+            <th>Outcome / Action</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for p in provider_proposals %}
+          {% set cons = consolidated_proposals.get(p.field_name, {}) %}
+          <tr>
+            <td><code>{{ p.field_name }}</code></td>
+            <td>
+              <span class="badge {% if cons.consolidation_status == 'CONFLICTING_VALUE' %}badge-danger{% elif cons.consolidation_status == 'OPERATOR_APPROVED' %}badge-success{% else %}badge-info{% endif %}">
+                {{ cons.consolidation_status|default('NEW_SUPPORTED_VALUE') }}
+              </span>
+            </td>
+            <td><code>{{ p.provider }}/{{ p.model }}</code><br><span style="color: var(--text-muted);">{{ p.task_mode }}</span></td>
+            <td>
+              <strong>{{ p.proposed_value }}</strong>
+              {% if p.evidence_excerpt %}<div style="color: var(--text-secondary);">{{ p.evidence_excerpt }}</div>{% endif %}
+              {% if p.source_url %}<div><code>{{ p.source_url }}</code></div>{% endif %}
+            </td>
+            <td>
+              {% if p.verification_outcome %}<span class="badge badge-warning">{{ p.verification_outcome }}</span><br>{% endif %}
+              {% if p.validation_status != 'QUARANTINED' %}
+              <form method="POST" action="/sales/candidates/{{ candidate.candidate_id }}/research/accept-proposal" style="margin-top: 0.25rem;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="proposal_id" value="{{ p.proposal_id }}">
+                <input type="hidden" name="operator_confirmed" value="1">
+                <button type="submit" class="btn btn-secondary" style="font-size: 0.7rem; padding: 0.15rem 0.45rem;">✅ Accept Proposal</button>
+              </form>
+              {% else %}
+              <span class="badge badge-danger">QUARANTINED</span>
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </details>
   {% endif %}
 
   {% if latest_analysis and latest_analysis.status not in ('SUCCESS', '') %}

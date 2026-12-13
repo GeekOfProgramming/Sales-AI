@@ -295,16 +295,16 @@ def test_03_runtime_admission_wiring_quota_uncertain_replay_and_domain_compat(tm
     env = _setup_env(tmp_path, monkeypatch)
     cid = env["cid"]
 
-    # 1. Unsupported research mode rejected fail-closed before any reservation/call
+    # 1. Invalid research mode rejected fail-closed before any reservation/call
     rec_mode = execute_company_analysis(
         snapshot=env["snap"],
         candidate_id=cid,
         provider_id="gemini",
         model="gemini-3.5-flash-lite",
         snapshot_store=env["snap_store"],
-        research_mode="CROSS_VERIFICATION",
+        research_mode="INVALID_NONEXISTENT_MODE",
     )
-    assert rec_mode.status == "UNSUPPORTED_MODE"
+    assert rec_mode.status == "FAILED"
 
     # 2. Non-Gemini provider blocked by evaluate_pre_dispatch_admission() before any HTTP call
     rec_groq = execute_company_analysis(

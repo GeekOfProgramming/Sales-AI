@@ -253,3 +253,11 @@
   - Title-only 6-page fixture (`STUDIO ALZATI` scale): `0` paid dispatches.
   - Partial/resume 3-page fixture (`EI BIM` scale): `1` initial call, `0` calls on identical resume, `1` fresh call on incompatible `MISSING_FIELDS` target.
 - **QA & Limitations:** `31 passed, 0 failed` across 7 isolated QA suites (`TestClient` + mocked providers; live browser QA deferred). Next: `PHASE-02M-05`.
+
+---
+
+## 12. `PHASE-02M-05` Multi-Provider Research, Field-Level Completion & Cross-Verification
+
+- **Four Active Modes & Provider Switching:** Implemented `FULL_RESEARCH`, `MISSING_FIELDS`, `SELECTED_FIELDS`, and `CROSS_VERIFICATION` in [multi_provider_research.py](file:///C:/Sales-AI-Dev/SalesAI/sales_engine/research/multi_provider_research.py) and `company_analysis_service.py`, with explicit provider switching across the same saved snapshot and single cumulative budget cycle (no recrawl, no auto-fallback, no cycle reset).
+- **Field Proposals & Consolidation:** Added `provider_field_proposals` table in `ResearchSnapshotStore`, identical-source deduplication (`(source_url, source_content_sha256)`), conflict detection (`CONFLICTING_VALUE` without model voting), cross-verification outcomes (`SUPPORTED`, `CONTRADICTED`, `INSUFFICIENT_EVIDENCE`, `UNVERIFIABLE`), and explicit `/research/accept-proposal` UI action.
+- **Retained Open Items:** Native Gemini live verification, non-Gemini account entitlements, real browser UI QA, `AI_ASSISTED`/`HYBRID` Discovery runtime, selector late-page coverage, browser rendering security blocker, alias-aware governance checks, and historical financial exposure remain explicitly tracked. Next: `PHASE-02D-02`.

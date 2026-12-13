@@ -770,6 +770,7 @@ def execute_company_analysis(
     approved_fields: Optional[Dict[str, Any]] = None,
     reg_record: Optional[Any] = None,
     field_reviews: Optional[Dict[str, Any]] = None,
+    claims_to_verify: Optional[Dict[str, str]] = None,
 ) -> CompanyAnalysisRecord:
     """
     Analyzes an existing immutable ResearchSnapshot using the LLM Gateway.
@@ -786,27 +787,17 @@ def execute_company_analysis(
     pid = provider_id.lower()
     effective_model = model or (DEFAULT_GEMINI_MODEL if pid == "gemini" else "default")
 
-    # 0A. Validate Research Mode (never silently substitute unimplemented modes)
+    # 0A. Validate Research Mode (never silently substitute modes)
+    from sales_engine.research.multi_provider_research import (
+        VALID_RESEARCH_MODES,
+        build_mode_task_instructions,
+        evaluate_cross_verification_outcome,
+        validate_selected_fields,
+    )
+
     if research_mode is not None:
         rmode = research_mode.strip().upper()
-        if rmode in ("SELECTED_FIELDS", "CROSS_VERIFICATION"):
-            rec = CompanyAnalysisRecord(
-                analysis_id=analysis_id,
-                candidate_id=candidate_id,
-                snapshot_id=snapshot.snapshot_id,
-                provider=pid,
-                model=effective_model,
-                created_at=now_iso,
-                status="UNSUPPORTED_MODE",
-                proposed_fields={},
-                diagnostic_info=(
-                    f"Research mode '{rmode}' is not yet enabled for live execution "
-                    f"(scheduled for PHASE-02D-01 / PHASE-02M-05). Zero budget reservations or provider calls were made."
-                ),
-            )
-            store.save_analysis_record(rec)
-            return rec
-        if rmode not in ("FULL_RESEARCH", "MISSING_FIELDS"):
+        if rmode not in VALID_RESEARCH_MODES:
             rec = CompanyAnalysisRecord(
                 analysis_id=analysis_id,
                 candidate_id=candidate_id,
@@ -820,6 +811,22 @@ def execute_company_analysis(
             )
             store.save_analysis_record(rec)
             return rec
+        if rmode == "SELECTED_FIELDS":
+            ok_sf, clean_sf, err_sf = validate_selected_fields(target_fields or selected_fields)
+            if not ok_sf:
+                rec = CompanyAnalysisRecord(
+                    analysis_id=analysis_id,
+                    candidate_id=candidate_id,
+                    snapshot_id=snapshot.snapshot_id,
+                    provider=pid,
+                    model=effective_model,
+                    created_at=now_iso,
+                    status="FAILED",
+                    proposed_fields={},
+                    diagnostic_info=err_sf or "Invalid selected fields.",
+                )
+                store.save_analysis_record(rec)
+                return rec
 
     # Optional frozen knowledge context binding (PHASE-02K-04; zero prompt/payload mutation)
     kb_prov_tag = ""
@@ -1401,8 +1408,12 @@ def execute_company_analysis(
                 chunk_hash=c_hash,
             )
             cp = checkpoint_map.get((c["chunk_index"], c_hash))
-            if cp and getattr(cp, "request_fingerprint", None) and cp.request_fingerprint != req_fp:
-                cp = None
+            if cp:
+                cp_rfp = getattr(cp, "request_fingerprint", None)
+                if cp_rfp and cp_rfp != req_fp:
+                    cp = None
+                elif cp_rfp is None and eff_rmode != "FULL_RESEARCH":
+                    cp = None
             if cp and cp.status == "COMPLETED":
                 is_valid, reject_reason = validate_chunk_checkpoint_integrity(
                     cp=cp,
@@ -1485,10 +1496,16 @@ def execute_company_analysis(
                 diag_msgs.append(f"Reached output token ceiling ({MAX_TOTAL_OUTPUT_TOKENS}).")
                 break
 
+            mode_instructions = build_mode_task_instructions(
+                research_mode=eff_rmode,
+                target_fields=eff_target_fields,
+                claims_to_verify=claims_to_verify,
+            )
             user_prompt = (
                 f"Analyze the following official website documents for '{snapshot.company_name}' "
                 f"(domain: {snapshot.canonical_domain}) [Chunk {c['chunk_index']}/{len(chunks)}] "
                 f"and extract the 13 Lead Register fields in JSON:\n\n"
+                f"{mode_instructions}\n\n"
                 f"{c['text']}\n\n"
                 f"Output valid JSON conforming to the schema."
             )
@@ -2152,6 +2169,58 @@ def execute_company_analysis(
         budget_status=final_budget_status,
     )
     store.save_analysis_record(rec)
+
+    # Persist immutable provider-specific field proposals (PHASE-02M-05; never auto-approves)
+    if aggregated_proposals and hasattr(store, "save_provider_field_proposals"):
+        url_sha_map: Dict[str, str] = {}
+        snap_urls: Set[str] = set()
+        for p_ev in (getattr(snapshot, "pages", None) or []):
+            for u_attr in (getattr(p_ev, "resolved_url", None), getattr(p_ev, "requested_url", None)):
+                if u_attr:
+                    snap_urls.add(u_attr)
+                    url_sha_map[u_attr] = getattr(p_ev, "body_content_sha256", None) or getattr(p_ev, "content_sha256", "") or ""
+        fields_to_record = set(eff_target_fields) if eff_rmode in ("SELECTED_FIELDS", "CROSS_VERIFICATION", "MISSING_FIELDS") else set(RESEARCH_13_FIELDS)
+        pfp_rows: List[Dict[str, Any]] = []
+        for fn, fmeta in aggregated_proposals.items():
+            if fn not in fields_to_record or not isinstance(fmeta, dict):
+                continue
+            val_str = str(fmeta.get("value") or "").strip()
+            src_u = str(fmeta.get("source_url") or "").strip()
+            exc_str = str(fmeta.get("evidence_excerpt") or "").strip()
+            is_q = bool(fmeta.get("quarantined"))
+            conf_f = float(fmeta.get("confidence") or 0.0)
+            ev_strength = "NONE" if is_q or not val_str or val_str == "Not Found" else ("STRONG" if (exc_str and src_u and conf_f >= 0.75) else "MODERATE")
+            ver_out = None
+            if eff_rmode == "CROSS_VERIFICATION":
+                existing_claim = (claims_to_verify or {}).get(fn) or (getattr(reg_record, fn, None) if reg_record is not None else None)
+                ver_res = evaluate_cross_verification_outcome(
+                    field_name=fn,
+                    existing_claim=existing_claim,
+                    model_proposal=fmeta,
+                    snapshot_urls=snap_urls if snap_urls else None,
+                )
+                ver_out = ver_res["outcome"]
+            pfp_rows.append({
+                "candidate_id": candidate_id,
+                "snapshot_id": snapshot.snapshot_id,
+                "analysis_id": analysis_id,
+                "field_name": fn,
+                "proposed_value": val_str,
+                "provider": pid,
+                "model": effective_model,
+                "transport": str(chunk_plan.get("transport") or "auto"),
+                "source_url": src_u,
+                "evidence_excerpt": exc_str,
+                "source_content_sha256": url_sha_map.get(src_u, ""),
+                "evidence_strength": ev_strength,
+                "task_mode": eff_rmode,
+                "validation_status": "QUARANTINED" if is_q else ("CONTRADICTED" if ver_out == "CONTRADICTED" else "VALID"),
+                "verification_outcome": ver_out,
+                "created_at": now_iso,
+            })
+        if pfp_rows:
+            store.save_provider_field_proposals(pfp_rows)
+
     return rec
 
 
