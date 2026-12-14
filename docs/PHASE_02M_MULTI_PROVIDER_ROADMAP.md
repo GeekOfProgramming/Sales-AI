@@ -189,3 +189,10 @@ Extend existing `sales_engine/llm_gateway/` without creating a competing gateway
 ## 9. `PHASE-02E` Traceability Prerequisite (Completed)
 
 - Implemented auditable Research Commits & Evidence/Token/Cost traceability (`sales_engine/research/research_commits.py`, additive `company_analysis_records` columns, `execute_company_analysis()` dispatch tracking, and read-only `#research-commits-history` UI in `company_research_review.html`) so `PHASE-02M-06` benchmarks can inspect exact dispatched evidence, retry history, and historical costs without double counting or live-price recomputation.
+
+---
+
+## 10. `PHASE-02M-06A` Six-Provider Benchmark Foundation (Completed, Mock-Verified Only)
+
+- Implemented [provider_benchmark.py](file:///C:/Sales-AI-Dev/SalesAI/sales_engine/research/provider_benchmark.py) and [PHASE_02M_06_PROVIDER_BENCHMARK.md](file:///C:/Sales-AI-Dev/SalesAI/docs/PHASE_02M_06_PROVIDER_BENCHMARK.md) with `8` frozen multilingual fixtures (`IT/EN/DE/FR/NL`), configurable `25/25/15/10/10/10/5` deterministic scoring, six-provider readiness matrix, and separate `PHASE-02M-06B` live execution bounds (`live_execution_authorized = False`).
+- Fixed `research_commits.py` so `CONFIRMED` reservation settlement (`confirmed_micro_usd`) reports `paid_equivalent_cost_usd` without being misrepresented as `actual_billed_cost_usd` (`UNKNOWN`). Next: `PHASE-02M-06B` (requires separate owner authorization).

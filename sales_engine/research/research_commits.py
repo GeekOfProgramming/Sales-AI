@@ -352,8 +352,10 @@ def build_research_commits_history(
             elif row.get("cost_estimate") is not None:
                 paid_equiv_usd = round(float(row["cost_estimate"]), 6)
 
-            if unique_res and all(r.get("usage_certainty") == "CONFIRMED" and r.get("confirmed_micro_usd") is not None for r in unique_res):
-                actual_billed_usd = round(sum(r["confirmed_micro_usd"] for r in unique_res) / 1_000_000.0, 6)
+            # Reservation settlement (confirmed_micro_usd) is local paid-equivalent accounting,
+            # NOT verified actual provider billing unless explicit provider billing evidence exists.
+            if unique_res and all(bool(r.get("billing_verified")) and r.get("actual_billed_micro_usd") is not None for r in unique_res):
+                actual_billed_usd = round(sum(r["actual_billed_micro_usd"] for r in unique_res) / 1_000_000.0, 6)
 
             for r in unique_res:
                 st = r.get("status")
