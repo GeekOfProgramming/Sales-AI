@@ -848,6 +848,10 @@ class DiscoveryRunner:
         strategy_version: Optional[int] = None,
         dry_run: bool = False,
         max_queries_budget: int = 5,
+        assessment_mode: str = "LOCAL",
+        analysis_provider: str = "gemini",
+        analysis_model: str = "gemini-3.5-flash-lite",
+        gateway_override: Optional[Any] = None,
     ) -> DiscoveryRun:
         """
         Executes discovery bounded by scope_id and frozen DiscoveryStrategyProfile version.
@@ -1138,17 +1142,41 @@ class DiscoveryRunner:
         finally:
             if obs_by_candidate:
                 evidence_store = StrategicEvidenceStore(db_path=self.scope_store.db_path)
+                if not hasattr(self, "last_hybrid_assessments"):
+                    self.last_hybrid_assessments = {}
+                eff_assess_mode = (assessment_mode or "LOCAL").strip().upper()
                 now_iso = datetime.now(timezone.utc).isoformat()
                 for cid_key, obs_list in obs_by_candidate.items():
                     cname, cdom = meta_by_candidate[cid_key]
-                    ev_record = score_candidate_strategically(
-                        candidate_id=cid_key,
-                        company_name=cname,
-                        domain=cdom,
-                        observations=obs_list,
-                        strategy=frozen_strategy,
-                        target_markets=scope.markets,
-                    )
+                    if eff_assess_mode in ("AI_ASSISTED", "HYBRID"):
+                        from sales_engine.discovery_v2.hybrid_discovery import assess_candidate_hybrid
+                        ev_record, ai_meta = assess_candidate_hybrid(
+                            assessment_mode=eff_assess_mode,
+                            candidate_id=cid_key,
+                            company_name=cname,
+                            domain=cdom,
+                            observations=obs_list,
+                            strategy=frozen_strategy,
+                            provider_id=analysis_provider,
+                            model_id=analysis_model,
+                            db_path=self.scope_store.db_path,
+                            gateway_override=gateway_override,
+                            target_markets=scope.markets,
+                        )
+                        self.last_hybrid_assessments[cid_key] = ai_meta
+                    else:
+                        ev_record = score_candidate_strategically(
+                            candidate_id=cid_key,
+                            company_name=cname,
+                            domain=cdom,
+                            observations=obs_list,
+                            strategy=frozen_strategy,
+                            target_markets=scope.markets,
+                        )
+                        self.last_hybrid_assessments[cid_key] = {
+                            "assessment_mode": "LOCAL",
+                            "ai_status": "NOT_REQUESTED",
+                        }
                     ev_record.run_id = run_id
                     ev_record.canonical_domain = cdom
                     ev_record.query_texts = list(queries_by_candidate.get(cid_key, []))

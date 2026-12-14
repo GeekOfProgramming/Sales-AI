@@ -3492,14 +3492,34 @@ async def trigger_discovery_run_action(
     eff_assess_mode = (assessment_mode or "LOCAL").strip().upper()
     if eff_assess_mode not in ("LOCAL", "AI_ASSISTED", "HYBRID"):
         raise HTTPException(status_code=400, detail=f"Invalid assessment_mode '{assessment_mode}'.")
-    if confirm_live and not is_preview and eff_assess_mode in ("AI_ASSISTED", "HYBRID"):
-        return RedirectResponse(
-            f"/sales/discovery?error={quote(f'Assessment mode {eff_assess_mode} is not yet enabled for live execution; never silently substituting LOCAL.')}",
-            status_code=status.HTTP_303_SEE_OTHER,
+
+    hybrid_preflight = None
+    if eff_assess_mode in ("AI_ASSISTED", "HYBRID"):
+        from sales_engine.discovery_v2.hybrid_discovery import estimate_hybrid_discovery_preflight
+        hybrid_preflight = estimate_hybrid_discovery_preflight(
+            provider_id=analysis_provider or "gemini",
+            model_id=analysis_model or "gemini-3.5-flash-lite",
+            db_path=store.db_path,
         )
+
+    if confirm_live and not is_preview and eff_assess_mode in ("AI_ASSISTED", "HYBRID"):
+        if not hybrid_preflight or not hybrid_preflight.get("admitted"):
+            reasons_txt = "; ".join((hybrid_preflight or {}).get("blocking_reasons") or ["Admission blocked"])
+            return RedirectResponse(
+                f"/sales/discovery?error={quote(f'Assessment mode {eff_assess_mode} BLOCKED ({reasons_txt}); never silently substituting LOCAL.')}",
+                status_code=status.HTTP_303_SEE_OTHER,
+            )
 
     if is_preview or not confirm_live:
         exclusions_str = ", ".join(applied_exclusions) if applied_exclusions else "None"
+        ai_preview_note = ""
+        if hybrid_preflight is not None:
+            ai_cost_txt = f"${hybrid_preflight['estimated_max_usd']:.6f}" if hybrid_preflight.get("estimated_max_usd") is not None else "UNKNOWN"
+            ai_adm_txt = "ADMITTED" if hybrid_preflight.get("admitted") else f"BLOCKED ({'; '.join(hybrid_preflight.get('blocking_reasons') or [])})"
+            ai_preview_note = (
+                f" • Assessment: {eff_assess_mode} ({hybrid_preflight['provider_id']}/{hybrid_preflight['model_id']}, "
+                f"AI Est: {ai_cost_txt}, Gate: {ai_adm_txt})"
+            )
         msg = (
             f"Query Preview Ready: \"{full_query}\" • "
             f"Category: {category or 'General'} • "
@@ -3508,7 +3528,7 @@ async def trigger_discovery_run_action(
             f"Brave Source: ENABLED • "
             f"Credential: {cred_state} • "
             f"Max Results: 10 • "
-            f"Est. Cost: ~$0.005 USD • "
+            f"Est. Cost: ~$0.005 USD{ai_preview_note} • "
             f"No network calls made."
         )
         redirect_params = {
