@@ -6620,6 +6620,27 @@ async def candidate_research_view(
         provider_proposals = []
         consolidated_proposals = {}
 
+    # Read-only Research Commits / Execution History (PHASE-02E, zero DB mutations)
+    commit_provider = (request.query_params.get("commit_provider") or "").strip()
+    commit_mode = (request.query_params.get("commit_mode") or "").strip()
+    commit_status = (request.query_params.get("commit_status") or "").strip()
+    research_commits_view = {"commits": [], "total_count": 0, "filtered_count": 0, "available_providers": [], "available_modes": [], "available_statuses": [], "cycle_summary": None}
+    try:
+        from sales_engine.research.research_commits import build_research_commits_history
+        from sales_engine.research.research_budget import ResearchBudgetStore
+        if has_snap_db:
+            b_store_ro = ResearchBudgetStore(db_path=snap_store.db_path)
+            research_commits_view = build_research_commits_history(
+                candidate_id=candidate_id,
+                snap_store=snap_store,
+                budget_store=b_store_ro,
+                provider_filter=commit_provider or None,
+                mode_filter=commit_mode or None,
+                status_filter=commit_status or None,
+            )
+    except Exception:
+        pass
+
     return render_console_template(
         request=request,
         name="company_research_review.html",
@@ -6657,6 +6678,10 @@ async def candidate_research_view(
             "domain_migration_view": domain_migration_view,
             "proposed_domain_mismatch": proposed_domain_mismatch,
             "rendering_availability": rendering_availability,
+            "research_commits_view": research_commits_view,
+            "commit_provider": commit_provider,
+            "commit_mode": commit_mode,
+            "commit_status": commit_status,
             "pipeline_status": pipeline_status,
             "chunk_stats": chunk_stats,
             "is_malformed_contact_email": is_malformed_contact_email(current_reg.contact_email_addresses if current_reg else None),

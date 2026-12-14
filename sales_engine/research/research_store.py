@@ -156,6 +156,24 @@ class CompanyAnalysisRecord:
     budget_level: Optional[str] = None
     authorized_cap_micro_usd: Optional[int] = None
     budget_status: Optional[Dict[str, Any]] = None
+    # PHASE-02E: Additive Research Commit & Traceability metadata (NULL on legacy rows)
+    research_commit_id: Optional[str] = None
+    plan_id: Optional[str] = None
+    batch_stage: Optional[str] = None
+    research_mode: Optional[str] = None
+    transport: Optional[str] = None
+    operator_id: Optional[str] = None
+    selection_plan_fingerprint: Optional[str] = None
+    request_fingerprint: Optional[str] = None
+    knowledge_version: Optional[str] = None
+    vocabulary_version: Optional[str] = None
+    pricing_version: Optional[str] = None
+    snapshot_checksum: Optional[str] = None
+    requested_fields: List[str] = field(default_factory=list)
+    planned_evidence_ids: List[str] = field(default_factory=list)
+    dispatched_evidence_ids: List[str] = field(default_factory=list)
+    dispatched_urls: List[str] = field(default_factory=list)
+    selected_not_dispatched_ids: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -436,6 +454,7 @@ class ResearchSnapshotStore:
                     ON company_qualification_assessments (candidate_id, assessment_version DESC, created_at DESC);
             """)
             self._ensure_incremental_columns(conn)
+            self._ensure_commit_columns(conn)
             # Migrate company_analysis_records for new columns if they do not exist
             cols_analysis = {r[1] for r in conn.execute("PRAGMA table_info(company_analysis_records);").fetchall()}
             if "analyzed_pages_count" not in cols_analysis:
@@ -980,6 +999,7 @@ class ResearchSnapshotStore:
         """
         with self._get_connection() as conn:
             self._ensure_incremental_columns(conn)
+            self._ensure_commit_columns(conn)
             conn.execute(
                 """
                 INSERT OR REPLACE INTO analysis_chunk_checkpoints (
@@ -1244,6 +1264,7 @@ class ResearchSnapshotStore:
     def save_analysis_record(self, record: CompanyAnalysisRecord) -> None:
         """Persist an LLM analysis record linked to a snapshot."""
         with self._get_connection() as conn:
+            self._ensure_commit_columns(conn)
             conn.execute(
                 """
                 INSERT OR REPLACE INTO company_analysis_records (
@@ -1252,8 +1273,14 @@ class ResearchSnapshotStore:
                     input_tokens, output_tokens, cost_estimate, diagnostic_info,
                     analyzed_pages_count, chunks_count, omitted_pages_count,
                     provider_calls_count, omitted_pages_reasons_json,
-                    cycle_id, budget_level, authorized_cap_micro_usd
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    cycle_id, budget_level, authorized_cap_micro_usd,
+                    research_commit_id, plan_id, batch_stage, research_mode,
+                    transport, operator_id, selection_plan_fingerprint,
+                    request_fingerprint, knowledge_version, vocabulary_version,
+                    pricing_version, snapshot_checksum, requested_fields_json,
+                    planned_evidence_ids_json, dispatched_evidence_ids_json,
+                    dispatched_urls_json, selected_not_dispatched_ids_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     record.analysis_id,
@@ -1277,9 +1304,52 @@ class ResearchSnapshotStore:
                     record.cycle_id,
                     record.budget_level,
                     record.authorized_cap_micro_usd,
+                    record.research_commit_id,
+                    record.plan_id,
+                    record.batch_stage,
+                    record.research_mode,
+                    record.transport,
+                    record.operator_id,
+                    record.selection_plan_fingerprint,
+                    record.request_fingerprint,
+                    record.knowledge_version,
+                    record.vocabulary_version,
+                    record.pricing_version,
+                    record.snapshot_checksum,
+                    json.dumps(record.requested_fields, ensure_ascii=False) if record.requested_fields else None,
+                    json.dumps(record.planned_evidence_ids, ensure_ascii=False) if record.planned_evidence_ids else None,
+                    json.dumps(record.dispatched_evidence_ids, ensure_ascii=False) if record.dispatched_evidence_ids else None,
+                    json.dumps(record.dispatched_urls, ensure_ascii=False) if record.dispatched_urls else None,
+                    json.dumps(record.selected_not_dispatched_ids, ensure_ascii=False) if record.selected_not_dispatched_ids else None,
                 ),
             )
             conn.commit()
+
+    def _ensure_commit_columns(self, conn: sqlite3.Connection) -> None:
+        """Idempotent additive migration for PHASE-02E Research Commit traceability columns."""
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(company_analysis_records);").fetchall()}
+        add_cols = (
+            ("research_commit_id", "TEXT"),
+            ("plan_id", "TEXT"),
+            ("batch_stage", "TEXT"),
+            ("research_mode", "TEXT"),
+            ("transport", "TEXT"),
+            ("operator_id", "TEXT"),
+            ("selection_plan_fingerprint", "TEXT"),
+            ("request_fingerprint", "TEXT"),
+            ("knowledge_version", "TEXT"),
+            ("vocabulary_version", "TEXT"),
+            ("pricing_version", "TEXT"),
+            ("snapshot_checksum", "TEXT"),
+            ("requested_fields_json", "TEXT"),
+            ("planned_evidence_ids_json", "TEXT"),
+            ("dispatched_evidence_ids_json", "TEXT"),
+            ("dispatched_urls_json", "TEXT"),
+            ("selected_not_dispatched_ids_json", "TEXT"),
+        )
+        for cname, ctype in add_cols:
+            if cname not in cols:
+                conn.execute(f"ALTER TABLE company_analysis_records ADD COLUMN {cname} {ctype};")
 
     def _ensure_incremental_columns(self, conn: sqlite3.Connection) -> None:
         """Idempotent additive migration for PHASE-02D-01 checkpoint identity columns."""

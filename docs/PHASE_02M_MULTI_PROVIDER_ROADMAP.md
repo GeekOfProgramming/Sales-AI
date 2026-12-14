@@ -183,3 +183,9 @@ Extend existing `sales_engine/llm_gateway/` without creating a competing gateway
   10. Actual billed cost & paid-price equivalent cost
   11. Rate-limit (`429`/`503`) behavior & retry/cooldown adherence
   12. Provider/model availability & schema compliance
+
+---
+
+## 9. `PHASE-02E` Traceability Prerequisite (Completed)
+
+- Implemented auditable Research Commits & Evidence/Token/Cost traceability (`sales_engine/research/research_commits.py`, additive `company_analysis_records` columns, `execute_company_analysis()` dispatch tracking, and read-only `#research-commits-history` UI in `company_research_review.html`) so `PHASE-02M-06` benchmarks can inspect exact dispatched evidence, retry history, and historical costs without double counting or live-price recomputation.

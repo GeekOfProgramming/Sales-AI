@@ -2101,6 +2101,129 @@ function rrUpdateNormTarget(rawVal) {
 </div>
 {% endif %}
 
+<!-- PHASE-02E: Research Commits & Execution History (Read-Only) -->
+<div class="card" id="research-commits-history" style="margin-top: 2rem; border: 1px solid var(--border-color);">
+  <div class="card-header" style="background-color: var(--bg-hover); border-bottom: 1px solid #cbd5e1; padding: 0.75rem 1.25rem; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem;">
+    <div>
+      <h4 style="margin: 0; font-size: 0.95rem; color: var(--text-primary); font-weight: 700;">
+        Research Commits / History ({{ research_commits_view.filtered_count if research_commits_view else 0 }}{% if research_commits_view and research_commits_view.total_count != research_commits_view.filtered_count %} of {{ research_commits_view.total_count }}{% endif %})
+      </h4>
+      {% if research_commits_view and research_commits_view.cycle_summary %}
+      <div style="font-size: 0.76rem; color: var(--text-secondary); margin-top: 0.2rem;">
+        Cycle <code>{{ research_commits_view.cycle_summary.cycle_id }}</code> &bull;
+        Level: <strong>{{ research_commits_view.cycle_summary.budget_level }}</strong> &bull;
+        Remaining Auth: <strong>{% if research_commits_view.cycle_summary.available_micro_usd is defined %}${{ "%.6f"|format(research_commits_view.cycle_summary.available_micro_usd / 1000000.0) }}{% else %}UNKNOWN{% endif %}</strong>
+      </div>
+      {% endif %}
+    </div>
+    <form method="GET" action="/sales/candidates/{{ candidate.candidate_id }}/research" style="display: flex; gap: 0.4rem; align-items: center; flex-wrap: wrap; margin: 0;">
+      <select name="commit_provider" class="form-control" style="font-size: 0.78rem; padding: 0.25rem 0.45rem; width: auto;">
+        <option value="">All Providers</option>
+        {% for p in (research_commits_view.available_providers if research_commits_view else []) %}
+        <option value="{{ p }}" {% if commit_provider == p %}selected{% endif %}>{{ p }}</option>
+        {% endfor %}
+      </select>
+      <select name="commit_mode" class="form-control" style="font-size: 0.78rem; padding: 0.25rem 0.45rem; width: auto;">
+        <option value="">All Modes</option>
+        {% for m in (research_commits_view.available_modes if research_commits_view else []) %}
+        <option value="{{ m }}" {% if commit_mode == m %}selected{% endif %}>{{ m }}</option>
+        {% endfor %}
+      </select>
+      <select name="commit_status" class="form-control" style="font-size: 0.78rem; padding: 0.25rem 0.45rem; width: auto;">
+        <option value="">All Statuses</option>
+        {% for st in (research_commits_view.available_statuses if research_commits_view else []) %}
+        <option value="{{ st }}" {% if commit_status == st %}selected{% endif %}>{{ st }}</option>
+        {% endfor %}
+      </select>
+      <button type="submit" class="btn btn-secondary" style="font-size: 0.78rem; padding: 0.25rem 0.6rem;">Filter</button>
+    </form>
+  </div>
+  <div class="card-body" style="padding: 0.75rem 1.25rem;">
+    {% if research_commits_view and research_commits_view.commits %}
+      {% for rc in research_commits_view.commits %}
+      <div class="research-commit-row" style="border: 1px solid var(--border-color); border-radius: 6px; padding: 0.75rem; margin-bottom: 0.75rem; background-color: var(--bg-card);">
+        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem;">
+          <div>
+            <code>{{ rc.research_commit_id }}</code>
+            <span class="badge {% if rc.status == 'SUCCESS' %}badge-success{% elif rc.status in ['FAILED', 'SECURITY_VIOLATION'] %}badge-danger{% else %}badge-warning{% endif %}" style="margin-left: 0.35rem;">{{ rc.status }}</span>
+            {% if rc.is_legacy_incomplete %}
+            <span class="badge badge-secondary" style="margin-left: 0.25rem;">LEGACY / INCOMPLETE METADATA</span>
+            {% endif %}
+            <span style="font-size: 0.8rem; color: var(--text-secondary); margin-left: 0.4rem;">
+              {{ rc.provider }} / <code>{{ rc.model }}</code> ({{ rc.transport }}) &bull; Mode: <strong>{{ rc.research_mode }}</strong>
+            </span>
+          </div>
+          <div style="font-size: 0.76rem; color: var(--text-secondary);">
+            {{ rc.created_at }} &bull; Dispatched Pages: <strong>{{ rc.dispatched_evidence|length }}</strong> &bull; Chunks: {{ rc.chunks_count }} &bull; Retries: {{ rc.retry_count }}
+          </div>
+        </div>
+
+        <div style="margin-top: 0.45rem; font-size: 0.78rem; display: flex; flex-wrap: wrap; gap: 0.9rem;">
+          <span>Est Tokens (in/out): <strong>{{ rc.tokens_and_costs.estimated_input_tokens }}</strong> / <strong>{{ rc.tokens_and_costs.estimated_output_tokens }}</strong></span>
+          <span>Confirmed Tokens (in/out): <strong>{{ rc.tokens_and_costs.confirmed_input_tokens }}</strong> / <strong>{{ rc.tokens_and_costs.confirmed_output_tokens }}</strong></span>
+          <span>Paid-Equiv Cost: <strong>{% if rc.tokens_and_costs.paid_equivalent_cost_usd != 'UNKNOWN' %}${{ "%.6f"|format(rc.tokens_and_costs.paid_equivalent_cost_usd) }}{% else %}UNKNOWN{% endif %}</strong></span>
+          <span>Actual Billed: <strong>{% if rc.tokens_and_costs.actual_billed_cost_usd != 'UNKNOWN' %}${{ "%.6f"|format(rc.tokens_and_costs.actual_billed_cost_usd) }}{% else %}UNKNOWN{% endif %}</strong></span>
+          <span>Uncertain Exposure: <strong>${{ "%.6f"|format(rc.tokens_and_costs.uncertain_exposure_micro_usd / 1000000.0) }}</strong></span>
+          {% if rc.qualification_ref %}
+          <span>Qualification Ref: <code>{{ rc.qualification_ref.assessment_id }}</code> ({{ rc.qualification_ref.assessment_status }}, v{{ rc.qualification_ref.assessment_version }})</span>
+          {% endif %}
+        </div>
+
+        <details style="margin-top: 0.5rem;">
+          <summary style="cursor: pointer; font-size: 0.78rem; color: #0369a1; font-weight: 600;">Inspect Evidence URLs, Proposals, Chunks &amp; Financial Traceability</summary>
+          <div style="margin-top: 0.5rem; font-size: 0.76rem; display: grid; gap: 0.5rem;">
+            <div>
+              <strong>Metadata:</strong>
+              Plan <code>{{ rc.plan_id or 'UNKNOWN' }}</code> ({{ rc.batch_stage }}) &bull;
+              KB: <code>{{ rc.knowledge_version }}</code> &bull;
+              Vocab: <code>{{ rc.vocabulary_version }}</code> &bull;
+              Pricing: <code>{{ rc.pricing_version }}</code> &bull;
+              Operator: <code>{{ rc.operator_id }}</code>
+            </div>
+            <div>
+              <strong>Actually Dispatched Evidence ({{ rc.dispatched_evidence|length }}{% if not rc.dispatch_verified %} — dispatch unverified{% endif %}):</strong>
+              {% if rc.dispatched_evidence %}
+              <ul style="margin: 0.2rem 0 0 1.2rem; padding: 0;">
+                {% for ev in rc.dispatched_evidence %}
+                <li><code>{{ ev.evidence_id }}</code> &mdash; <code>{{ ev.url }}</code> {% if ev.excerpt %}<span style="color: var(--text-secondary);">({{ ev.excerpt }})</span>{% endif %}</li>
+                {% endfor %}
+              </ul>
+              {% else %}
+              <span style="color: var(--text-secondary);">None established.</span>
+              {% endif %}
+            </div>
+            <div>
+              <strong>Selected Not Dispatched ({{ rc.selected_not_dispatched|length }}) &bull; Omitted ({{ rc.omitted_pages|length }}):</strong>
+              {% for ev in rc.selected_not_dispatched %}<code>{{ ev.evidence_id }}</code>{% if not loop.last %}, {% endif %}{% else %}None{% endfor %}
+            </div>
+            <div>
+              <strong>Requested Fields ({{ rc.requested_fields|length }}):</strong> {{ rc.requested_fields|join(', ') if rc.requested_fields else 'UNKNOWN' }}
+            </div>
+            <div>
+              <strong>Produced Field Proposals ({{ rc.field_proposals|length }}):</strong>
+              {% if rc.field_proposals %}
+              <ul style="margin: 0.2rem 0 0 1.2rem; padding: 0;">
+                {% for fp in rc.field_proposals %}
+                <li><code>{{ fp.field_name }}</code>: {{ fp.proposed_value }} [<strong>{{ fp.validation_status }}</strong>]</li>
+                {% endfor %}
+              </ul>
+              {% else %}
+              <span style="color: var(--text-secondary);">None</span>
+              {% endif %}
+            </div>
+            {% if rc.diagnostic_info %}
+            <div><strong>Diagnostics:</strong> <code>{{ rc.diagnostic_info }}</code></div>
+            {% endif %}
+          </div>
+        </details>
+      </div>
+      {% endfor %}
+    {% else %}
+      <p style="margin: 0; font-size: 0.85rem; color: var(--text-secondary);">No Research Commits recorded for this candidate yet.</p>
+    {% endif %}
+  </div>
+</div>
+
 {% if historical_snapshots and historical_snapshots|length > 0 %}
 <!-- Historical Snapshots Table -->
 <div class="card" style="margin-top: 2rem; border: 1px solid var(--border-color);">

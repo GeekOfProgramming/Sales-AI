@@ -1380,6 +1380,15 @@ def execute_company_analysis(
         diag_msgs: List[str] = []
         executed_chunks_count = 0
         resumed_chunks_count = 0
+        planned_evidence_ids: List[str] = []
+        dispatched_evidence_ids: List[str] = []
+        dispatched_urls: List[str] = []
+        first_req_fp: Optional[str] = None
+        ev_url_lookup = {
+            str(getattr(p, "evidence_id", "")): (getattr(p, "resolved_url", None) or getattr(p, "requested_url", None) or "")
+            for p in eligible_pages
+            if getattr(p, "evidence_id", None)
+        }
         stricter_cap_micro: Optional[int] = (
             usd_to_micro_floor(effective_budget_cap) if effective_budget_cap is not None else None
         )
@@ -1392,6 +1401,9 @@ def execute_company_analysis(
         for c in chunks:
             c_hash = hashlib.sha256(c["text"].encode("utf-8")).hexdigest()
             c_ev_ids = list(c.get("evidence_ids") or current_ev_ids)
+            for _eid in c_ev_ids:
+                if _eid not in planned_evidence_ids:
+                    planned_evidence_ids.append(_eid)
             req_fp = compute_request_fingerprint(
                 candidate_id=candidate_id,
                 snapshot_id=snapshot.snapshot_id,
@@ -1794,6 +1806,14 @@ def execute_company_analysis(
                 time.sleep(effective_inter_chunk_delay)
             try:
                 executed_chunks_count += 1
+                if first_req_fp is None:
+                    first_req_fp = req_fp
+                for _eid in c_ev_ids:
+                    if _eid not in dispatched_evidence_ids:
+                        dispatched_evidence_ids.append(_eid)
+                        _u = ev_url_lookup.get(_eid)
+                        if _u and _u not in dispatched_urls:
+                            dispatched_urls.append(_u)
                 resp: LLMResponse = gw.generate(req)
                 if not linked_quota_res_map:
                     try:
@@ -2167,6 +2187,23 @@ def execute_company_analysis(
         budget_level=cycle.budget_level,
         authorized_cap_micro_usd=cycle.authorized_cap_micro_usd,
         budget_status=final_budget_status,
+        research_commit_id=f"rc_{analysis_id}",
+        plan_id=active_plan_id,
+        batch_stage=eff_stage,
+        research_mode=eff_rmode,
+        transport=chunk_plan.get("transport"),
+        operator_id=operator_id,
+        selection_plan_fingerprint=sel_fp,
+        request_fingerprint=first_req_fp,
+        knowledge_version=kb_prov_tag.strip() or None,
+        vocabulary_version=plan_record.get("vocabulary_version") if isinstance(plan_record, dict) else None,
+        pricing_version=chunk_plan.get("pricing_version"),
+        snapshot_checksum=snapshot.content_checksum,
+        requested_fields=list(eff_target_fields),
+        planned_evidence_ids=planned_evidence_ids,
+        dispatched_evidence_ids=dispatched_evidence_ids,
+        dispatched_urls=dispatched_urls,
+        selected_not_dispatched_ids=[eid for eid in current_ev_ids if eid not in set(dispatched_evidence_ids)],
     )
     store.save_analysis_record(rec)
 
