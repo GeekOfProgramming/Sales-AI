@@ -3446,6 +3446,7 @@ async def trigger_discovery_run_action(
     analysis_provider: Optional[str] = Form("gemini"),
     analysis_model: Optional[str] = Form("gemini-3.5-flash-lite"),
     assessment_mode: str = Form("LOCAL"),
+    discovery_auth_id: Optional[str] = Form(None),
     csrf: None = Depends(validate_csrf),
 ):
     svcs = get_console_services()
@@ -3507,6 +3508,14 @@ async def trigger_discovery_run_action(
             reasons_txt = "; ".join((hybrid_preflight or {}).get("blocking_reasons") or ["Admission blocked"])
             return RedirectResponse(
                 f"/sales/discovery?error={quote(f'Assessment mode {eff_assess_mode} BLOCKED ({reasons_txt}); never silently substituting LOCAL.')}",
+                status_code=status.HTTP_303_SEE_OTHER,
+            )
+        from sales_engine.discovery_v2.hybrid_discovery import DiscoveryBudgetStore
+        d_auth_st = DiscoveryBudgetStore(db_path=store.db_path).get_authorization_status(discovery_auth_id or "")
+        req_micro = int((hybrid_preflight or {}).get("estimated_max_micro_usd") or 0)
+        if not d_auth_st or d_auth_st.get("status") != "ACTIVE" or int(d_auth_st.get("available_micro_usd") or 0) < req_micro:
+            return RedirectResponse(
+                f"/sales/discovery?error={quote(f'Assessment mode {eff_assess_mode} BLOCKED (DISCOVERY_AUTH_MISSING_OR_EXHAUSTED); never silently substituting LOCAL.')}",
                 status_code=status.HTTP_303_SEE_OTHER,
             )
 

@@ -851,6 +851,7 @@ class DiscoveryRunner:
         assessment_mode: str = "LOCAL",
         analysis_provider: str = "gemini",
         analysis_model: str = "gemini-3.5-flash-lite",
+        discovery_auth_id: Optional[str] = None,
         gateway_override: Optional[Any] = None,
     ) -> DiscoveryRun:
         """
@@ -1160,6 +1161,8 @@ class DiscoveryRunner:
                             provider_id=analysis_provider,
                             model_id=analysis_model,
                             db_path=self.scope_store.db_path,
+                            discovery_auth_id=discovery_auth_id,
+                            run_id=run_id,
                             gateway_override=gateway_override,
                             target_markets=scope.markets,
                         )

@@ -12,6 +12,7 @@ from pathlib import Path
 
 from sales_engine.candidates.candidate_store import CandidateStore
 from sales_engine.discovery_v2.hybrid_discovery import (
+    DiscoveryBudgetStore,
     assess_candidate_hybrid,
     estimate_hybrid_discovery_preflight,
 )
@@ -126,6 +127,15 @@ def test_orchestrator_hybrid_mode_mocked_and_invalid_json(tmp_path: Path, monkey
         def generate(self, req):
             return _FakeResp(valid=self.valid)
 
+    d_auth = DiscoveryBudgetStore(db_path=db_path).create_authorization(
+        run_id="run_orch_test",
+        operator_id="qa_operator",
+        provider_id="gemini",
+        model_id="gemini-3.5-flash-lite",
+        transport="openai_compatible",
+        assessment_mode="HYBRID",
+        max_authorized_micro_usd=50_000,
+    )
     run_ok = orch.run(
         "scope_hyb_01",
         fetcher_funcs={"brave_job_search": _fake_brave},
@@ -133,12 +143,13 @@ def test_orchestrator_hybrid_mode_mocked_and_invalid_json(tmp_path: Path, monkey
         assessment_mode="HYBRID",
         analysis_provider="gemini",
         analysis_model="gemini-3.5-flash-lite",
+        discovery_auth_id=d_auth.auth_id,
         gateway_override=_FakeGW(valid=True),
     )
     assert run_ok.status == "completed"
     cid = "cand:domain:studiotest-bim.it"
     hyb = orch.last_hybrid_assessments[cid]
-    assert hyb["ai_status"] == "SUCCESS"
+    assert hyb["ai_status"] == "SUCCESS", f"Unexpected hyb={hyb}"
     assert hyb["requires_operator_review"] is True
     assert hyb["ai_assessment"]["recommended_fit_band"] == "high_fit"
 
@@ -150,6 +161,7 @@ def test_orchestrator_hybrid_mode_mocked_and_invalid_json(tmp_path: Path, monkey
         assessment_mode="AI_ASSISTED",
         analysis_provider="gemini",
         analysis_model="gemini-3.5-flash-lite",
+        discovery_auth_id=d_auth.auth_id,
         gateway_override=_FakeGW(valid=False),
     )
     bad = orch.last_hybrid_assessments[cid]
