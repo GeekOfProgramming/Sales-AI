@@ -107,3 +107,77 @@ def test_02_execution_path_safety_parity_exclusions_and_legacy_compat(tmp_path: 
         company_domain=bm_excl.domain,
         company_name=bm_excl.company_name,
     ) is True
+
+
+def test_03_phase02f01_query_balance_multilingual_parity_and_negative_vs_missing():
+    from collections import Counter
+    from sales_engine.discovery.strategy_query_builder import build_strategy_query_plan
+    from sales_engine.discovery_v2.strategic_scorer import score_candidate_strategically
+    from sales_engine.discovery_v2.strategy_profile import DiscoveryStrategyProfile
+
+    profile = DiscoveryStrategyProfile()
+    plan = build_strategy_query_plan(
+        strategy=profile,
+        markets=["Italy", "United Kingdom", "Germany", "France", "Netherlands"],
+        languages=["it", "en", "de", "fr", "nl"],
+        max_queries=20,
+        dry_run=True,
+    )
+    assert len(plan.queries) == 20
+    assert plan.deduplicated_count == 0
+    assert Counter(q.intent_group for q in plan.queries) == {
+        "potential_engineering_customers": 4,
+        "technical_bim_partners": 4,
+        "project_engineering_demand": 4,
+        "digital_engineering_automation": 4,
+        "bim_recruitment_signals": 4,
+    }
+    assert Counter(q.market for q in plan.queries) == {
+        "Italy": 4,
+        "United Kingdom": 4,
+        "Germany": 4,
+        "France": 4,
+        "Netherlands": 4,
+    }
+    assert Counter(q.language for q in plan.queries) == {
+        "it": 4,
+        "en": 4,
+        "de": 4,
+        "fr": 4,
+        "nl": 4,
+    }
+
+    by_id = {f.fixture_id: f for f in FROZEN_BENCHMARK_FIXTURES}
+    ev_reseller = score_candidate_strategically(
+        candidate_id="bm_11_software_only_en",
+        company_name=by_id["bm_11_software_only_en"].company_name,
+        domain=by_id["bm_11_software_only_en"].domain,
+        observations=by_id["bm_11_software_only_en"].observations,
+        strategy=profile,
+    )
+    ev_neg = score_candidate_strategically(
+        candidate_id="bm_15_negated_bim_de",
+        company_name=by_id["bm_15_negated_bim_de"].company_name,
+        domain=by_id["bm_15_negated_bim_de"].domain,
+        observations=by_id["bm_15_negated_bim_de"].observations,
+        strategy=profile,
+    )
+    ev_poor = score_candidate_strategically(
+        candidate_id="bm_17_evidence_poor_it",
+        company_name=by_id["bm_17_evidence_poor_it"].company_name,
+        domain=by_id["bm_17_evidence_poor_it"].domain,
+        observations=by_id["bm_17_evidence_poor_it"].observations,
+        strategy=profile,
+    )
+    assert not any("Insufficient observed evidence" in r for r in ev_reseller.selection_reasons)
+    assert not any("Insufficient observed evidence" in r for r in ev_neg.selection_reasons)
+    assert any("Insufficient observed evidence" in r for r in ev_poor.selection_reasons)
+
+    ev_de_multi = score_candidate_strategically(
+        candidate_id="bm_03_multidisciplinary_de",
+        company_name=by_id["bm_03_multidisciplinary_de"].company_name,
+        domain=by_id["bm_03_multidisciplinary_de"].domain,
+        observations=by_id["bm_03_multidisciplinary_de"].observations,
+        strategy=profile,
+    )
+    assert ev_de_multi.strategic_fit_score >= 80

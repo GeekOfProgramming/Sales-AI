@@ -284,7 +284,12 @@ def score_candidate_strategically(
     else:
         entity_type = "company"
 
-    # 2. Match deduplicated industry & specialization signals
+    # 2. Match deduplicated industry & specialization signals (supplemented by canonical multilingual vocabulary)
+    vocab_res = analyze_text_with_vocabulary(
+        body_text=full_text,
+        url=urls[0] if urls else "",
+        knowledge_session=knowledge_session,
+    )
     matched_signals: List[str] = []
     weak_signals: List[str] = []
     missing_signals: List[str] = []
@@ -296,6 +301,26 @@ def score_candidate_strategically(
         if hits:
             industry_hits[ind_key] = list(dict.fromkeys(hits))
             matched_signals.extend(industry_hits[ind_key])
+
+    # Supplement multilingual discipline matches from canonical vocabulary (IT/EN/DE/FR/NL parity)
+    for vm in vocab_res.matches:
+        if vm.category == "engineering_discipline":
+            ind_key = (
+                "mep_engineering"
+                if "mep" in vm.concept_id or "hvac" in vm.concept_id
+                else "architecture"
+                if "arch" in vm.concept_id
+                else "structural_engineering"
+                if "struct" in vm.concept_id
+                else "infrastructure_engineering"
+                if "infra" in vm.concept_id
+                else "general_contractors"
+            )
+            bucket = industry_hits.setdefault(ind_key, [])
+            if vm.matched_text not in bucket:
+                bucket.append(vm.matched_text)
+            if vm.matched_text not in matched_signals:
+                matched_signals.append(vm.matched_text)
 
     partner_hits: List[str] = []
     for _pk, cfg in strategy.partner_profiles.items():
@@ -313,10 +338,19 @@ def score_candidate_strategically(
                 if s not in matched_signals:
                     matched_signals.append(s)
 
+    for vm in vocab_res.matches:
+        if vm.category == "bim_digital_capability" and vm.matched_text not in bim_hits:
+            bim_hits.append(vm.matched_text)
+            if vm.matched_text not in matched_signals:
+                matched_signals.append(vm.matched_text)
+
     demand_hits = [s for s in _PROVEN_DEMAND_SIGNALS if _term_present(full_text, s) and s.lower() not in contradictory_set]
     recruit_hits = [s for s in _RECRUITMENT_SIGNALS if _term_present(full_text, s) and s.lower() not in contradictory_set]
     auto_hits = [s for s in _AUTOMATION_CAPABILITY_SIGNALS if _term_present(full_text, s) and s.lower() not in contradictory_set]
     cap_hits = [s for s in _CAPACITY_SIGNALS if _term_present(full_text, s)]
+    for vm in vocab_res.matches:
+        if vm.category == "commercial_capacity" and vm.matched_text not in cap_hits:
+            cap_hits.append(vm.matched_text)
 
     # 3. Industry Classification (kept separate from relationship hypotheses)
     industry_label_map = {
@@ -404,7 +438,9 @@ def score_candidate_strategically(
 
         # F. business_contact_info
         w_cnt = weights["business_contact_info"]
-        has_contact_page = any("/contatt" in u.lower() or "/contact" in u.lower() for u in urls)
+        has_contact_page = any(
+            k in u.lower() for u in urls for k in ("/contatt", "/contact", "/kontakt", "/impressum")
+        )
         if has_contact_details or (has_official_site and has_contact_page):
             dim_points["business_contact_info"] = w_cnt
         elif observations and (has_official_site or (clean_domain and "." in clean_domain)):
@@ -468,10 +504,18 @@ def score_candidate_strategically(
         selection_reasons.append(f"Digital automation capability: {', '.join(auto_hits[:3])}")
     if is_hybrid_reseller:
         selection_reasons.append("Hybrid engineering & reseller entity (not auto-rejected)")
-    if contradictory:
-        selection_reasons.append(f"Negated/contradictory terms excluded from positive score: {', '.join(contradictory)}")
-    if not observations or (total_score == 0 and not negative_signals and entity_type == "company" and not contradictory):
+    has_obs_text = bool(observations and any((o.title or "").strip() or (o.snippet or "").strip() for o in observations))
+    if contradictory or vocab_res.negated_matches:
+        selection_reasons.append(f"Negated/contradictory terms excluded from positive score: {', '.join(contradictory) or 'negated vocabulary match'}")
+    if not has_obs_text:
         selection_reasons.append("Insufficient observed evidence (kept separate from negative fit)")
+    elif total_score == 0:
+        if contradictory or vocab_res.negated_matches:
+            selection_reasons.append("Observed negated/contradictory evidence (kept separate from missing evidence)")
+        elif negative_signals or entity_type != "company":
+            selection_reasons.append("Observed negative/non-target entity signals (kept separate from missing evidence)")
+        else:
+            selection_reasons.append("Low observed strategic relevance (unrelated content)")
 
     kb_prov = None
     kb_service_ids: List[str] = []
@@ -480,12 +524,6 @@ def score_candidate_strategically(
         if isinstance(kb_prov, dict):
             kb_service_ids = list(kb_prov.get("relevant_service_ids") or [])
 
-    # Actual runtime multilingual vocabulary analysis (no double-counting of score points)
-    vocab_res = analyze_text_with_vocabulary(
-        body_text=full_text,
-        url=urls[0] if urls else "",
-        knowledge_session=knowledge_session,
-    )
     matched_concepts_out: List[Dict[str, Any]] = [
         {
             "concept_id": m.concept_id,

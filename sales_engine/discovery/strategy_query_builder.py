@@ -265,37 +265,101 @@ def build_strategy_query_plan(
         if len(hard_neg_terms) >= 3:
             break
 
-    # Round-robin across markets, languages, and the 5 intent groups for balanced diversity
+    # Round-robin across the 5 intent groups and across markets/languages for balanced diversity
     candidates: List[PlannedStrategyQuery] = []
     seen_sigs: List[Set[str]] = []
     dedup_skipped = 0
 
-    raw_pool: List[Tuple[int, str, str, str, str, str]] = []
+    # Build per-intent-group buckets ordered so each market's native language is tried first
+    intent_buckets: Dict[str, List[Tuple[int, str, str, str, str, str]]] = {
+        ig: [] for ig in QUERY_INTENT_GROUPS
+    }
+    market_lang_pairs: List[Tuple[str, Dict[str, Any], str]] = []
     for market in eff_markets:
         reg = get_regional_settings(market)
-        lang_candidates = list(dict.fromkeys(explicit_langs or [reg["search_lang"]]))
-        for lang in lang_candidates:
-            templates = _MULTILINGUAL_TEMPLATES.get(lang, _MULTILINGUAL_TEMPLATES["en"])
-            lang_negs = _LANGUAGE_NEGATIVE_TERMS.get(lang, _LANGUAGE_NEGATIVE_TERMS["en"])[:2] if include_optional_negatives else []
-            for idx_g, intent_group in enumerate(QUERY_INTENT_GROUPS):
+        native_lang = reg["search_lang"]
+        if explicit_langs:
+            ordered_langs = ([native_lang] if native_lang in explicit_langs else []) + [
+                l for l in explicit_langs if l != native_lang
+            ]
+        else:
+            ordered_langs = [native_lang]
+        for lang in ordered_langs:
+            market_lang_pairs.append((market, reg, lang))
+
+    # Interleave market_lang_pairs by language-round so all markets get represented before repeating a market
+    _MARKET_NATIVE_LANG_HINTS = {
+        "netherlands": "nl",
+        "nederland": "nl",
+        "belgium": "nl",
+        "austria": "de",
+        "switzerland": "de",
+    }
+    max_langs_per_market = max((len(explicit_langs) if explicit_langs else 1), 1)
+    ordered_pairs: List[Tuple[str, Dict[str, Any], str]] = []
+    for l_idx in range(max_langs_per_market):
+        for m_idx, market in enumerate(eff_markets):
+            reg = get_regional_settings(market)
+            native_lang = _MARKET_NATIVE_LANG_HINTS.get(market.strip().lower(), reg["search_lang"])
+            if explicit_langs:
+                m_langs = ([native_lang] if native_lang in explicit_langs else []) + [
+                    l for l in explicit_langs if l != native_lang
+                ]
+            else:
+                m_langs = [native_lang]
+            if l_idx < len(m_langs):
+                ordered_pairs.append((market, reg, m_langs[l_idx]))
+
+    n_mkts = len(eff_markets)
+    native_pairs = ordered_pairs[:n_mkts]
+    extra_pairs = ordered_pairs[n_mkts:]
+    for idx_g, intent_group in enumerate(QUERY_INTENT_GROUPS):
+        rotated_pairs = (
+            (native_pairs[idx_g % n_mkts:] + native_pairs[:idx_g % n_mkts]) + extra_pairs
+            if native_pairs
+            else ordered_pairs
+        )
+        max_phrases = max(
+            len((_MULTILINGUAL_TEMPLATES.get(lang, _MULTILINGUAL_TEMPLATES["en"])).get(intent_group, []))
+            for _, _, lang in rotated_pairs
+        ) if rotated_pairs else 0
+        for idx_p in range(max_phrases):
+            for market, reg, lang in rotated_pairs:
+                templates = _MULTILINGUAL_TEMPLATES.get(lang, _MULTILINGUAL_TEMPLATES["en"])
                 phrases = templates.get(intent_group, [])
-                # Keep automation/digital engineering queries free of '-software' or over-broad training negatives
+                if idx_p >= len(phrases):
+                    continue
+                phrase = phrases[idx_p]
+                lang_negs = _LANGUAGE_NEGATIVE_TERMS.get(lang, _LANGUAGE_NEGATIVE_TERMS["en"])[:2] if include_optional_negatives else []
                 eff_negs = list(hard_neg_terms)
                 if intent_group != "digital_engineering_automation":
                     for ln in lang_negs:
                         if ln.lower() not in [t.lower() for t in eff_negs]:
                             eff_negs.append(ln)
                 neg_suffix = " ".join(eff_negs)
-                for idx_p, phrase in enumerate(phrases):
-                    geo_tok = market if market.lower() not in phrase.lower() else ""
-                    kw_tok = " ".join(company_name_keywords[:2]) if company_name_keywords and idx_p == 0 else ""
-                    core = " ".join(part for part in (phrase, kw_tok, geo_tok) if part).strip()
-                    full_q = f"{core} {neg_suffix}".strip() if neg_suffix else core
-                    priority = 100 - (idx_p * 10) - idx_g
-                    raw_pool.append((priority, intent_group, market, reg["country"], lang, full_q))
+                geo_tok = market if market.lower() not in phrase.lower() else ""
+                kw_tok = " ".join(company_name_keywords[:2]) if company_name_keywords and idx_p == 0 else ""
+                core = " ".join(part for part in (phrase, kw_tok, geo_tok) if part).strip()
+                full_q = f"{core} {neg_suffix}".strip() if neg_suffix else core
+                priority = 100 - (idx_p * 10) - idx_g
+                intent_buckets[intent_group].append((priority, intent_group, market, reg["country"], lang, full_q))
 
-    # Interleave intent groups so a small budget still covers multiple intent groups & languages
-    raw_pool.sort(key=lambda item: (-item[0], item[2], item[4], item[1]))
+    # True round-robin across all 5 intent groups until budget is reached
+    raw_pool: List[Tuple[int, str, str, str, str, str]] = []
+    bucket_iters = {ig: iter(intent_buckets[ig]) for ig in QUERY_INTENT_GROUPS}
+    while bucket_iters:
+        exhausted: List[str] = []
+        for ig in QUERY_INTENT_GROUPS:
+            it = bucket_iters.get(ig)
+            if it is None:
+                continue
+            nxt = next(it, None)
+            if nxt is None:
+                exhausted.append(ig)
+            else:
+                raw_pool.append(nxt)
+        for ig in exhausted:
+            bucket_iters.pop(ig, None)
 
     for priority, intent_group, market, country_code, lang, full_q in raw_pool:
         if len(candidates) >= budget:

@@ -290,4 +290,11 @@
 ## 16. `PHASE-02M-06A` Six-Provider Benchmark Foundation (Mock-Verified Only)
 
 - **Foundation ([provider_benchmark.py](file:///C:/Sales-AI-Dev/SalesAI/sales_engine/research/provider_benchmark.py), [PHASE_02M_06_PROVIDER_BENCHMARK.md](file:///C:/Sales-AI-Dev/SalesAI/docs/PHASE_02M_06_PROVIDER_BENCHMARK.md)):** `8` frozen synthetic fixtures (`IT/EN/DE/FR/NL`), configurable deterministic scoring (`25/25/15/10/10/10/5`), six-provider readiness matrix (`IMPLEMENTED` / `MOCK_VERIFIED` / `LIVE_VERIFICATION_PENDING` / `COMMERCIAL_ACTIVATION_BLOCKED`), no mocked provider ranking (`ranking_published=False`), and `PHASE-02M-06B` live bounds (`max_output_tokens=1200`, `max_requests=8`, unauthorized).
-- **Billing Certainty Fix ([research_commits.py](file:///C:/Sales-AI-Dev/SalesAI/sales_engine/research/research_commits.py)):** Ensured `CONFIRMED` reservation settlement (`confirmed_micro_usd`) populates `paid_equivalent_cost_usd` while `actual_billed_cost_usd` remains `UNKNOWN` unless explicit provider billing evidence exists. Next: `PHASE-02M-06B`.
+- **Billing Certainty Fix ([research_commits.py](file:///C:/Sales-AI-Dev/SalesAI/sales_engine/research/research_commits.py)):** Ensured `CONFIRMED` reservation settlement (`confirmed_micro_usd`) populates `paid_equivalent_cost_usd` while `actual_billed_cost_usd` remains `UNKNOWN` unless explicit provider billing evidence exists.
+
+---
+
+## 17. `PHASE-02F-01` Discovery Strategy Quality Closeout
+
+- **Query Budget Balance ([strategy_query_builder.py](file:///C:/Sales-AI-Dev/SalesAI/sales_engine/discovery/strategy_query_builder.py)):** Replaced priority-skewed sorting (`potential_engineering_customers: 16`, `technical_bim_partners: 4`, 3 intents starved; `France: 9`, `dedup: 9`) with round-robin market-rotated interleaving and `Netherlands -> nl` native hint: `5` intent groups x `4` queries, `5` markets x `4`, `5` languages x `4`, `0` duplicates (`20/20`).
+- **Multilingual Scoring & Evidence Wording ([strategic_scorer.py](file:///C:/Sales-AI-Dev/SalesAI/sales_engine/discovery_v2/strategic_scorer.py)):** Applied canonical `IT/EN/DE/FR/NL` vocabulary matches (`engineering_discipline`, `bim_digital_capability`, `commercial_capacity`) and `/kontakt`/`/impressum` contact detection (`bm_03_multidisciplinary_de`: `46 -> 87`; `bm_24_equiv_mep_nl`: `82 -> 87`; `P=1.0, R=1.0, FP=0, FN=0`). Separated observed negative/negated evidence (`bm_11`, `bm_15`) from `Insufficient observed evidence` (`bm_17`). Next: `PHASE-02F-02`.
