@@ -112,11 +112,11 @@
         <tr>
           <td style="font-weight: 600;">Six-Dimension Usage:</td>
           <td>
-            Confirmed Tokens: <code>{{ p.six_dimension_usage.confirmed_tokens }}</code> &bull;
+            Confirmed Tokens: <code>{{ p.six_dimension_usage.confirmed_tokens if p.six_dimension_usage.confirmed_tokens is not none else 'DATA UNAVAILABLE' }}</code> &bull;
             Paid-Eq Cost: <code>{{ '$%.6f'|format(p.six_dimension_usage.paid_equivalent_usd) if p.six_dimension_usage.paid_equivalent_usd is not none else 'UNKNOWN' }}</code> &bull;
             Actual Billed: <code>{{ '$%.6f'|format(p.six_dimension_usage.actual_billed_usd) if p.six_dimension_usage.actual_billed_usd is not none else 'UNKNOWN' }}</code><br>
-            Active Reserved: <code>${{ '%.6f'|format(p.six_dimension_usage.active_reserved_usd) }}</code> &bull;
-            Uncertain Exposure: <code>${{ '%.6f'|format(p.six_dimension_usage.uncertain_exposure_usd) }}</code>
+            Active Reserved: <code>{{ '$%.6f'|format(p.six_dimension_usage.active_reserved_usd) if p.six_dimension_usage.active_reserved_usd is not none else 'DATA UNAVAILABLE' }}</code> &bull;
+            Uncertain Exposure: <code>{{ '$%.6f'|format(p.six_dimension_usage.uncertain_exposure_usd) if p.six_dimension_usage.uncertain_exposure_usd is not none else 'DATA UNAVAILABLE' }}</code>
           </td>
         </tr>
       </tbody>

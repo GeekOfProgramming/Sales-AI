@@ -12476,9 +12476,13 @@ async def admin_ai_providers_view(
     quota_store = ProviderQuotaStore(snap_store.db_path, init_db=False)
     active_cfgs = acct_store.get_all_effective_configs(is_draft=False)
     draft_cfgs = acct_store.get_all_effective_configs(is_draft=True)
+    llm_db = Path(os.environ.get("SALESAI_LLM_USAGE_DB") or (Path(snap_store.db_path).parent.parent / "llm_usage.db"))
+    sales_db = Path(os.environ.get("SALES_OUTREACH_DB") or (Path(snap_store.db_path).parent.parent / "sales_outreach.db"))
     admin_view = build_admin_providers_view(
         account_configs=active_cfgs,
         quota_store=quota_store,
+        llm_db_path=llm_db,
+        sales_db_path=sales_db,
     )
     return render_console_template(
         request=request,
@@ -12550,6 +12554,46 @@ async def admin_ai_providers_save_action(
     return RedirectResponse(
         f"/sales/admin/ai-providers?{param}={quote(msg)}",
         status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+@router.get("/admin/financial-governance", response_class=HTMLResponse)
+async def admin_financial_governance_view(
+    request: Request,
+    page: int = 1,
+    page_size: int = 25,
+    provider: Optional[str] = None,
+    status_filter: Optional[str] = Query(None, alias="status"),
+    scope: Optional[str] = None,
+    admin: OperatorUser = Depends(require_admin_operator),
+):
+    """Administration -> Financial Governance (admin-only, read-only, zero DB mutations)."""
+    from sales_engine.llm_gateway.financial_governance import build_financial_governance_view
+    from sales_engine.research.research_store import ResearchSnapshotStore
+
+    snap_store = ResearchSnapshotStore(init_db=False)
+    research_db = Path(snap_store.db_path)
+    llm_db = Path(os.environ.get("SALESAI_LLM_USAGE_DB") or (research_db.parent.parent / "llm_usage.db"))
+    sales_db = Path(os.environ.get("SALES_OUTREACH_DB") or (research_db.parent.parent / "sales_outreach.db"))
+
+    gov_view = build_financial_governance_view(
+        sales_db_path=sales_db,
+        research_db_path=research_db,
+        llm_db_path=llm_db,
+        page=page,
+        page_size=page_size,
+        provider_filter=provider,
+        status_filter=status_filter,
+        scope_filter=scope,
+    )
+    return render_console_template(
+        request=request,
+        name="admin_financial_governance.html",
+        context={
+            "request": request,
+            "active_tab": "financial_governance",
+            "gov": gov_view,
+        },
     )
 
 

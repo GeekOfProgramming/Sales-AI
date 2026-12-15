@@ -1,0 +1,218 @@
+{% extends "base.html" %}
+{% block title %}Financial Governance — Administration{% endblock %}
+{% block content %}
+<div class="page-header" style="margin-bottom: 1.5rem;">
+  <div style="display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 1rem;">
+    <div>
+      <h1 class="page-title">Financial Governance</h1>
+      <p class="page-subtitle">
+        Read-only central financial view across Global (<code>llm_usage.db</code>), Company Research (<code>research_cache.sqlite3</code>), and Discovery (<code>sales_outreach.db</code>).
+        No double counting across correlated ledgers; UNKNOWN never coerced to zero.
+      </p>
+    </div>
+    <div style="display: flex; gap: 0.5rem;">
+      <a href="/sales/admin/ai-providers" class="btn btn-secondary">AI Providers &amp; Models</a>
+      <a href="/sales/settings" class="btn btn-secondary">Settings</a>
+    </div>
+  </div>
+</div>
+
+{% if gov.warnings %}
+<div class="alert alert-warning" style="margin-bottom: 1.25rem;">
+  <strong>Data Availability Warnings:</strong>
+  <ul style="margin: 0.25rem 0 0 1.2rem; padding: 0;">
+    {% for w in gov.warnings %}
+    <li>{{ w }}</li>
+    {% endfor %}
+  </ul>
+</div>
+{% endif %}
+
+<!-- A. OVERVIEW -->
+<div class="card" style="margin-bottom: 1.25rem; padding: 1rem; border: 1px solid var(--border-color);">
+  <h2 style="margin-top: 0; font-size: 1.05rem;">A. Global Financial Overview</h2>
+  <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 0.75rem; font-size: 0.85rem;">
+    <div><strong>Daily Cap:</strong> <code>${{ '%.2f'|format(gov.overview.daily_cap_usd) }}</code></div>
+    <div><strong>Monthly Cap:</strong> <code>${{ '%.2f'|format(gov.overview.monthly_cap_usd) }}</code></div>
+    <div><strong>Per-Request Cap:</strong> <code>${{ '%.2f'|format(gov.overview.per_request_cap_usd) }}</code></div>
+    <div><strong>Confirmed Tokens:</strong> <code>{{ gov.overview.confirmed_tokens if gov.overview.confirmed_tokens is not none else 'DATA UNAVAILABLE' }}</code></div>
+    <div><strong>Confirmed Paid-Eq Cost:</strong> <code>{{ '$%.6f'|format(gov.overview.confirmed_paid_eq_usd) if gov.overview.confirmed_paid_eq_usd is not none else 'DATA UNAVAILABLE' }}</code></div>
+    <div><strong>Actual Billed Cost:</strong> <code>{{ '$%.6f'|format(gov.overview.actual_billed_usd) if gov.overview.actual_billed_usd is not none else 'UNKNOWN' }}</code></div>
+    <div><strong>Active Reservations:</strong> <code>{{ '$%.6f'|format(gov.overview.active_reserved_usd) if gov.overview.active_reserved_usd is not none else 'DATA UNAVAILABLE' }}</code></div>
+    <div><strong>Uncertain Exposure:</strong> <code>{{ '$%.6f'|format(gov.overview.uncertain_exposure_usd) if gov.overview.uncertain_exposure_usd is not none else 'DATA UNAVAILABLE' }}</code></div>
+    <div><strong>Remaining Daily ({{ gov.overview.today_utc }}):</strong> <code>{{ '$%.6f'|format(gov.overview.remaining_daily_usd) if gov.overview.remaining_daily_usd is not none else 'DATA UNAVAILABLE' }}</code></div>
+    <div><strong>Remaining Monthly ({{ gov.overview.month_utc }}):</strong> <code>{{ '$%.6f'|format(gov.overview.remaining_monthly_usd) if gov.overview.remaining_monthly_usd is not none else 'DATA UNAVAILABLE' }}</code></div>
+    <div><strong>Unattributed Records:</strong> <code>{{ gov.overview.unattributed_count if gov.overview.unattributed_count is not none else 'DATA UNAVAILABLE' }}</code></div>
+  </div>
+</div>
+
+<!-- B. PROVIDERS AND MODELS -->
+<div class="card" style="margin-bottom: 1.25rem; padding: 1rem; border: 1px solid var(--border-color);">
+  <h2 style="margin-top: 0; font-size: 1.05rem;">B. Providers and Models</h2>
+  <table class="data-table" style="font-size: 0.8rem;">
+    <thead>
+      <tr>
+        <th>Provider</th>
+        <th>Confirmed Tokens</th>
+        <th>Paid-Eq Cost</th>
+        <th>Actual Billed</th>
+        <th>Active Reserved</th>
+        <th>Uncertain Exposure</th>
+        <th>Models</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for p in gov.providers %}
+      <tr>
+        <td><code>{{ p.provider_id }}</code></td>
+        <td>{{ p.confirmed_tokens if p.confirmed_tokens is not none else 'DATA UNAVAILABLE' }}</td>
+        <td>{{ '$%.6f'|format(p.paid_equivalent_usd) if p.paid_equivalent_usd is not none else 'DATA UNAVAILABLE' }}</td>
+        <td>{{ '$%.6f'|format(p.actual_billed_usd) if p.actual_billed_usd is not none else 'UNKNOWN' }}</td>
+        <td>{{ '$%.6f'|format(p.active_reserved_usd) if p.active_reserved_usd is not none else 'DATA UNAVAILABLE' }}</td>
+        <td>{{ '$%.6f'|format(p.uncertain_exposure_usd) if p.uncertain_exposure_usd is not none else 'DATA UNAVAILABLE' }}</td>
+        <td>
+          {% if p.models %}
+            {% for m in p.models %}
+              <div><code>{{ m.model_id }}</code> (tok={{ m.confirmed_tokens }}, paid={{ '$%.6f'|format(m.paid_equivalent_usd) }}, unc={{ '$%.6f'|format(m.uncertain_exposure_usd) }})</div>
+            {% endfor %}
+          {% else %}
+            <span style="color: var(--text-muted);">None</span>
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<!-- C. COMPANIES AND RESEARCH CYCLES -->
+<div class="card" style="margin-bottom: 1.25rem; padding: 1rem; border: 1px solid var(--border-color);">
+  <h2 style="margin-top: 0; font-size: 1.05rem;">C. Companies and Research Cycles</h2>
+  <table class="data-table" style="font-size: 0.8rem;">
+    <thead>
+      <tr>
+        <th>Company</th>
+        <th>Domain</th>
+        <th>Cycle ID</th>
+        <th>Tier</th>
+        <th>Ceiling</th>
+        <th>Confirmed</th>
+        <th>Active Reserved</th>
+        <th>Uncertain</th>
+        <th>Remaining</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for c in gov.cycles %}
+      <tr>
+        <td>{{ c.company_name }}</td>
+        <td><code>{{ c.domain }}</code></td>
+        <td><code>{{ c.cycle_id }}</code></td>
+        <td>{{ c.budget_level }}</td>
+        <td>${{ '%.6f'|format(c.authorized_ceiling_usd) }}</td>
+        <td>${{ '%.6f'|format(c.confirmed_usd) }}</td>
+        <td>${{ '%.6f'|format(c.active_reserved_usd) }}</td>
+        <td>${{ '%.6f'|format(c.uncertain_exposure_usd) }}</td>
+        <td>${{ '%.6f'|format(c.remaining_usd) }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="9" style="color: var(--text-muted);">No research budget cycles recorded.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<!-- D. DISCOVERY -->
+<div class="card" style="margin-bottom: 1.25rem; padding: 1rem; border: 1px solid var(--border-color);">
+  <h2 style="margin-top: 0; font-size: 1.05rem;">D. Discovery AI Runs</h2>
+  <table class="data-table" style="font-size: 0.8rem;">
+    <thead>
+      <tr>
+        <th>Run ID</th>
+        <th>Provider / Model</th>
+        <th>Authorized</th>
+        <th>Active Reserved</th>
+        <th>Confirmed</th>
+        <th>Uncertain</th>
+        <th>Remaining</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for d in gov.discovery_runs %}
+      <tr>
+        <td><code>{{ d.run_id }}</code></td>
+        <td><code>{{ d.provider_id }}</code> / <code>{{ d.model_id }}</code></td>
+        <td>${{ '%.6f'|format(d.authorized_usd) }}</td>
+        <td>${{ '%.6f'|format(d.active_reserved_usd) }}</td>
+        <td>${{ '%.6f'|format(d.confirmed_usd) }}</td>
+        <td>${{ '%.6f'|format(d.uncertain_exposure_usd) }}</td>
+        <td>${{ '%.6f'|format(d.remaining_usd) }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="7" style="color: var(--text-muted);">No discovery AI authorizations recorded.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<!-- E. ATTEMPT HISTORY -->
+<div class="card" style="padding: 1rem; border: 1px solid var(--border-color);">
+  <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.75rem; margin-bottom: 0.75rem;">
+    <h2 style="margin: 0; font-size: 1.05rem;">E. Attempt History ({{ gov.pagination.total_items }})</h2>
+    <form method="GET" action="/sales/admin/financial-governance" style="display: flex; gap: 0.4rem; flex-wrap: wrap; font-size: 0.78rem;">
+      <input type="text" name="provider" placeholder="Provider" value="{{ gov.filters.provider }}" class="form-control" style="width: 110px;">
+      <input type="text" name="status" placeholder="Status" value="{{ gov.filters.status }}" class="form-control" style="width: 130px;">
+      <select name="scope" class="form-control" style="width: 120px;">
+        <option value="">All Scopes</option>
+        <option value="RESEARCH" {% if gov.filters.scope == 'RESEARCH' %}selected{% endif %}>RESEARCH</option>
+        <option value="DISCOVERY" {% if gov.filters.scope == 'DISCOVERY' %}selected{% endif %}>DISCOVERY</option>
+        <option value="GLOBAL" {% if gov.filters.scope == 'GLOBAL' %}selected{% endif %}>GLOBAL</option>
+      </select>
+      <button type="submit" class="btn btn-secondary" style="padding: 0.25rem 0.6rem;">Filter</button>
+    </form>
+  </div>
+  <table class="data-table" style="font-size: 0.76rem;">
+    <thead>
+      <tr>
+        <th>Attempt / Correlation</th>
+        <th>Scope / Target</th>
+        <th>Provider / Model / Transport</th>
+        <th>Timestamp</th>
+        <th>Status</th>
+        <th>Tokens (Est / Conf)</th>
+        <th>Reserved</th>
+        <th>Paid-Eq / Billed</th>
+        <th>Pricing / Error</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for a in gov.attempts %}
+      <tr>
+        <td><code>{{ a.attempt_id }}</code><br><small>{{ a.correlation_id }}</small></td>
+        <td>{{ a.scope }}<br><small>{{ a.target }}</small></td>
+        <td><code>{{ a.provider_id }}</code> / <code>{{ a.model_id }}</code><br><small>{{ a.transport }}</small></td>
+        <td><small>{{ a.timestamp }}</small></td>
+        <td><code>{{ a.status }}</code></td>
+        <td>{{ a.est_tokens if a.est_tokens is not none else 'UNKNOWN' }} / {{ a.confirmed_tokens if a.confirmed_tokens is not none else 'UNKNOWN' }}</td>
+        <td>{{ '$%.6f'|format(a.reserved_usd) if a.reserved_usd is not none else 'UNKNOWN' }}</td>
+        <td>{{ '$%.6f'|format(a.paid_equivalent_usd) if a.paid_equivalent_usd is not none else 'UNKNOWN' }} / {{ '$%.6f'|format(a.actual_billed_usd) if a.actual_billed_usd is not none else 'UNKNOWN' }}</td>
+        <td><small>{{ a.pricing_provenance }}<br>{{ a.error_classification }}</small></td>
+      </tr>
+      {% else %}
+      <tr><td colspan="9" style="color: var(--text-muted);">No matching attempts.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <div style="margin-top: 0.75rem; font-size: 0.8rem; display: flex; justify-content: space-between;">
+    <span>Page {{ gov.pagination.page }} of {{ gov.pagination.total_pages }}</span>
+    <span>
+      {% if gov.pagination.page > 1 %}
+      <a href="?page={{ gov.pagination.page - 1 }}&provider={{ gov.filters.provider }}&status={{ gov.filters.status }}&scope={{ gov.filters.scope }}">Prev</a>
+      {% endif %}
+      {% if gov.pagination.page < gov.pagination.total_pages %}
+      <a href="?page={{ gov.pagination.page + 1 }}&provider={{ gov.filters.provider }}&status={{ gov.filters.status }}&scope={{ gov.filters.scope }}" style="margin-left: 0.5rem;">Next</a>
+      {% endif %}
+    </span>
+  </div>
+</div>
+{% endblock %}

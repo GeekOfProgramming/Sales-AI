@@ -168,6 +168,9 @@
             <span>AI Providers &amp; Models</span>
           </a>
           {% if current_user and current_user.is_admin %}
+          <a href="/sales/admin/financial-governance" class="nav-dropdown-item {% if active_tab == 'financial_governance' %}active{% endif %}">
+            <span>Financial Governance</span>
+          </a>
           <a href="/sales/users" class="nav-dropdown-item {% if active_tab == 'users' %}active{% endif %}">
             <span>Users</span>
           </a>

@@ -579,11 +579,29 @@ def build_admin_providers_view(
     *,
     account_configs: Optional[Dict[str, ProviderAccountConfig]] = None,
     quota_store: Optional[ProviderQuotaStore] = None,
+    llm_db_path: Optional[Union[str, os.PathLike[str]]] = None,
+    sales_db_path: Optional[Union[str, os.PathLike[str]]] = None,
 ) -> Dict[str, Any]:
     """
-    Prepared read-only, zero-mutation, sanitized data contract for future
-    Administration -> AI Providers & Models UI (PHASE-02M-04).
+    Prepared read-only, zero-mutation, sanitized data contract for
+    Administration -> AI Providers & Models UI (PHASE-02M-04 / STAB-03).
     """
+    from sales_engine.llm_gateway.financial_governance import build_provider_financial_summary
+
+    res_db = quota_store.db_path if quota_store is not None else None
+    eff_llm_db = Path(llm_db_path) if llm_db_path is not None else (
+        Path(os.environ["SALESAI_LLM_USAGE_DB"]) if os.environ.get("SALESAI_LLM_USAGE_DB") else None
+    )
+    eff_sales_db = Path(sales_db_path) if sales_db_path is not None else (
+        Path(os.environ["SALES_OUTREACH_DB"]) if os.environ.get("SALES_OUTREACH_DB") else None
+    )
+    fin_summary = build_provider_financial_summary(
+        llm_db_path=eff_llm_db,
+        research_db_path=res_db,
+        sales_db_path=eff_sales_db,
+    )
+    fin_providers = fin_summary.get("providers", {})
+
     cfgs = account_configs or {}
     providers_out: List[Dict[str, Any]] = []
     for pid, spec in SIX_PROVIDER_SPECS.items():
@@ -598,6 +616,8 @@ def build_admin_providers_view(
             if quota_store is not None
             else None
         )
+        pfin = fin_providers.get(pid, {})
+        fin_avail = bool(pfin.get("available"))
         providers_out.append({
             "provider_id": pid,
             "display_name": spec.display_name,
@@ -637,17 +657,19 @@ def build_admin_providers_view(
                 "monthly_requests": acfg.quota.monthly_requests,
             },
             "six_dimension_usage": {
-                "confirmed_tokens": (local_q or {}).get("daily_tokens_used", 0),
-                "paid_equivalent_usd": None,
-                "actual_billed_usd": None,  # UNKNOWN unless verified from provider billing
-                "active_reserved_usd": 0.0,
-                "uncertain_exposure_usd": 0.0,
+                "confirmed_tokens": pfin.get("confirmed_tokens") if fin_avail else None,
+                "paid_equivalent_usd": pfin.get("paid_equivalent_usd") if fin_avail else None,
+                "actual_billed_usd": pfin.get("actual_billed_usd") if fin_avail else None,
+                "active_reserved_usd": pfin.get("active_reserved_usd") if fin_avail else None,
+                "uncertain_exposure_usd": pfin.get("uncertain_exposure_usd") if fin_avail else None,
                 "quota_requests_24h": (local_q or {}).get("rpd_used", 0),
             },
             "blocking_reasons": _compute_provider_blocking_reasons(pid, spec, acfg, cred_present, cd_st),
         })
     return {
         "providers": providers_out,
+        "unattributed_usage": fin_providers.get("unattributed"),
+        "financial_warnings": fin_summary.get("warnings", []),
         "company_budget_tiers": {
             lvl: micro_to_usd(BUDGET_LEVELS_MICRO_USD[lvl]) for lvl in BUDGET_LEVEL_ORDER_MULTI_AI
         },

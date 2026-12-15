@@ -357,13 +357,19 @@ def build_research_commits_history(
             if unique_res and all(bool(r.get("billing_verified")) and r.get("actual_billed_micro_usd") is not None for r in unique_res):
                 actual_billed_usd = round(sum(r["actual_billed_micro_usd"] for r in unique_res) / 1_000_000.0, 6)
 
+            from sales_engine.research.research_budget import (
+                RESERVATION_RELEASED,
+                RESERVATION_RESERVED,
+                RESERVATION_UNCERTAIN_USAGE,
+            )
+
             for r in unique_res:
-                st = r.get("status")
-                if st == "RESERVED":
+                st = (r.get("status") or "").upper()
+                if st == RESERVATION_RESERVED:
                     active_res_micro += int(r.get("estimated_max_micro_usd") or 0)
-                elif st == "UNCERTAIN":
+                elif st in (RESERVATION_UNCERTAIN_USAGE, "UNCERTAIN"):
                     uncertain_micro += int(r.get("estimated_max_micro_usd") or 0)
-                elif st == "RELEASED":
+                elif st == RESERVATION_RELEASED:
                     released_micro += int(r.get("estimated_max_micro_usd") or 0)
         elif row.get("cost_estimate") is not None and not is_legacy_incomplete:
             paid_equiv_usd = round(float(row["cost_estimate"]), 6)
