@@ -205,41 +205,80 @@ def search_companies_and_emails(
                             "subjects": [r["subject"]] if r["subject"] else [],
                         })
 
+        def _extract_hs_recipients(row: sqlite3.Row, hs_cols: Set[str]) -> List[str]:
+            seen_r: Set[str] = set()
+            out_r: List[str] = []
+            if "recipient_emails_json" in hs_cols:
+                for item in _parse_json_list(row["recipient_emails_json"]):
+                    e = str(item or "").strip().lower()
+                    if e and "@" in e and e not in seen_r:
+                        seen_r.add(e)
+                        out_r.append(e)
+            for raw_col in ("to_address", "recipient_email"):
+                if raw_col in hs_cols and row[raw_col]:
+                    for part in str(row[raw_col]).replace(";", ",").split(","):
+                        e = part.strip().lower()
+                        if e and "@" in e and e not in seen_r:
+                            seen_r.add(e)
+                            out_r.append(e)
+            return out_r
+
         # 5. Historical Sent Emails & Manual Outreach Logs
         if _table_exists(conn, "historical_sent_emails"):
-            hs_rows = conn.execute(
-                """
-                SELECT id, matched_candidate_id, recipient_email, recipient_name, sender_email,
-                       subject, message_id, sent_date
-                FROM historical_sent_emails
-                WHERE LOWER(COALESCE(recipient_email, '')) LIKE ?
-                   OR LOWER(COALESCE(recipient_name, '')) LIKE ?
-                   OR LOWER(COALESCE(subject, '')) LIKE ?
-                   OR LOWER(COALESCE(message_id, '')) = ?
-                LIMIT 100;
-                """,
-                (like_q, like_q, like_q, q_low),
-            ).fetchall()
+            hs_cols = _table_cols(conn, "historical_sent_emails")
+            sel_cols = ["id", "matched_candidate_id", "subject", "message_id", "sent_date"]
+            for opt in ("to_address", "recipient_email", "recipient_emails_json", "from_address", "sender_email", "matched_company_name"):
+                if opt in hs_cols:
+                    sel_cols.append(opt)
+            where_parts: List[str] = []
+            where_params: List[Any] = []
+            for like_col in ("to_address", "recipient_email", "recipient_emails_json", "matched_company_name", "from_address", "sender_email", "subject"):
+                if like_col in hs_cols:
+                    where_parts.append(f"LOWER(COALESCE({like_col}, '')) LIKE ?")
+                    where_params.append(like_q)
+            if "message_id" in hs_cols:
+                where_parts.append("LOWER(COALESCE(message_id, '')) = ?")
+                where_params.append(q_low)
+            hs_rows = (
+                conn.execute(
+                    f"SELECT {', '.join(sel_cols)} FROM historical_sent_emails WHERE {' OR '.join(where_parts)} LIMIT 100;",
+                    tuple(where_params),
+                ).fetchall()
+                if where_parts
+                else []
+            )
             for r in hs_rows:
-                rec_em = (r["recipient_email"] or "").strip().lower()
-                mcid = (r["matched_candidate_id"] or "").strip()
-                if not mcid and "@" in rec_em:
-                    mcid = _resolve_domain_cid(rec_em.split("@", 1)[1])
-                is_exact = rec_em == q_low or (r["message_id"] or "").strip().lower() == q_low
+                rec_list = _extract_hs_recipients(r, hs_cols)
+                mcid = (r["matched_candidate_id"] or "").strip() if "matched_candidate_id" in hs_cols else ""
+                if not mcid:
+                    for em in rec_list:
+                        if "@" in em:
+                            mcid = _resolve_domain_cid(em.split("@", 1)[1])
+                            if mcid:
+                                break
+                is_exact = (q_low in rec_list) or ((r["message_id"] or "").strip().lower() == q_low)
+                from_val = (
+                    r["from_address"] if "from_address" in hs_cols
+                    else (r["sender_email"] if "sender_email" in hs_cols else None)
+                )
+                comp_name_val = r["matched_company_name"] if "matched_company_name" in hs_cols else None
                 if mcid:
-                    _add_cand_hit(mcid, 1 if is_exact else 2, "historical_sent_email", rec_em or None)
+                    _add_cand_hit(mcid, 1 if is_exact else 2, "historical_sent_email", rec_list[0] if rec_list else None)
+                    for em in rec_list:
+                        if em not in cand_hits[mcid]["emails"]:
+                            cand_hits[mcid]["emails"].append(em)
                 else:
                     unmatched_hits.append({
-                        "company_name": r["recipient_name"] or rec_em or "Unmatched Historical Email",
+                        "company_name": comp_name_val or (rec_list[0] if rec_list else None) or r["subject"] or "Unmatched Historical Email",
                         "candidate_id": None,
                         "matched_via": ["historical_sent_unmatched"],
-                        "recipient_emails": [rec_em] if rec_em else [],
+                        "recipient_emails": rec_list,
                         "first_confirmed_contact": r["sent_date"],
                         "last_confirmed_contact": r["sent_date"],
                         "confirmed_outreach_count": 1,
-                        "sending_mailboxes": [r["sender_email"]] if r["sender_email"] else [],
+                        "sending_mailboxes": [from_val] if from_val else [],
                         "reply_status": "UNKNOWN",
-                        "dnc_status": bool(supp_store and rec_em and supp_store.is_suppressed(email=rec_em)),
+                        "dnc_status": bool(supp_store and any(supp_store.is_suppressed(email=e) for e in rec_list)),
                         "exclusion_status": False,
                         "evidence_sources": ["HISTORICAL_IMPORT"],
                         "subjects": [r["subject"]] if r["subject"] else [],
@@ -337,11 +376,23 @@ def search_companies_and_emails(
                         _record_event(mr["rfc_message_id"], tos[0] if tos else "", mr["date_utc"], mr["from_address"], mr["subject"], "CONFIRMED_MAILBOX_SENT")
 
             if _table_exists(conn, "historical_sent_emails"):
+                hs_cols = _table_cols(conn, "historical_sent_emails")
+                sum_cols = ["message_id", "subject", "sent_date"]
+                for opt in ("to_address", "recipient_email", "recipient_emails_json", "from_address", "sender_email"):
+                    if opt in hs_cols:
+                        sum_cols.append(opt)
                 for hr in conn.execute(
-                    "SELECT message_id, recipient_email, sender_email, subject, sent_date FROM historical_sent_emails WHERE matched_candidate_id = ?;",
+                    f"SELECT {', '.join(sum_cols)} FROM historical_sent_emails WHERE matched_candidate_id = ?;",
                     (cid,),
                 ).fetchall():
-                    _record_event(hr["message_id"], hr["recipient_email"] or "", hr["sent_date"], hr["sender_email"], hr["subject"], "HISTORICAL_IMPORT")
+                    rec_list = _extract_hs_recipients(hr, hs_cols)
+                    for em in rec_list:
+                        rec_emails.add(em)
+                    from_val = (
+                        hr["from_address"] if "from_address" in hs_cols
+                        else (hr["sender_email"] if "sender_email" in hs_cols else None)
+                    )
+                    _record_event(hr["message_id"], rec_list[0] if rec_list else "", hr["sent_date"], from_val, hr["subject"], "HISTORICAL_IMPORT")
 
             if _table_exists(conn, "historical_outreach_events"):
                 for er in conn.execute(

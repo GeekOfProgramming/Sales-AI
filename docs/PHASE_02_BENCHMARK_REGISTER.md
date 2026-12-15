@@ -344,3 +344,12 @@
 - **Isolated Dev Acceptance (`127.0.0.1:8001`, Playwright `channel="msedge"`, synthetic DBs, mocked HTTP/SSRF):** Verified Discovery Strategy (`LOCAL`/`AI_ASSISTED`/`HYBRID`), Candidate Identity & Manual Official Domain Correction, Research Review (`UNCERTAIN` exposure), Company Qualification & Qualified Leads, Company & Email Finder, and AI Administration (`6` providers).
 - **Commit 69 -> Phase 2 Migration Validation:** `MIGRATION_ACCEPTANCE_PASSED` (`fk_errors=0`, repeated initialization clean, approved fields, historical outreach, and `UNCERTAIN` exposure preserved).
 - **Targeted Closure Fix ([company_research_review.html](file:///C:/Sales-AI-Dev/SalesAI/backend/sales_ui/templates/company_research_review.html), [test_company_research_review_js_02f04b.py](file:///C:/Sales-AI-Dev/SalesAI/tests/test_company_research_review_js_02f04b.py)):** Guarded `rrRefreshPreview()` DOM elements when no crawl snapshot exists (`TypeError: Cannot set properties of null (setting 'value')` eliminated). Verified `4 passed, 1 warning` (`02F-04B` JS guard + `02F-03B-01` HYBRID financial safety) and `0` console/page/HTTP `401`/`404`/`5xx` errors on Edge browser recheck (exit code `0`).
+
+
+---
+
+## 23. `PHASE-02-DEPLOY-02B` Historical Email Schema Compatibility & `WORKSPACE-RELOCATION-01`
+
+- **P1 Blocker Closed ([company_email_finder.py](file:///C:/Sales-AI-Dev/SalesAI/sales_engine/candidates/company_email_finder.py), [test_company_email_finder_02f03c.py](file:///C:/Sales-AI-Dev/SalesAI/tests/test_company_email_finder_02f03c.py)):** Adapted `search_companies_and_emails()` to the real `historical_sent_emails` schema (`to_address`, `recipient_emails_json`, `from_address`, `matched_company_name`), normalizing multi-recipient JSON lists, ignoring malformed JSON tokens without `@`, and preserving `ACTIVE_CANONICAL`/`HISTORICAL_ALIAS`/`INCORRECT_REJECTED` isolation, deduplication, and `UNKNOWN` reply status (`5 passed, 1 warning`).
+- **Real-Schema Clone Acceptance:** Verified `/sales/finder`, `/sales/finder?q=pybim`, historical recipient, company name, and domain lookups on a migrated clone of `phase02_predeploy_20261215_161437_UTC` with identical protected-row SHA-256 fingerprints (`1460` candidates, `609` historical emails) and unchanged recovery hashes.
+- **Post-Deployment Milestone Registered (`WORKSPACE-RELOCATION-01`):** Manual owner relocation after Phase 2 deployment and before Phase 3 development to parent `C:\Sales-AI-Workspace`, preserving child directories `Sales-AI`, `Sales-AI-Dev`, and `Sales-AI-Recovery`.

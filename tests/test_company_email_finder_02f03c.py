@@ -73,23 +73,46 @@ def test_finder_exact_email_alias_dedup_rejected_isolation_and_ambiguity(tmp_pat
             """
             CREATE TABLE IF NOT EXISTS historical_sent_emails (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                message_id TEXT,
-                matched_candidate_id TEXT,
-                recipient_email TEXT,
-                recipient_name TEXT,
-                sender_email TEXT,
+                message_id TEXT NOT NULL,
+                thread_id TEXT NOT NULL,
+                sender_account TEXT NOT NULL,
+                from_address TEXT NOT NULL,
+                to_address TEXT NOT NULL,
+                recipient_emails_json TEXT NOT NULL,
+                sent_date TEXT,
                 subject TEXT,
-                sent_date TEXT
+                source_file TEXT NOT NULL,
+                source_sheet TEXT NOT NULL,
+                matched_candidate_id TEXT,
+                matched_company_name TEXT
             );
             """
         )
         conn.execute(
             """
             INSERT INTO historical_sent_emails
-            (message_id, matched_candidate_id, recipient_email, recipient_name, sender_email, subject, sent_date)
-            VALUES (?, ?, ?, ?, ?, ?, ?);
+            (message_id, thread_id, sender_account, from_address, to_address, recipient_emails_json,
+             sent_date, subject, source_file, source_sheet, matched_candidate_id, matched_company_name)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """,
-            ("<rfc-123@pybim.com>", cid_a, "luc@bhive-old.fr", "Luc", "info@pybim.com", "BIM Collaboration", "2026-10-01"),
+            (
+                "<rfc-123@pybim.com>", "thr_1", "info@pybim.com", "info@pybim.com",
+                "luc@bhive-old.fr", json.dumps(["luc@bhive-old.fr", "team@bhive-new.group"]),
+                "2026-10-01", "BIM Collaboration", "hist.xlsx", "Sent", cid_a, "B-HIVE SAS",
+            ),
+        )
+        # Second row with malformed recipient_emails_json & missing optional sent_date/subject
+        conn.execute(
+            """
+            INSERT INTO historical_sent_emails
+            (message_id, thread_id, sender_account, from_address, to_address, recipient_emails_json,
+             sent_date, subject, source_file, source_sheet, matched_candidate_id, matched_company_name)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                "<rfc-unmatched@pybim.com>", "thr_2", "info@pybim.com", "info@pybim.com",
+                "cc@unmatched-eng.it", "{malformed-json", None, None, "hist.xlsx", "Sent", None, "Unmatched Eng Srl",
+            ),
         )
         conn.commit()
 
@@ -118,6 +141,16 @@ def test_finder_exact_email_alias_dedup_rejected_isolation_and_ambiguity(tmp_pat
     assert r0["confirmed_outreach_count"] == 1
     assert r0["reply_status"] == "UNKNOWN"
     assert r0["sending_mailboxes"] == ["info@pybim.com"]
+    assert "team@bhive-new.group" in r0["recipient_emails"]
+
+    # Secondary recipient inside recipient_emails_json also resolves to cid_a
+    assert search_companies_and_emails(query="team@bhive-new.group", db_path=db_path)["results"][0]["candidate_id"] == cid_a
+
+    # Malformed recipient_emails_json & missing optional fields still work cleanly via to_address
+    res_mal = search_companies_and_emails(query="cc@unmatched-eng.it", db_path=db_path)
+    assert res_mal["total"] == 1
+    assert res_mal["results"][0]["company_name"] == "Unmatched Eng Srl"
+    assert res_mal["results"][0]["recipient_emails"] == ["cc@unmatched-eng.it"]
 
     # Historical alias and RFC Message-ID also resolve to cid_a
     assert search_companies_and_emails(query="bhive-old.fr", db_path=db_path)["results"][0]["candidate_id"] == cid_a
