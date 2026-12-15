@@ -287,3 +287,38 @@ def test_finder_op06_dedup_projection_vs_distinct_emails(tmp_path: Path):
     )
     res2 = search_companies_and_emails(query="milano@verificaprogettibim.it", db_path=db_path)
     assert res2["results"][0]["confirmed_outreach_count"] == 2
+
+    # Same recipient, same date, same subject, but different RFC Message-ID / different sending mailbox -> count MUST be 3
+    mb_repo.save_account(
+        MailboxAccountRecord(
+            account_id="acc_com",
+            email_address="info@pybim.com",
+            display_name="pyBIM COM",
+            imap_host="imap.register.it",
+            imap_port=993,
+            smtp_host="smtps.register.it",
+            smtp_port=465,
+            username="info@pybim.com",
+            credential_ref="env:TEST",
+        )
+    )
+    mb_repo.save_folder(MailboxFolderRecord(folder_id="fld_sent_com2", account_id="acc_com", folder_name="Sent", folder_role="sent"))
+    mb_repo.save_message(
+        MailboxMessageRecord(
+            message_id="msg_en3_3",
+            account_id="acc_com",
+            folder_role="sent",
+            folder_id="fld_sent_com2",
+            direction="outbound",
+            imap_uid=3,
+            imap_uidvalidity=1,
+            rfc_message_id="<en3-3@pybim.com>",
+            from_address="info@pybim.com",
+            to_addresses=["milano@verificaprogettibim.it"],
+            subject="Follow-up BIM",
+            date_utc="2026-12-10T11:00:00+00:00",
+        )
+    )
+    res3 = search_companies_and_emails(query="milano@verificaprogettibim.it", db_path=db_path)
+    assert res3["results"][0]["confirmed_outreach_count"] == 3
+    assert set(res3["results"][0]["sending_mailboxes"]) == {"info@pybim.it", "info@pybim.com"}

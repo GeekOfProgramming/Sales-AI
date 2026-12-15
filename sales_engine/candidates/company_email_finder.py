@@ -329,11 +329,18 @@ def search_companies_and_emails(
             sources: Set[str] = set()
             reply_status = "UNKNOWN"
 
+            def _norm_email(val: Optional[str]) -> str:
+                s = (val or "").strip().lower()
+                if "<" in s and ">" in s:
+                    s = s.split("<", 1)[1].split(">", 1)[0].strip()
+                return s
+
             def _record_event(msg_id: Optional[str], to_em: str, sent_ts: Optional[str], sender: Optional[str], subj: Optional[str], src_tag: str) -> None:
                 mid_clean = (msg_id or "").strip().lower()
+                sender_norm = _norm_email(sender)
                 date_bkt = str(sent_ts or "")[:10]
                 norm_subj = " ".join((subj or "").split()).lower()[:60]
-                fb_sig = f"{to_em.lower()}|{date_bkt}|{norm_subj}" if (to_em and date_bkt) else ""
+                fb_sig = f"{sender_norm}|{to_em.lower()}|{date_bkt}|{norm_subj}" if (sender_norm and to_em and date_bkt) else ""
                 if mid_clean and "@" in mid_clean:
                     key = f"mid:{mid_clean}"
                 elif fb_sig and fb_sig in fallback_sigs:
@@ -341,23 +348,20 @@ def search_companies_and_emails(
                 elif mid_clean:
                     key = f"hsid:{mid_clean}"
                 else:
-                    key = f"fb:{to_em.lower()}:{date_bkt}:{norm_subj}"
+                    key = f"fb:{sender_norm}:{to_em.lower()}:{date_bkt}:{norm_subj}"
                 if to_em:
                     rec_emails.add(to_em.lower())
-                if sender:
-                    senders.add(sender.lower())
+                if sender_norm:
+                    senders.add(sender_norm)
                 if subj and subj not in subjects:
                     subjects.append(subj)
                 sources.add(src_tag)
                 if fb_sig:
                     fallback_sigs.add(fb_sig)
-                if key not in dedup_keys and key not in fallback_sigs - ({fb_sig} if key == fb_sig else set()):
-                    if key not in dedup_keys:
-                        dedup_keys.add(key)
-                        if sent_ts:
-                            timestamps.append(str(sent_ts))
-                if fb_sig:
-                    dedup_keys.add(key) if key == fb_sig else None
+                if key not in dedup_keys:
+                    dedup_keys.add(key)
+                    if sent_ts:
+                        timestamps.append(str(sent_ts))
 
             if _table_exists(conn, "mailbox_messages"):
                 mb_cols = _table_cols(conn, "mailbox_messages")
@@ -468,6 +472,7 @@ def search_companies_and_emails(
                 "first_confirmed_contact": timestamps_sorted[0] if timestamps_sorted else None,
                 "last_confirmed_contact": timestamps_sorted[-1] if timestamps_sorted else None,
                 "confirmed_outreach_count": len(dedup_keys),
+                "count_certainty": "UNCERTAIN" if (not dedup_keys and "HISTORICAL_PROJECTION" in sources) else "CONFIRMED",
                 "sending_mailboxes": sorted(senders),
                 "reply_status": reply_status,
                 "dnc_status": dnc_flag,
