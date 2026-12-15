@@ -38,6 +38,12 @@ from sales_engine.candidates.backup_engine import (
     verify_restore_in_disposable_clone,
     BackupResult,
 )
+from sales_engine.candidates.coordinated_recovery import (
+    create_coordinated_recovery_set,
+    list_backups_and_recovery_sets,
+    restore_recovery_set,
+    verify_recovery_set,
+)
 
 SCHEDULED_TASK_NAME = "SalesAI-DailyBackup"
 
@@ -265,6 +271,29 @@ def main(
     p_sched = subparsers.add_parser("schedule-task", help="Manage Windows Task Scheduler daily backup")
     p_sched.add_argument("--action", choices=["install", "remove", "status"], default="status", help="Task action (install, remove, status)")
 
+    # full-backup (4-DB coordinated recovery set)
+    p_full = subparsers.add_parser("full-backup", help="Create coordinated 4-DB manual recovery set")
+    p_full.add_argument("--dest", type=Path, default=None, help="Destination recovery_sets root (optional)")
+    p_full.add_argument("--quiescent", action="store_true", help="Mark as VERIFIED_QUIESCENT only when writers are stopped")
+    p_full.add_argument("--json", action="store_true", help="Output JSON result")
+
+    # verify-set
+    p_vset = subparsers.add_parser("verify-set", help="Verify a coordinated 4-DB recovery set")
+    p_vset.add_argument("--set-dir", type=Path, required=True, help="Path to recovery set directory")
+    p_vset.add_argument("--json", action="store_true", help="Output JSON result")
+
+    # restore-set
+    p_rset = subparsers.add_parser("restore-set", help="Restore a verified 4-DB recovery set to an isolated directory")
+    p_rset.add_argument("--set-dir", type=Path, required=True, help="Path to recovery set directory")
+    p_rset.add_argument("--dest", type=Path, required=True, help="Destination directory for restored DBs")
+    p_rset.add_argument("--overwrite", action="store_true", help="Allow restoring into non-empty isolated directory")
+    p_rset.add_argument("--json", action="store_true", help="Output JSON result")
+
+    # list-sets
+    p_lset = subparsers.add_parser("list-sets", help="List coordinated recovery sets and legacy partial backups")
+    p_lset.add_argument("--backups-dir", type=Path, default=None, help="Backups root directory")
+    p_lset.add_argument("--json", action="store_true", help="Output JSON result")
+
     # Legacy flags if invoked directly without subcommand
     parser.add_argument("--mode", choices=["manual", "automatic"], default="manual", help="Backup mode if no subcommand specified")
     parser.add_argument("--dest", type=Path, default=None, help="Destination directory")
@@ -305,6 +334,39 @@ def main(
         sys.exit(cmd_verify_restore(backup_path=args.backup, json_output=args.json))
     elif args.subcommand == "schedule-task":
         sys.exit(cmd_schedule_task(action=args.action))
+    elif args.subcommand == "full-backup":
+        res = create_coordinated_recovery_set(
+            dest_root=args.dest,
+            repo_root=REPO_ROOT,
+            source_db_path=source_db_path,
+            quiescence_verified=args.quiescent,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"Recovery Set: {res.get('recovery_set_id')} | {res.get('completeness_status')} | {res.get('consistency_classification')}")
+            if not res.get("success"):
+                print(f"Failures: {res.get('failure_details')}")
+        sys.exit(0 if res.get("success") else 1)
+    elif args.subcommand == "verify-set":
+        res = verify_recovery_set(args.set_dir)
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"Verify Set: {res.get('recovery_set_id')} | success={res.get('success')} | errors={res.get('errors')}")
+        sys.exit(0 if res.get("success") else 1)
+    elif args.subcommand == "restore-set":
+        res = restore_recovery_set(args.set_dir, args.dest, overwrite=args.overwrite)
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"Restore Set: {res.get('recovery_set_id')} | success={res.get('success')} | errors={res.get('errors')}")
+        sys.exit(0 if res.get("success") else 1)
+    elif args.subcommand == "list-sets":
+        bdir = args.backups_dir or (REPO_ROOT / "data" / "backups")
+        res = list_backups_and_recovery_sets(bdir)
+        print(json.dumps(res, indent=2))
+        sys.exit(0)
     else:
         # Default behavior: run backup with provided flags
         sys.exit(cmd_backup(mode=args.mode, dest_dir=args.dest, json_output=args.json, **backup_kwargs))
