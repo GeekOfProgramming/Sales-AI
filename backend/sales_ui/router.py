@@ -9655,17 +9655,46 @@ async def generate_candidate_draft_action(
         sender_website="https://pybim.com",
     )
 
-    website_prof = {
-        "company_name": "pyBIM",
-        "services": ["Tech-Enabled BIM Services"],
-        "offerings": [{"name": "Tech-Enabled BIM Services", "status": "active"}],
-    }
+    from sales_engine.knowledge import get_knowledge_admin_summary
+    from sales_engine.leads.register_store import LeadRegisterStore
+    from sales_engine.outreach.email_prompt_builder import resolve_email_language
+
+    reg_rec_draft = LeadRegisterStore(db_path=svcs["cand_store"].db_path).get_explicit_record(candidate_id)
+    verified_country = getattr(cand, "country", None)
+    if not verified_country and reg_rec_draft and reg_rec_draft.geographic_location:
+        gl = reg_rec_draft.geographic_location.lower()
+        if "italy" in gl or "italia" in gl:
+            verified_country = "Italy"
+
+    resolved_lang, _ = resolve_email_language(
+        verified_country,
+        explicit_override=language if language in ("en", "it") else None,
+    )
+
+    kb_sum = get_knowledge_admin_summary(sales_db_path=svcs["cand_store"].db_path)
+    if kb_sum.get("imported") and kb_sum.get("services"):
+        ready_svcs = [
+            f"{s['service_id']}: {s['name']}"
+            for s in kb_sum["services"]
+            if s.get("availability_status") == "user_confirmed_ready"
+        ][:5]
+        website_prof = {
+            "company_name": "pyBIM",
+            "services": ready_svcs or ["Tech-Enabled BIM Services"],
+            "offerings": [{"name": sn, "status": "active"} for sn in (ready_svcs or ["Tech-Enabled BIM Services"])],
+        }
+    else:
+        website_prof = {
+            "company_name": "pyBIM",
+            "services": ["Tech-Enabled BIM Services"],
+            "offerings": [{"name": "Tech-Enabled BIM Services", "status": "active"}],
+        }
 
     gen_req = GenerateDraftsRequest(
         leads=[enriched_lead],
         sender_profile=sender_prof,
         website_profile=website_prof,
-        language=language if language in ("en", "it", "de") else "en",
+        language=resolved_lang,
         tone=tone if tone in ("professional_concise", "technical_consultative", "executive_brief") else "professional_concise",
     )
 
@@ -13696,8 +13725,18 @@ async def compose_email_view(
                     (candidate_id,),
                 ).fetchone()
                 if cand_row:
-                    # Choose default sender based on country
-                    if (cand_row["country"] or "").strip().lower() == "italy":
+                    # Choose default sender based on verified country (with explicit Italy fallback from Lead Register)
+                    eff_country = (cand_row["country"] or "").strip()
+                    if not eff_country:
+                        lr_row = conn.execute(
+                            "SELECT geographic_location FROM lead_register_records WHERE candidate_id = ? LIMIT 1;",
+                            (candidate_id,),
+                        ).fetchone()
+                        if lr_row and lr_row["geographic_location"]:
+                            gl = lr_row["geographic_location"].lower()
+                            if "italy" in gl or "italia" in gl:
+                                eff_country = "Italy"
+                    if eff_country.lower() == "italy":
                         selected_account_id = "acc_info_it"
                         selected_sender_email = "info@pybim.it"
                     else:
@@ -13759,12 +13798,80 @@ async def compose_email_view(
             draft_record.draft_id
         ).get("candidates", [])
 
+    from sales_engine.knowledge import get_knowledge_admin_summary
+    from sales_engine.llm_gateway.provider_governance import ProviderAccountStore
+    from sales_engine.outreach.email_prompt_builder import EmailPromptBuilder, resolve_email_language
+    from sales_engine.outreach.schemas import OutreachContext, SenderProfile as OutreachSenderProfile
+    from sales_engine.research.research_store import ResearchSnapshotStore
+
+    kb_summary = get_knowledge_admin_summary(sales_db_path=db_path)
+    verified_country_comp: Optional[str] = None
+    if active_cand_id:
+        with sqlite3.connect(str(db_path), timeout=15.0) as conn:
+            conn.row_factory = sqlite3.Row
+            cr = conn.execute("SELECT country FROM candidate_companies WHERE candidate_id = ? LIMIT 1;", (active_cand_id,)).fetchone()
+            if cr and cr["country"]:
+                verified_country_comp = cr["country"]
+            else:
+                lr = conn.execute("SELECT geographic_location FROM lead_register_records WHERE candidate_id = ? LIMIT 1;", (active_cand_id,)).fetchone()
+                if lr and lr["geographic_location"] and ("italy" in lr["geographic_location"].lower() or "italia" in lr["geographic_location"].lower()):
+                    verified_country_comp = "Italy"
+
+    resolved_lang_comp, country_status_comp = resolve_email_language(verified_country_comp)
+    rc_db_comp = ResearchSnapshotStore(init_db=False).db_path
+    acct_store_comp = ProviderAccountStore(rc_db_comp, init_db=False)
+    active_provs_comp = acct_store_comp.get_all_effective_configs(is_draft=False)
+    enabled_provs = [pid for pid, c in active_provs_comp.items() if c.usage_policy.value != "DISABLED"]
+
+    preview_prompt = ""
+    if active_cand_id:
+        ready_names = [
+            f"{s['service_id']}: {s['name']}"
+            for s in (kb_summary.get("services") or [])
+            if s.get("availability_status") == "user_confirmed_ready"
+        ][:3]
+        preview_ctx = OutreachContext(
+            lead_id=active_cand_id,
+            contact_id=contact_id or "preview_contact",
+            company_name=candidate_name or active_cand_id,
+            recipient_name="Operator Preview",
+            recipient_email=to_field or "preview@example.com",
+            active_services=ready_names,
+            sender=OutreachSenderProfile(
+                sender_name="pyBIM Team",
+                sender_company="pyBIM",
+                sender_role="Technical BIM Team",
+                sender_email=selected_sender_email or "info@pybim.com",
+            ),
+            language=resolved_lang_comp,
+            email_mode="MODE-C",
+            verified_country=verified_country_comp,
+            knowledge_provenance={
+                "source_version": kb_summary.get("source_version"),
+                "snapshot_id": kb_summary.get("snapshot_id"),
+            },
+            service_details=(kb_summary.get("services") or [])[:3],
+        )
+        preview_prompt = EmailPromptBuilder.build_prompt(preview_ctx)
+
+    composer_governance = {
+        "email_mode": "MODE-C",
+        "resolved_language": resolved_lang_comp,
+        "verified_country": country_status_comp,
+        "knowledge_version": kb_summary.get("active_version"),
+        "knowledge_imported": kb_summary.get("imported"),
+        "enabled_providers": enabled_provs,
+        "provider_admission_status": "ENABLED: " + ", ".join(enabled_provs) if enabled_provs else "BLOCKED (All 6 external providers DISABLED / unconfigured)",
+        "preview_prompt": preview_prompt,
+    }
+
     return render_console_template(
         request=request,
         name="mail_composer.html",
         context={
             "request": request,
             "active_tab": "mail_ops",
+            "composer_governance": composer_governance,
             "draft_id": draft_id or "",
             "draft_record": draft_record,
             "authorized_senders": authorized_senders,

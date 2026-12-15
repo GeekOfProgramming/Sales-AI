@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import re
+from pathlib import Path
 from typing import Optional, Tuple, Dict, Any
 
 from sales_engine.llm_client import SalesLLMClient, SalesLLMRequest
@@ -10,7 +11,7 @@ from sales_engine.outreach.schemas import (
     LLMEmailResponse,
     OutreachContext,
 )
-from sales_engine.outreach.email_prompt_builder import EmailPromptBuilder, PROMPT_VERSION
+from sales_engine.outreach.email_prompt_builder import EmailPromptBuilder, PROMPT_VERSION, resolve_email_language
 from sales_engine.outreach.draft_validator import DraftValidator
 
 logger = logging.getLogger(__name__)
@@ -26,6 +27,9 @@ class EmailGenerator:
         self,
         llm_client: Optional[SalesLLMClient] = None,
         model_name: Optional[str] = None,
+        provider_id: Optional[str] = None,
+        research_db_path: Optional[str | Path] = None,
+        llm_db_path: Optional[str | Path] = None,
     ):
         self.llm_client = llm_client or SalesLLMClient()
         self.model_name = (
@@ -34,6 +38,9 @@ class EmailGenerator:
             or os.environ.get("SALES_LLM_MODEL")
             or "qwen2.5:1.5b"
         )
+        self.provider_id = (provider_id or "").strip().lower() or None
+        self.research_db_path = Path(research_db_path) if research_db_path else None
+        self.llm_db_path = Path(llm_db_path) if llm_db_path else None
 
     @classmethod
     def _clean_json_str(cls, raw: str) -> str:
@@ -66,11 +73,54 @@ class EmailGenerator:
         self,
         context: OutreachContext,
         revision: int = 1,
+        *,
+        provider_id: Optional[str] = None,
+        company_available_micro_usd: Optional[int] = None,
     ) -> Tuple[Optional[EmailDraft], Optional[str], Optional[str]]:
         """
         Generate a validated EmailDraft.
+        Enforces fail-closed provider and financial admission before any external dispatch.
         Returns: (draft, error_code, error_message)
         """
+        eff_pid = (provider_id or self.provider_id or "").strip().lower()
+        if eff_pid and eff_pid != "ollama":
+            from sales_engine.llm_gateway.budget_ledger import BudgetLedger
+            from sales_engine.llm_gateway.provider_governance import (
+                ProviderAccountStore,
+                ProviderQuotaStore,
+                evaluate_pre_dispatch_admission,
+            )
+
+            rc_db = self.research_db_path or Path(
+                os.environ.get("SALESAI_RESEARCH_CACHE_DB") or Path("data") / "research_snapshots" / "research_cache.sqlite3"
+            )
+            acct_store = ProviderAccountStore(rc_db, init_db=False)
+            quota_store = ProviderQuotaStore(rc_db, init_db=False)
+            acct_cfg = acct_store.get_effective_config(eff_pid, is_draft=False)
+            adm = evaluate_pre_dispatch_admission(
+                provider_id=eff_pid,
+                model_id=self.model_name,
+                account_cfg=acct_cfg,
+                quota_store=quota_store,
+                serialized_input_chars=4000,
+                max_output_tokens=600,
+                company_available_micro_usd=company_available_micro_usd,
+            )
+            if not adm.get("admitted"):
+                return None, "BLOCKED_GOVERNANCE", adm.get("reason") or "Provider admission blocked."
+
+            llm_db = self.llm_db_path or Path(os.environ.get("SALESAI_LLM_USAGE_DB") or Path("data") / "llm_usage.db")
+            if llm_db.exists():
+                summary = BudgetLedger(db_path=llm_db).get_budget_summary()
+                if summary.daily_remaining_usd <= 0.0 or summary.monthly_remaining_usd <= 0.0:
+                    return None, "BUDGET_EXHAUSTED", "Global daily or monthly financial budget exhausted."
+
+        resolved_lang, _ = resolve_email_language(context.verified_country)
+        if context.verified_country is not None:
+            context.language = resolved_lang
+        elif context.language not in ("it", "en"):
+            context.language = "en"
+
         user_prompt = EmailPromptBuilder.build_prompt(context)
 
         req = SalesLLMRequest(

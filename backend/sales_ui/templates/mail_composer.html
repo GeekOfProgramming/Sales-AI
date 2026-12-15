@@ -547,6 +547,26 @@
         </select>
       </div>
 
+      <!-- Email Master v2.5 & Governance Context (Read-Only, Zero Dispatch) -->
+      {% if composer_governance %}
+      <div style="margin-bottom: 0.75rem; padding: 0.65rem 0.85rem; border: 1px solid var(--border-color); border-radius: 6px; background: var(--bg-hover); font-size: 0.78rem;">
+        <strong>Email Master v2.5 &amp; Governance:</strong>
+        Mode: <code>{{ composer_governance.email_mode }}</code> &bull;
+        Language: <code>{{ composer_governance.resolved_language }}</code> (Country: <code>{{ composer_governance.verified_country }}</code>) &bull;
+        KB: <code>{{ composer_governance.knowledge_version }}</code> &bull;
+        Provider Admission: <code>{{ composer_governance.provider_admission_status }}</code>
+        {% if not composer_governance.knowledge_imported %}
+          <span style="color: #b45309; font-weight: 600;"> &bull; Warning: Knowledge Base NOT IMPORTED</span>
+        {% endif %}
+        {% if composer_governance.preview_prompt %}
+        <details style="margin-top: 0.4rem;">
+          <summary style="cursor: pointer; font-weight: 600;">Deterministic Prompt Preview (Zero Dispatch / Zero Reservation)</summary>
+          <pre style="white-space: pre-wrap; font-size: 0.72rem; margin-top: 0.35rem; max-height: 220px; overflow-y: auto;">{{ composer_governance.preview_prompt }}</pre>
+        </details>
+        {% endif %}
+      </div>
+      {% endif %}
+
       <!-- Meeting Parameters Studio Panel (Visible when Meeting template chosen) -->
       <div id="meeting-studio-panel" class="meeting-params-panel" style="display: none;">
         <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #263954; padding-bottom: 0.5rem;">
@@ -1015,14 +1035,14 @@ const B2B_TEMPLATES = {
     "body_html": "<p>Gentile Studio,</p><p>Vi contatto a nome di pyBIM in merito ai nostri servizi di ingegneria e automazione digitale BIM.</p><p>Supportiamo studi di architettura e società di ingegneria nell'ottimizzazione dei flussi di modellazione, coordinamento e gestione delle commesse digitali.</p><p>Sarebbe possibile organizzare un breve confronto conoscitivo nei prossimi giorni?</p>"
   },
   "collab_proposal_en": {
-    "subject": "Collaboration Proposal | pyBIM Technical Support",
-    "body_text": "Hello,\n\nFollowing our review of your ongoing projects, we would like to propose a technical collaboration for specialized BIM management and automation services.\n\nOur team can assist with:\n• Advanced BIM modeling and parameter standardization\n• Automated clash detection and model coordination\n• Custom computational workflows\n\nPlease let us know if you would like to discuss this opportunity in detail.",
-    "body_html": "<p>Hello,</p><p>Following our review of your ongoing projects, we would like to propose a technical collaboration for specialized BIM management and automation services.</p><p>Our team can assist with:</p><ul><li>Advanced BIM modeling and parameter standardization</li><li>Automated clash detection and model coordination</li><li>Custom computational workflows</li></ul><p>Please let us know if you would like to discuss this opportunity in detail.</p>"
+    "subject": "Technical BIM Collaboration | pyBIM",
+    "body_text": "Hello,\n\nWe are contacting you from pyBIM, a specialized technical BIM team based in Padua, Italy.\n\nWe could support your engineering workflows with bounded BIM modeling, coordination, or technical model-review packages under agreed project requirements.\n\nWould you be open to a brief introductory exchange by email or a 15-minute call?",
+    "body_html": "<p>Hello,</p><p>We are contacting you from pyBIM, a specialized technical BIM team based in Padua, Italy.</p><p>We could support your engineering workflows with bounded BIM modeling, coordination, or technical model-review packages under agreed project requirements.</p><p>Would you be open to a brief introductory exchange by email or a 15-minute call?</p>"
   },
   "collab_proposal_it": {
-    "subject": "Proposta di Collaborazione Tecnica | pyBIM",
-    "body_text": "Gentile Studio,\n\nIn riferimento ai vostri progetti in corso, desideriamo proporvi una collaborazione tecnica per il supporto specialistico BIM e automazione dei flussi informativi.\n\nIl nostro team può affiancarvi nelle seguenti aree:\n• Modellazione avanzata e standardizzazione parametri\n• Clash detection e coordinamento multidisciplinare\n• Sviluppo di automazioni computazionali su misura\n\nRestiamo a disposizione per approfondire i dettagli operativi.",
-    "body_html": "<p>Gentile Studio,</p><p>In riferimento ai vostri progetti in corso, desideriamo proporvi una collaborazione tecnica per il supporto specialistico BIM e automazione dei flussi informativi.</p><p>Il nostro team può affiancarvi nelle seguenti aree:</p><ul><li>Modellazione avanzata e standardizzazione parametri</li><li>Clash detection e coordinamento multidisciplinare</li><li>Sviluppo di automazioni computazionali su misura</li></ul><p>Restiamo a disposizione per approfondire i dettagli operativi.</p>"
+    "subject": "Collaborazione Tecnica BIM | pyBIM",
+    "body_text": "Gentile Studio,\n\nVi contattiamo da pyBIM, team tecnico BIM con base a Padova.\n\nPotremmo affiancarvi con pacchetti definiti di modellazione, coordinamento o verifica tecnica dei modelli secondo i vostri requisiti concordati.\n\nVi andrebbe un breve confronto conoscitivo via email oppure con una call di 15 minuti?",
+    "body_html": "<p>Gentile Studio,</p><p>Vi contattiamo da pyBIM, team tecnico BIM con base a Padova.</p><p>Potremmo affiancarvi con pacchetti definiti di modellazione, coordinamento o verifica tecnica dei modelli secondo i vostri requisiti concordati.</p><p>Vi andrebbe un breve confronto conoscitivo via email oppure con una call di 15 minuti?</p>"
   },
   "followup_en": {
     "subject": "Follow-up | pyBIM Coordination",

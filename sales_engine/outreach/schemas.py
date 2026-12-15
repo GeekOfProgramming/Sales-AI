@@ -35,8 +35,9 @@ class EmailDraft(BaseModel):
     evidence_refs: List[str] = Field(default_factory=list, description="IDs of evidence referenced (e.g. JOB-001, EVID-001).")
     source_job_urls: List[str] = Field(default_factory=list, description="Public job URLs referenced.")
 
-    language: str = Field(default="en", description="Draft language (en, it, de).")
+    language: str = Field(default="en", description="Draft language (en, it).")
     tone: str = Field(default="professional_concise", description="Preset tone used.")
+    email_mode: str = Field(default="MODE-C", description="Email Master v2.5 relationship mode (MODE-A/B/C).")
     draft_type: str = Field(default="initial_outreach", description="Type of email draft.")
 
     draft_status: str = Field(default="generated", description="draft status: generated, failed.")
@@ -86,6 +87,10 @@ class OutreachContext(BaseModel):
     source_job_urls: List[str] = Field(default_factory=list)
     language: str = "en"
     tone: str = "professional_concise"
+    email_mode: str = "MODE-C"
+    verified_country: Optional[str] = None
+    knowledge_provenance: Optional[Dict[str, Any]] = None
+    service_details: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class GenerateDraftsRequest(BaseModel):
