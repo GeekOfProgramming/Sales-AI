@@ -397,10 +397,15 @@ class FrozenKnowledgeSession:
             if state in ("withdrawn", "needs_human_review"):
                 continue
 
+            svc_names = dict(getattr(svc, "names", None) or {})
+            svc_audiences = list(getattr(svc, "audiences", None) or [])
+            svc_fam = int(getattr(svc, "family_number", 0) or 0)
+            svc_rev = bool(getattr(svc, "review_required", False))
+
             score = 10 if is_uncond else (5 if state == "conditional" else 3)
             if q_tokens:
                 blob = " ".join(
-                    list(svc.names.values()) + list(svc.audiences) + [svc.service_id]
+                    list(svc_names.values()) + svc_audiences + [svc.service_id]
                 ).lower()
                 hits = sum(1 for tok in q_tokens if tok in blob)
                 score += hits * 20
@@ -410,13 +415,13 @@ class FrozenKnowledgeSession:
                     score,
                     BoundedResearchServiceItem(
                         service_id=svc.service_id,
-                        family_number=svc.family_number,
-                        names=dict(svc.names),
+                        family_number=svc_fam,
+                        names=svc_names,
                         commercial_status=eff_status,
                         commercial_state=state,
                         approval_decision=eff_dec,
                         is_unconditional_offer=is_uncond,
-                        review_required=svc.review_required or (not is_uncond),
+                        review_required=svc_rev or (not is_uncond),
                     ),
                 )
             )

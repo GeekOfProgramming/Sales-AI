@@ -395,16 +395,17 @@ def assess_company_qualification(
             if sid in q_contract.eligible_service_statuses:
                 st = q_contract.eligible_service_statuses[sid]
                 s_obj = svc_lookup.get(sid)
+                s_names = getattr(s_obj, "names", None) or {}
                 svc_details.append({
                     "service_id": sid,
-                    "service_name": (s_obj.names.get("en") or s_obj.names.get("it")) if s_obj else None,
-                    "description": s_obj.description_fa if s_obj else "",
-                    "family_name": fam_lookup.get(s_obj.family_number, "") if s_obj else "",
-                    "availability_status": s_obj.commercial_status if s_obj else st,
+                    "service_name": (s_names.get("en") or s_names.get("it")) if s_obj else None,
+                    "description": getattr(s_obj, "description_fa", "") if s_obj else "",
+                    "family_name": fam_lookup.get(getattr(s_obj, "family_number", None), "") if s_obj else "",
+                    "availability_status": getattr(s_obj, "commercial_status", st) if s_obj else st,
                     "approved_status": st,
                     "commercially_ready": (st == "user_confirmed_ready"),
-                    "review_required": bool(s_obj.review_required) if s_obj else True,
-                    "catalog_version": q_contract.provenance.source_version,
+                    "review_required": bool(getattr(s_obj, "review_required", True)) if s_obj else True,
+                    "catalog_version": getattr(q_contract.provenance, "source_version", None) or getattr(q_contract.provenance, "version_number", None),
                 })
                 eligible_svc_ids.append(sid)
     else:

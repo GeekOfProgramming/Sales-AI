@@ -211,19 +211,45 @@ def create_coordinated_recovery_set(
     final_dir = base_dest / rec_id
     incomplete_dir = base_dest / f".incomplete_{rec_id}"
 
-    # Do not accept an unverified caller boolean flag as proof of write quiescence.
+    # Do not accept an unverified caller boolean flag or arbitrary dict as proof of write quiescence.
     ev = quiescence_evidence or {}
+    ts_ok = False
+    raw_ts = str(ev.get("verified_at_utc") or "").strip()
+    if raw_ts:
+        try:
+            datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+            ts_ok = True
+        except ValueError:
+            ts_ok = False
+
     evidence_valid = (
         bool(quiescence_verified)
         and isinstance(ev, dict)
         and ev.get("server_stopped") is True
         and ev.get("no_active_writers") is True
+        and ev.get("process_check_passed") is True
         and bool(str(ev.get("verified_by") or "").strip())
-        and bool(str(ev.get("verified_at_utc") or "").strip())
+        and ts_ok
     )
+    if evidence_valid:
+        # Probe each existing SQLite DB for active write locks; any lock downgrades to ONLINE_BEST_EFFORT.
+        for key in REQUIRED_DB_KEYS:
+            src_p = Path(inventory[key]["source_path"])
+            if src_p.is_file():
+                try:
+                    probe = sqlite3.connect(str(src_p), timeout=0.05)
+                    try:
+                        probe.execute("BEGIN IMMEDIATE;")
+                        probe.execute("ROLLBACK;")
+                    finally:
+                        probe.close()
+                except sqlite3.Error:
+                    evidence_valid = False
+                    break
+
     consistency_cls = "VERIFIED_QUIESCENT" if evidence_valid else "ONLINE_BEST_EFFORT"
     consistency_note = (
-        "Write quiescence verified with process/writer evidence prior to snapshot."
+        "Write quiescence verified with process/writer evidence and lock probe prior to snapshot."
         if evidence_valid
         else "Online best-effort snapshot across independent SQLite files; cross-database atomic point-in-time consistency is not guaranteed while writers may be active."
     )

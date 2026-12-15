@@ -297,7 +297,48 @@ def test_stab05b_quiescence_flag_without_evidence_stays_online_best_effort(tmp_p
     )
     assert res["manifest"]["consistency_classification"] == "ONLINE_BEST_EFFORT"
 
-    # With explicit quiescence_evidence, VERIFIED_QUIESCENT is allowed
+    # Incomplete/fabricated evidence (missing process_check_passed or bad timestamp) -> ONLINE_BEST_EFFORT
+    res_fab = create_coordinated_recovery_set(
+        dest_root=tmp_path / "out_fab",
+        sales_db_path=data_dir / "sales_outreach.db",
+        research_db_path=rc,
+        llm_db_path=data_dir / "llm_usage.db",
+        knowledge_db_path=data_dir / "pybim_knowledge.sqlite3",
+        quiescence_verified=True,
+        quiescence_evidence={
+            "server_stopped": True,
+            "no_active_writers": True,
+            "verified_by": "caller",
+            "verified_at_utc": "not-a-timestamp",
+        },
+    )
+    assert res_fab["manifest"]["consistency_classification"] == "ONLINE_BEST_EFFORT"
+
+    # Active SQLite write lock downgrades to ONLINE_BEST_EFFORT even with full dict
+    lock_conn = sqlite3.connect(data_dir / "sales_outreach.db")
+    lock_conn.execute("BEGIN IMMEDIATE;")
+    try:
+        res_locked = create_coordinated_recovery_set(
+            dest_root=tmp_path / "out_locked",
+            sales_db_path=data_dir / "sales_outreach.db",
+            research_db_path=rc,
+            llm_db_path=data_dir / "llm_usage.db",
+            knowledge_db_path=data_dir / "pybim_knowledge.sqlite3",
+            quiescence_verified=True,
+            quiescence_evidence={
+                "server_stopped": True,
+                "no_active_writers": True,
+                "process_check_passed": True,
+                "verified_by": "operator",
+                "verified_at_utc": "2026-12-15T22:40:00Z",
+            },
+        )
+        assert res_locked["manifest"]["consistency_classification"] == "ONLINE_BEST_EFFORT"
+    finally:
+        lock_conn.rollback()
+        lock_conn.close()
+
+    # With explicit quiescence_evidence and no active locks, VERIFIED_QUIESCENT is allowed
     res_ev = create_coordinated_recovery_set(
         dest_root=tmp_path / "out_with_ev",
         sales_db_path=data_dir / "sales_outreach.db",
@@ -308,8 +349,143 @@ def test_stab05b_quiescence_flag_without_evidence_stays_online_best_effort(tmp_p
         quiescence_evidence={
             "server_stopped": True,
             "no_active_writers": True,
+            "process_check_passed": True,
             "verified_by": "operator",
             "verified_at_utc": "2026-12-15T22:40:00Z",
         },
     )
     assert res_ev["manifest"]["consistency_classification"] == "VERIFIED_QUIESCENT"
+
+
+def test_stab05b_r01_true_end_to_end_workflow_transitions(tmp_path: Path, monkeypatch):
+    """True application-level workflow transitions from reviewed record -> email -> backup -> restore."""
+    monkeypatch.setenv("SALESAI_BUDGET_ENABLED", "true")
+    monkeypatch.setenv("EMAIL_SEND_ENABLED", "false")
+    so_db = tmp_path / "sales_outreach.db"
+    rc_db = tmp_path / "research_snapshots" / "research_cache.sqlite3"
+    llm_db = tmp_path / "llm_usage.db"
+    kb_db = tmp_path / "pybim_knowledge.sqlite3"
+    rc_db.parent.mkdir(parents=True, exist_ok=True)
+
+    from sales_engine.candidates.candidate_store import CandidateCompany, CandidateStore
+    from sales_engine.candidates.coordinated_recovery import restore_recovery_set, verify_recovery_set
+    from sales_engine.candidates.models import DiscoveryStatus, QualificationOutcome
+    from sales_engine.knowledge import KnowledgeContextCoordinator, import_pybim_knowledge
+    from sales_engine.leads.register_models import LeadRegisterRecord
+    from sales_engine.leads.register_store import LeadRegisterStore
+    from sales_engine.sending.review_store import ReviewStore
+
+    cid = "cand:domain:tecnoengineering.com"
+    CandidateStore(db_path=so_db).save_candidate(
+        CandidateCompany(
+            candidate_id=cid,
+            company_name="Tecnoengineering s.r.l.",
+            company_domain="tecnoengineering.com",
+            discovery_status=DiscoveryStatus.discovered,
+            qualification_outcome=QualificationOutcome.qualified_for_enrichment,
+        )
+    )
+    reg_rec = LeadRegisterStore(db_path=so_db).save_record(
+        LeadRegisterRecord(
+            candidate_id=cid,
+            record_number=1411,
+            priority_level="A",
+            priority_rationale="BIM MEP engineering firm",
+            company_name="Tecnoengineering s.r.l.",
+            geographic_location="Firenze, Italy",
+            provenance_source="operator_edited",
+        )
+    )
+    assert reg_rec.geographic_location == "Firenze, Italy"
+
+    _seed_authorized_gemini(rc_db)
+    BudgetLedger(db_path=llm_db, config=BudgetPolicyConfig(enabled=True, daily_limit_usd=1.0, monthly_limit_usd=15.0))
+
+    kb_dir = Path(__file__).resolve().parent.parent.parent / "Knowledge-Input"
+    if not kb_dir.is_dir():
+        kb_dir = Path(r"C:\pyBIM Project Files\Sales-AI-Workspace\Sales-AI-Dev\Knowledge-Input")
+    snap = import_pybim_knowledge(
+        kb_dir / "pyBIM_Master_Service_Catalog_v2.5.json",
+        kb_dir / "pyBIM_B2B_Email_Three_Mode_Master_v2.5_SKILL.md",
+        db_path=kb_db,
+        actor="qa_e2e",
+        activate_initial=True,
+    )
+    from sales_engine.knowledge.store import PybimKnowledgeStore
+    kb_session = KnowledgeContextCoordinator(PybimKnowledgeStore(db_path=kb_db)).start_batch_context()
+    assert len(kb_session.snapshot.services) == 62
+
+    ok_resp = MagicMock()
+    ok_resp.raw_text = json.dumps({
+        "subject": "Collaborazione BIM MEP",
+        "body": "Buongiorno Marco, abbiamo visto le vostre attività BIM MEP a Firenze.",
+        "service_used": "pyBIM-SVC-01",
+        "personalization_notes": "Grounded in BIM MEP",
+        "evidence_refs": ["EVID-1"],
+        "cta": "Disponibili per un breve confronto?",
+    })
+    ok_resp.input_tokens = 250
+    ok_resp.output_tokens = 120
+    mock_llm = MagicMock()
+    mock_llm.generate.return_value = ok_resp
+
+    gen = EmailGenerator(
+        llm_client=mock_llm,
+        model_name="gemini-2.5-flash-lite",
+        provider_id="gemini",
+        research_db_path=rc_db,
+        llm_db_path=llm_db,
+    )
+    draft, err_code, _ = gen.generate_draft(_make_ctx("Italy"))
+    assert err_code is None and draft is not None
+    assert draft.approval_status == "pending_review"
+    assert draft.send_status == "not_sent"
+
+    from sales_engine.sending.review_store import ReviewStore
+    from sales_engine.sending.schemas import StoredDraft
+
+    import hashlib
+    content_hash = hashlib.sha256(f"{draft.subject}\n{draft.body}".encode("utf-8")).hexdigest()
+    rev_store = ReviewStore(db_path=so_db)
+    stored = StoredDraft(
+        draft_id=draft.draft_id,
+        revision=draft.revision,
+        lead_id=draft.lead_id,
+        contact_id=draft.contact_id,
+        recipient_name=draft.recipient_name,
+        recipient_title=draft.recipient_title,
+        recipient_email=draft.recipient_email or "m.rossi@tecnoengineering.com",
+        sender_email="info@pybim.it",
+        sender_name="pyBIM Team",
+        subject=draft.subject,
+        body=draft.body,
+        service_used=draft.service_used,
+        personalization_notes=draft.personalization_notes,
+        evidence_refs=draft.evidence_refs,
+        source_job_urls=draft.source_job_urls,
+        language=draft.language,
+        tone=draft.tone,
+        prompt_version=draft.prompt_version,
+        generation_model=draft.generation_model,
+        approval_status="pending_review",
+        send_status="not_sent",
+        content_hash=content_hash,
+        candidate_id=cid,
+    )
+    rev_store.save_draft(stored)
+    saved = rev_store.get_draft(draft.draft_id)
+    assert saved is not None and saved.send_status == "not_sent"
+
+    rec = create_coordinated_recovery_set(
+        dest_root=tmp_path / "recsets",
+        sales_db_path=so_db,
+        research_db_path=rc_db,
+        llm_db_path=llm_db,
+        knowledge_db_path=kb_db,
+        actor="qa_e2e",
+    )
+    assert rec["manifest"]["completeness_status"] == "COMPLETE"
+    assert verify_recovery_set(rec["recovery_set_dir"])["success"] is True
+    rst = restore_recovery_set(rec["recovery_set_dir"], tmp_path / "restored")
+    assert rst["success"] is True
+    assert ReviewStore(db_path=tmp_path / "restored" / "sales_outreach.db").get_draft(draft.draft_id) is not None

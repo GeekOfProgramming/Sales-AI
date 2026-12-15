@@ -331,6 +331,18 @@ def test_execute_company_analysis_triggers_qualification(tmp_path: Path, monkeyp
     cand_store, reg_store, snap_store = _seed_candidate_and_register(
         db_path, cid, "hook-firm.it", "Hook Engineering Srl"
     )
+    from sales_engine.llm_gateway.provider_governance import ProviderAccountStore
+    ProviderAccountStore(snap_store.db_path).save_config(
+        provider_id="gemini",
+        account_tier="PAID",
+        usage_policy="PAID_AUTHORIZED",
+        entitlement_verified=True,
+        quota_rpm=60,
+        quota_tpm=1_000_000,
+        quota_rpd=1500,
+        is_draft=False,
+        actor_id="qa_synthetic",
+    )
     snap = _create_snapshot(snap_store, cid, "snap_hook", "hook-firm.it", "Hook Engineering Srl", "chk_hook")
     reg_rec = reg_store.get_record(cid)
 
