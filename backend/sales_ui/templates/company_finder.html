@@ -33,35 +33,35 @@
     </div>
     <div class="card-body" style="padding: 0;">
       {% if results %}
-      <div class="table-responsive">
-        <table class="table" style="margin-bottom: 0; font-size: 0.84rem;">
+      <div class="table-responsive" style="overflow-x: auto;">
+        <table class="table" style="margin-bottom: 0; font-size: 0.84rem; table-layout: fixed; width: 100%; min-width: 920px;">
           <thead>
             <tr>
-              <th>Company &amp; Candidate</th>
-              <th>Recipient Email(s)</th>
-              <th>Confirmed Outreach</th>
-              <th>Sending Mailbox</th>
-              <th>Reply / Governance</th>
-              <th>Evidence Sources</th>
+              <th style="width: 24%;">Company &amp; Candidate</th>
+              <th style="width: 22%;">Recipient Email(s)</th>
+              <th style="width: 15%;">Confirmed Outreach</th>
+              <th style="width: 15%;">Sending Mailbox</th>
+              <th style="width: 12%;">Reply / Governance</th>
+              <th style="width: 12%;">Evidence Sources</th>
             </tr>
           </thead>
           <tbody>
             {% for r in results %}
             <tr>
-              <td>
+              <td style="overflow-wrap: anywhere; word-break: break-word;">
                 {% if r.candidate_id %}
                   <a href="/sales/candidates/{{ r.candidate_id }}" style="font-weight: 700;">{{ r.company_name }}</a><br>
-                  <code style="font-size: 0.74rem;">{{ r.candidate_id }}</code>
+                  <code style="font-size: 0.74rem; overflow-wrap: anywhere;">{{ r.candidate_id }}</code>
                 {% else %}
                   <strong>{{ r.company_name }}</strong><br>
                   <span class="badge badge-secondary">UNMATCHED RECORD</span>
                 {% endif %}
                 {% if r.canonical_domain %}
-                  <div style="font-size: 0.76rem; color: var(--text-secondary);">{{ r.canonical_domain }}</div>
+                  <div style="font-size: 0.76rem; color: var(--text-secondary); overflow-wrap: anywhere;">{{ r.canonical_domain }}</div>
                 {% endif %}
               </td>
-              <td>
-                {% for em in r.recipient_emails %}<code>{{ em }}</code>{% if not loop.last %}<br>{% endif %}{% else %}<span style="color: var(--text-secondary);">—</span>{% endfor %}
+              <td style="overflow-wrap: anywhere; word-break: break-word;">
+                {% for em in r.recipient_emails %}<code style="overflow-wrap: anywhere;">{{ em }}</code>{% if not loop.last %}<br>{% endif %}{% else %}<span style="color: var(--text-secondary);">—</span>{% endfor %}
               </td>
               <td>
                 <strong>{{ r.confirmed_outreach_count }}</strong> confirmed<br>

@@ -318,8 +318,10 @@ def search_companies_and_emails(
             cdom = (crow["company_domain"] or "").strip().lower()
             trusted_doms = dm_store.expand_trusted_domains(candidate_id=cid, domain=cdom) if dm_store else ([cdom] if cdom else [])
 
-            # Deduplicate confirmed sent events across mailbox_messages, historical_sent_emails, manual_outreach_log, historical_outreach_events
+            # Deduplicate confirmed sent events across mailbox_messages, historical_sent_emails, manual_outreach_log
+            # while treating undated/derived historical_outreach_events projections as supporting evidence only.
             dedup_keys: Set[str] = set()
+            fallback_sigs: Set[str] = set()
             timestamps: List[str] = []
             senders: Set[str] = set()
             rec_emails: Set[str] = set(cand_hits[cid]["emails"])
@@ -330,7 +332,16 @@ def search_companies_and_emails(
             def _record_event(msg_id: Optional[str], to_em: str, sent_ts: Optional[str], sender: Optional[str], subj: Optional[str], src_tag: str) -> None:
                 mid_clean = (msg_id or "").strip().lower()
                 date_bkt = str(sent_ts or "")[:10]
-                key = f"mid:{mid_clean}" if mid_clean else f"fb:{to_em.lower()}:{date_bkt}:{(subj or '').strip().lower()[:40]}"
+                norm_subj = " ".join((subj or "").split()).lower()[:60]
+                fb_sig = f"{to_em.lower()}|{date_bkt}|{norm_subj}" if (to_em and date_bkt) else ""
+                if mid_clean and "@" in mid_clean:
+                    key = f"mid:{mid_clean}"
+                elif fb_sig and fb_sig in fallback_sigs:
+                    key = fb_sig
+                elif mid_clean:
+                    key = f"hsid:{mid_clean}"
+                else:
+                    key = f"fb:{to_em.lower()}:{date_bkt}:{norm_subj}"
                 if to_em:
                     rec_emails.add(to_em.lower())
                 if sender:
@@ -338,10 +349,15 @@ def search_companies_and_emails(
                 if subj and subj not in subjects:
                     subjects.append(subj)
                 sources.add(src_tag)
-                if key not in dedup_keys:
-                    dedup_keys.add(key)
-                    if sent_ts:
-                        timestamps.append(str(sent_ts))
+                if fb_sig:
+                    fallback_sigs.add(fb_sig)
+                if key not in dedup_keys and key not in fallback_sigs - ({fb_sig} if key == fb_sig else set()):
+                    if key not in dedup_keys:
+                        dedup_keys.add(key)
+                        if sent_ts:
+                            timestamps.append(str(sent_ts))
+                if fb_sig:
+                    dedup_keys.add(key) if key == fb_sig else None
 
             if _table_exists(conn, "mailbox_messages"):
                 mb_cols = _table_cols(conn, "mailbox_messages")
@@ -399,9 +415,19 @@ def search_companies_and_emails(
                     "SELECT event_id, contact_email, contacted_at, reply_status FROM historical_outreach_events WHERE candidate_id = ?;",
                     (cid,),
                 ).fetchall():
-                    _record_event(None, er["contact_email"] or "", er["contacted_at"], None, er["event_id"], "HISTORICAL_IMPORT")
+                    em_ev = (er["contact_email"] or "").strip().lower()
+                    if em_ev:
+                        rec_emails.add(em_ev)
                     if (er["reply_status"] or "").lower() in ("replied", "converted"):
                         reply_status = "REPLIED"
+                    ev_id = str(er["event_id"] or "")
+                    ev_ts = er["contacted_at"]
+                    # Derived outreach projections (outreach:...) or undated rows are supporting evidence only
+                    if not ev_ts or ev_id.startswith("outreach:"):
+                        if not dedup_keys:
+                            sources.add("HISTORICAL_PROJECTION")
+                        continue
+                    _record_event(None, em_ev, ev_ts, None, ev_id, "HISTORICAL_IMPORT")
 
             if _table_exists(conn, "manual_outreach_log"):
                 mo_cols = _table_cols(conn, "manual_outreach_log")

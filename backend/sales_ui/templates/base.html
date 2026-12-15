@@ -44,7 +44,7 @@
 
       <!-- 3. Companies & Research -->
       <div class="nav-item nav-dropdown">
-        <button class="nav-link nav-dropdown-toggle {% if active_tab in ('candidates', 'register', 'leads') %}active{% endif %}" type="button" aria-haspopup="true" aria-expanded="false" id="nav-companies-btn">
+        <button class="nav-link nav-dropdown-toggle {% if active_tab in ('candidates', 'register', 'leads', 'finder') %}active{% endif %}" type="button" aria-haspopup="true" aria-expanded="false" id="nav-companies-btn">
           <span>Companies &amp; Research</span>
           <span class="nav-dropdown-caret" aria-hidden="true">▾</span>
         </button>
@@ -70,6 +70,9 @@
           </a>
           <a href="/sales/leads" class="nav-dropdown-item {% if active_tab == 'leads' %}active{% endif %}">
             <span>Qualified Leads</span>
+          </a>
+          <a href="/sales/finder" class="nav-dropdown-item {% if active_tab == 'finder' %}active{% endif %}">
+            <span>Company &amp; Email Finder</span>
           </a>
         </div>
       </div>

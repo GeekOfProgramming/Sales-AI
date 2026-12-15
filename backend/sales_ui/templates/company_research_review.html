@@ -399,7 +399,7 @@ function rrUpdateNormTarget(rawVal) {
     <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.5rem;">
       <strong>📋 Incremental Research Plan (Max {{ incremental_plan_view.initial_max_pages|default(20) }} Initial + {{ incremental_plan_view.supplementary_max_pages|default(20) }} Supplementary &le; {{ incremental_plan_view.max_total_pages|default(40) }})</strong>
       {% if incremental_plan_view %}
-      <span class="badge badge-info">Stage: {{ incremental_plan_view.stage }} &bull; Analyzed: {{ incremental_plan_view.analyzed_pages_count }}/{{ incremental_plan_view.max_total_pages }}</span>
+      <span class="badge badge-info">Stage: {{ incremental_plan_view.stage }} &bull; Selected: {{ incremental_plan_view.selected_pages_count|default(0) }} &bull; Successfully Analyzed: {{ incremental_plan_view.analyzed_pages_count }}/{{ incremental_plan_view.max_total_pages }}</span>
       {% endif %}
     </div>
     {% if field_coverage %}
@@ -487,9 +487,9 @@ function rrUpdateNormTarget(rawVal) {
         <label class="form-label" style="font-size: 0.74rem;">Transport</label>
         <select id="rrSelectTransport" class="form-control" style="font-size: 0.78rem;" onchange="rrRefreshPreview()">
           <option value="auto" selected>Auto (Provider Default)</option>
-          <option value="google_gemini_native">google_gemini_native</option>
-          <option value="openai_compat">openai_compat</option>
-          <option value="cohere_native">cohere_native</option>
+          <option value="openai_compatible">openai_compatible</option>
+          <option value="gemini_native">gemini_native</option>
+          <option value="cohere_v2">cohere_v2</option>
         </select>
       </div>
       <div>
@@ -518,8 +518,8 @@ function rrUpdateNormTarget(rawVal) {
 
     <!-- Provider-Aware Cost & Admission Preview (Zero Dispatch) -->
     <div style="display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center; padding: 0.45rem 0.6rem; border-radius: 4px; background: var(--bg-card); border: 1px solid var(--border-color); font-size: 0.78rem;">
-      <span>Est. Full Cost: <strong id="rrPreviewCostLabel">{% if analysis_preflight and analysis_preflight.pricing_known %}${{ "%.6f"|format(analysis_preflight.estimated_cost_usd) }}{% else %}UNKNOWN{% endif %}</strong></span>
-      <span>Next Attempt: <strong id="rrPreviewNextLabel">{% if analysis_preflight and analysis_preflight.pricing_known and analysis_preflight.estimated_next_attempt_usd is not none %}${{ "%.6f"|format(analysis_preflight.estimated_next_attempt_usd) }}{% else %}UNKNOWN{% endif %}</strong></span>
+      <span title="Advisory full-snapshot estimate across all planned chunks">Advisory Full-Snapshot Est.: <strong id="rrPreviewCostLabel">{% if analysis_preflight and analysis_preflight.pricing_known %}${{ "%.6f"|format(analysis_preflight.estimated_cost_usd) }}{% else %}UNKNOWN{% endif %}</strong></span>
+      <span title="Chunk-1 preflight estimate used for financial admission">Chunk-1 Preflight (Controls Admission): <strong id="rrPreviewNextLabel">{% if analysis_preflight and analysis_preflight.pricing_known and analysis_preflight.estimated_next_attempt_usd is not none %}${{ "%.6f"|format(analysis_preflight.estimated_next_attempt_usd) }}{% else %}UNKNOWN{% endif %}</strong></span>
       <span>Pricing: <code id="rrPreviewPricingVer">{{ analysis_preflight.pricing_version|default('UNKNOWN') if analysis_preflight else 'UNKNOWN' }}</code></span>
       <span id="rrPreviewAdmissionBadge" class="badge badge-info">Admission: Ready</span>
     </div>

@@ -6641,12 +6641,11 @@ async def candidate_research_view(
         )
         if latest_snapshot and has_snap_db:
             active_plan = snap_store.get_active_research_plan(candidate_id, latest_snapshot.snapshot_id)
-            analyzed_ids = list((active_plan or {}).get("analyzed_evidence_ids") or [])
-            if not analyzed_ids and sel_meta_ro:
-                analyzed_ids = list(sel_meta_ro.get("selected_evidence_ids") or [])
+            analyzed_ids = list(dict.fromkeys((active_plan or {}).get("analyzed_evidence_ids") or []))
+            selected_ids_ro = list(dict.fromkeys((sel_meta_ro or {}).get("selected_evidence_ids") or []))
             supplementary_plan = recommend_supplementary_pages(
                 latest_snapshot,
-                already_selected_ids=analyzed_ids,
+                already_selected_ids=analyzed_ids or selected_ids_ro,
                 missing_fields=field_coverage["missing_or_weak_fields"],
                 approved_fields=valid_field_reviews,
             )
@@ -6656,6 +6655,7 @@ async def candidate_research_view(
                 "initial_max_pages": INITIAL_MAX_PAGES,
                 "supplementary_max_pages": SUPPLEMENTARY_MAX_PAGES,
                 "max_total_pages": INCREMENTAL_MAX_TOTAL_PAGES,
+                "selected_pages_count": len(selected_ids_ro),
                 "analyzed_pages_count": len(analyzed_ids),
                 "remaining_plan_cap": max(0, INCREMENTAL_MAX_TOTAL_PAGES - len(analyzed_ids)),
             }
@@ -7345,11 +7345,13 @@ async def preview_research_estimate_action(
         int(preflight.get("total_context_chars", 0) or 0) // max(1, int(preflight.get("chunks_count", 1) or 1))
     ) + 1250 + schema_chars
     t_enum = None
-    if transport and transport != "auto":
+    if transport and transport.strip().lower() != "auto":
         try:
             t_enum = ProviderTransport(transport.strip().lower())
         except ValueError:
-            t_enum = None
+            return JSONResponse({"ok": False, "error": f"Unsupported transport: {transport}"}, status_code=400)
+        if t_enum not in SIX_PROVIDER_SPECS[pid].supported_transports:
+            return JSONResponse({"ok": False, "error": f"Transport {t_enum.value} is not supported for provider {pid}"}, status_code=400)
 
     adm = evaluate_pre_dispatch_admission(
         provider_id=pid,
@@ -7474,7 +7476,7 @@ async def analyze_candidate_snapshot_action(
     eff_provider = (provider or "gemini").strip().lower()
     eff_model = (model or "gemini-3.5-flash-lite").strip()
 
-    from sales_engine.llm_gateway.six_provider_registry import MODEL_CAPABILITY_CATALOG, SIX_PROVIDER_SPECS
+    from sales_engine.llm_gateway.six_provider_registry import MODEL_CAPABILITY_CATALOG, ProviderTransport, SIX_PROVIDER_SPECS
     if eff_provider not in SIX_PROVIDER_SPECS:
         return RedirectResponse(
             f"/sales/candidates/{candidate_id}/research?error={quote(f'Unknown or unauthorized provider: {eff_provider}')}",
@@ -7486,6 +7488,19 @@ async def analyze_candidate_snapshot_action(
             f"/sales/candidates/{candidate_id}/research?error={quote(f'Model {eff_model} is not registered for provider {eff_provider}.')}",
             status_code=status.HTTP_303_SEE_OTHER,
         )
+    if transport and transport.strip().lower() != "auto":
+        try:
+            t_enum_sub = ProviderTransport(transport.strip().lower())
+        except ValueError:
+            return RedirectResponse(
+                f"/sales/candidates/{candidate_id}/research?error={quote(f'Unsupported transport: {transport}')}",
+                status_code=status.HTTP_303_SEE_OTHER,
+            )
+        if t_enum_sub not in SIX_PROVIDER_SPECS[eff_provider].supported_transports:
+            return RedirectResponse(
+                f"/sales/candidates/{candidate_id}/research?error={quote(f'Transport {t_enum_sub.value} is not supported for provider {eff_provider}.')}",
+                status_code=status.HTTP_303_SEE_OTHER,
+            )
 
     # Concurrency and duplicate browser submission guard (bounded execution)
     import asyncio

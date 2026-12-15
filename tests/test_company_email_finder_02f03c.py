@@ -210,3 +210,80 @@ def test_finder_ui_readonly_and_candidate_detail_link(tmp_path: Path):
         assert f"/sales/candidates/{cid}" in resp.text
         assert "CONFIRMED_MAILBOX_SENT" in resp.text
         assert "UNKNOWN" in resp.text
+        # OP-08: Companies & Research dropdown exposes /sales/finder
+        assert 'href="/sales/finder"' in resp.text
+
+
+def test_finder_op06_dedup_projection_vs_distinct_emails(tmp_path: Path):
+    db_path = str(tmp_path / "op06_finder.db")
+    cand_store = CandidateStore(db_path=db_path)
+    mb_repo = MailboxRepository(db_path=db_path)
+    mb_repo.apply_migrations()
+    mb_repo.save_account(
+        MailboxAccountRecord(
+            account_id="acc_it",
+            email_address="info@pybim.it",
+            display_name="pyBIM IT",
+            imap_host="imap.register.it",
+            imap_port=993,
+            smtp_host="smtps.register.it",
+            smtp_port=465,
+            username="info@pybim.it",
+            credential_ref="env:TEST",
+        )
+    )
+    mb_repo.save_folder(MailboxFolderRecord(folder_id="fld_sent", account_id="acc_it", folder_name="Sent", folder_role="sent"))
+
+    cid = "cand:domain:verificaprogettibim.it"
+    cand_store.save_candidate(CandidateCompany(candidate_id=cid, company_name="EN3 Srl", company_domain="verificaprogettibim.it", country="Italy"))
+
+    # 1 confirmed sent email + 1 undated derived outreach projection -> count MUST be 1
+    mb_repo.save_message(
+        MailboxMessageRecord(
+            message_id="msg_en3_1",
+            account_id="acc_it",
+            folder_role="sent",
+            folder_id="fld_sent",
+            direction="outbound",
+            imap_uid=1,
+            imap_uidvalidity=1,
+            rfc_message_id="<en3-1@pybim.it>",
+            from_address="info@pybim.it",
+            to_addresses=["milano@verificaprogettibim.it"],
+            subject="Supporto BIM",
+            date_utc="2026-12-02T08:11:00+00:00",
+        )
+    )
+    with cand_store._get_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO historical_outreach_events (event_id, candidate_id, contact_email, contacted_at, reply_status)
+            VALUES (?, ?, ?, NULL, NULL);
+            """,
+            (f"outreach:{cid}:abc123", cid, "milano@verificaprogettibim.it"),
+        )
+        conn.commit()
+
+    res1 = search_companies_and_emails(query="milano@verificaprogettibim.it", db_path=db_path)
+    assert res1["total"] == 1
+    assert res1["results"][0]["confirmed_outreach_count"] == 1
+
+    # Add a genuinely distinct second email to the same recipient -> count MUST be 2
+    mb_repo.save_message(
+        MailboxMessageRecord(
+            message_id="msg_en3_2",
+            account_id="acc_it",
+            folder_role="sent",
+            folder_id="fld_sent",
+            direction="outbound",
+            imap_uid=2,
+            imap_uidvalidity=1,
+            rfc_message_id="<en3-2@pybim.it>",
+            from_address="info@pybim.it",
+            to_addresses=["milano@verificaprogettibim.it"],
+            subject="Follow-up BIM",
+            date_utc="2026-12-10T09:00:00+00:00",
+        )
+    )
+    res2 = search_companies_and_emails(query="milano@verificaprogettibim.it", db_path=db_path)
+    assert res2["results"][0]["confirmed_outreach_count"] == 2
