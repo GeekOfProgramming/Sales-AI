@@ -237,6 +237,28 @@ def test_02_research_review_provider_panel_modes_4_tiers_and_preview_estimate(tm
         assert "ADVANCED_MULTI_AI" in html
         assert "$0.150" in html
 
+        # Unconfigured Gemini preview is fail-closed (admitted=False)
+        r_prev_unconf = client.get(
+            f"/sales/candidates/{cid}/research/preview-estimate?provider=gemini&model=gemini-3.5-flash-lite&snapshot_id={env['snap'].snapshot_id}"
+        )
+        assert r_prev_unconf.status_code == 200
+        assert r_prev_unconf.json()["admission"]["admitted"] is False
+
+        # Explicitly configure synthetic Gemini policy, then preview shows admitted=True
+        from sales_engine.llm_gateway.provider_governance import ProviderAccountStore
+        ProviderAccountStore(env["snap_store"].db_path).save_config(
+            provider_id="gemini",
+            account_tier="PAID",
+            usage_policy="PAID_AUTHORIZED",
+            entitlement_verified=True,
+            approved_models=["gemini-3.5-flash-lite"],
+            quota_rpm=60,
+            quota_tpm=1_000_000,
+            quota_rpd=1500,
+            is_draft=False,
+            actor_id="test-operator",
+        )
+
         # Provider-aware preview endpoint: zero dispatch, zero DB mutation
         r_prev_gem = client.get(
             f"/sales/candidates/{cid}/research/preview-estimate?provider=gemini&model=gemini-3.5-flash-lite&snapshot_id={env['snap'].snapshot_id}"

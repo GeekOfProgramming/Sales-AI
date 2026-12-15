@@ -80,7 +80,7 @@
             {% elif p.blocking_reasons %}
               <span class="badge badge-warning">BLOCKED</span>
             {% else %}
-              <span class="badge badge-success">AVAILABLE</span>
+              <span class="badge badge-success">POLICY READY (UNPROBED)</span>
             {% endif %}
           </td>
         </tr>
@@ -157,8 +157,9 @@
               Ent: {{ m.entitlement_status }}
             </td>
             <td>
-              {% if m.input_usd_per_1m is not none %}
-                ${{ m.input_usd_per_1m }}/1M in, ${{ m.output_usd_per_1m }}/1M out
+              {% if m.input_usd_per_1m is not none or m.output_usd_per_1m is not none %}
+                Input: {{ ('$%.4g/1M (registered)'|format(m.input_usd_per_1m)) if m.input_usd_per_1m is not none else 'UNKNOWN' }} &bull;
+                Output: {{ ('$%.4g/1M (registered)'|format(m.output_usd_per_1m)) if m.output_usd_per_1m is not none else 'UNKNOWN' }}
                 ({{ m.pricing_version }}, {{ m.pricing_source_date }})
               {% else %}
                 UNKNOWN
@@ -181,7 +182,7 @@
             <label class="form-label" style="font-size: 0.75rem;">Account Tier</label>
             <select name="account_tier" class="form-control" style="font-size: 0.78rem;">
               {% for t in ('UNKNOWN', 'FREE', 'TRIAL', 'PAID') %}
-              <option value="{{ t }}" {% if (draft_cfg.account_tier.value if draft_cfg else p.account_tier) == t %}selected{% endif %}>{{ t }}</option>
+              <option value="{{ t }}" {% if (draft_cfg.account_tier.value if draft_cfg else 'UNKNOWN') == t %}selected{% endif %}>{{ t }}</option>
               {% endfor %}
             </select>
           </div>
@@ -189,7 +190,7 @@
             <label class="form-label" style="font-size: 0.75rem;">Usage Policy</label>
             <select name="usage_policy" class="form-control" style="font-size: 0.78rem;">
               {% for pol in ('DISABLED', 'FREE_ONLY', 'PAID_AUTHORIZED') %}
-              <option value="{{ pol }}" {% if (draft_cfg.usage_policy.value if draft_cfg else p.usage_policy) == pol %}selected{% endif %}>{{ pol }}</option>
+              <option value="{{ pol }}" {% if (draft_cfg.usage_policy.value if draft_cfg else 'DISABLED') == pol %}selected{% endif %}>{{ pol }}</option>
               {% endfor %}
             </select>
           </div>
@@ -197,24 +198,24 @@
         <div style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 0.4rem; margin-bottom: 0.5rem;">
           <div>
             <label class="form-label" style="font-size: 0.72rem;">RPM</label>
-            <input type="number" name="quota_rpm" min="0" class="form-control" style="font-size: 0.76rem;" value="{{ p.quota_config.rpm if p.quota_config.rpm is not none else '' }}">
+            <input type="number" name="quota_rpm" min="0" class="form-control" style="font-size: 0.76rem;" value="{{ draft_cfg.quota.rpm if draft_cfg and draft_cfg.quota.rpm is not none else '' }}">
           </div>
           <div>
             <label class="form-label" style="font-size: 0.72rem;">TPM</label>
-            <input type="number" name="quota_tpm" min="0" class="form-control" style="font-size: 0.76rem;" value="{{ p.quota_config.tpm if p.quota_config.tpm is not none else '' }}">
+            <input type="number" name="quota_tpm" min="0" class="form-control" style="font-size: 0.76rem;" value="{{ draft_cfg.quota.tpm if draft_cfg and draft_cfg.quota.tpm is not none else '' }}">
           </div>
           <div>
             <label class="form-label" style="font-size: 0.72rem;">RPD</label>
-            <input type="number" name="quota_rpd" min="0" class="form-control" style="font-size: 0.76rem;" value="{{ p.quota_config.rpd if p.quota_config.rpd is not none else '' }}">
+            <input type="number" name="quota_rpd" min="0" class="form-control" style="font-size: 0.76rem;" value="{{ draft_cfg.quota.rpd if draft_cfg and draft_cfg.quota.rpd is not none else '' }}">
           </div>
           <div>
             <label class="form-label" style="font-size: 0.72rem;">Monthly</label>
-            <input type="number" name="quota_monthly_requests" min="0" class="form-control" style="font-size: 0.76rem;" value="{{ p.quota_config.monthly_requests if p.quota_config.monthly_requests is not none else '' }}">
+            <input type="number" name="quota_monthly_requests" min="0" class="form-control" style="font-size: 0.76rem;" value="{{ draft_cfg.quota.monthly_requests if draft_cfg and draft_cfg.quota.monthly_requests is not none else '' }}">
           </div>
         </div>
         <div style="display: flex; gap: 0.75rem; flex-wrap: wrap; margin-bottom: 0.5rem;">
-          <label style="font-size: 0.76rem;"><input type="checkbox" name="free_only_guaranteed" value="1" {% if p.free_only_guaranteed %}checked{% endif %}> Free-Only Guaranteed</label>
-          <label style="font-size: 0.76rem;"><input type="checkbox" name="entitlement_verified" value="1" {% if p.entitlement_verified %}checked{% endif %}> Entitlement Verified</label>
+          <label style="font-size: 0.76rem;"><input type="checkbox" name="free_only_guaranteed" value="1" {% if draft_cfg and draft_cfg.free_only_guaranteed %}checked{% endif %}> Free-Only Guaranteed</label>
+          <label style="font-size: 0.76rem;"><input type="checkbox" name="entitlement_verified" value="1" {% if draft_cfg and draft_cfg.entitlement_verified %}checked{% endif %}> Entitlement Verified</label>
         </div>
         <div style="display: flex; gap: 0.5rem;">
           <button type="submit" name="save_mode" value="draft" class="btn btn-secondary" style="font-size: 0.76rem; padding: 0.25rem 0.6rem;">Save Draft Config</button>

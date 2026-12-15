@@ -767,16 +767,6 @@ class ProviderAccountStore:
                     monthly_requests=row["quota_monthly_requests"],
                 ),
             )
-        if pid == "gemini" and not is_draft:
-            return ProviderAccountConfig(
-                provider_id="gemini",
-                account_tier=AccountTier.PAID,
-                usage_policy=UsagePolicy.PAID_AUTHORIZED,
-                free_only_guaranteed=False,
-                entitlement_verified=True,
-                approved_models=("gemini-3.5-flash-lite",),
-                quota=ProviderQuotaConfig(rpm=60, tpm=1_000_000, rpd=1500),
-            )
         return ProviderAccountConfig(provider_id=pid)
 
     def get_all_effective_configs(self, *, is_draft: bool = False) -> Dict[str, ProviderAccountConfig]:
@@ -811,15 +801,6 @@ class ProviderAccountStore:
             return False, f"Invalid account_tier or usage_policy: {exc}"
 
         spec = SIX_PROVIDER_SPECS[pid]
-        if not is_draft and policy_enum != UsagePolicy.DISABLED:
-            if spec.implementation_status not in ("ACTIVE", "IMPLEMENTED"):
-                return False, (
-                    f"Cannot activate '{spec.display_name}' ({spec.implementation_status}): "
-                    f"{spec.commercial_blocker or 'commercial/privacy activation prerequisites not met.'}"
-                )
-            if policy_enum == UsagePolicy.FREE_ONLY and (tier_enum != AccountTier.FREE or not free_only_guaranteed):
-                return False, "FREE_ONLY active policy requires AccountTier=FREE and free_only_guaranteed=True."
-
         valid_models = {m.model_id for m in MODEL_CAPABILITY_CATALOG.values() if m.provider_id == pid}
         clean_models = [m.strip() for m in (approved_models or []) if m and m.strip()]
         invalid_models = [m for m in clean_models if m not in valid_models]
@@ -829,6 +810,37 @@ class ProviderAccountStore:
         for qname, qval in (("RPM", quota_rpm), ("TPM", quota_tpm), ("RPD", quota_rpd), ("Monthly", quota_monthly_requests)):
             if qval is not None and int(qval) < 0:
                 return False, f"Quota {qname} must be non-negative."
+
+        if not is_draft and policy_enum != UsagePolicy.DISABLED:
+            if spec.implementation_status not in ("ACTIVE", "IMPLEMENTED"):
+                return False, (
+                    f"Cannot activate '{spec.display_name}' ({spec.implementation_status}): "
+                    f"{spec.commercial_blocker or 'commercial/privacy activation prerequisites not met.'}"
+                )
+            if tier_enum == AccountTier.UNKNOWN:
+                return False, "Account tier cannot be UNKNOWN when activating a non-disabled usage policy."
+            if not entitlement_verified:
+                return False, "Explicit account entitlement verification is required before activating a usage policy."
+            if policy_enum == UsagePolicy.FREE_ONLY and (tier_enum != AccountTier.FREE or not free_only_guaranteed):
+                return False, "FREE_ONLY active policy requires AccountTier=FREE and free_only_guaranteed=True."
+            if policy_enum == UsagePolicy.PAID_AUTHORIZED and tier_enum not in (AccountTier.PAID, AccountTier.TRIAL):
+                return False, "PAID_AUTHORIZED active policy requires AccountTier=PAID or TRIAL."
+            if not any(qval is not None and int(qval) > 0 for qval in (quota_rpm, quota_tpm, quota_rpd, quota_monthly_requests)):
+                return False, "At least one positive quota bound (RPM, TPM, RPD, or Monthly) is required for an active policy."
+
+            pid_models = [m for m in MODEL_CAPABILITY_CATALOG.values() if m.provider_id == pid]
+            models_to_check = [m for m in pid_models if m.model_id in clean_models] if clean_models else pid_models
+            eligible_models = [m for m in models_to_check if m.commercial_eligibility.value != "PROHIBITED_COMMERCIAL"]
+            if clean_models and len(eligible_models) != len(models_to_check):
+                return False, f"Selected model(s) for '{pid}' are not commercially eligible."
+            if not eligible_models:
+                return False, f"No commercially eligible models available for '{pid}'."
+            if policy_enum == UsagePolicy.PAID_AUTHORIZED:
+                priced = [m for m in eligible_models if get_strict_model_pricing(pid, m.model_id) is not None]
+                if clean_models and len(priced) != len(eligible_models):
+                    return False, f"Selected model(s) for '{pid}' lack verified pricing for PAID_AUTHORIZED policy."
+                if not priced:
+                    return False, f"No models with known pricing available for '{pid}' PAID_AUTHORIZED policy."
 
         now_iso = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:
