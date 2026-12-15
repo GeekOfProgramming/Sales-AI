@@ -17,7 +17,7 @@ from sales_engine.knowledge.models import (
     ServiceFamilyRecord,
     SourceProvenance,
 )
-from sales_engine.knowledge.store import PybimKnowledgeStore
+from sales_engine.knowledge.store import PybimKnowledgeStore, resolve_knowledge_db_path
 
 EXPECTED_CATALOG_SCHEMA = "pybim.service-catalog/2.5"
 
@@ -293,15 +293,11 @@ def import_pybim_knowledge(
     actor: str = "system",
     activate_initial: bool = True,
     parent_snapshot_id: Optional[str] = None,
+    fail_on_same_version_conflict: bool = False,
 ) -> PybimKnowledgeSnapshot:
     """
     Validate sources, build an immutable knowledge snapshot, and idempotently
     persist it to PybimKnowledgeStore without partial writes on error.
-    - When no active snapshot exists and activate_initial=True, records initial
-      approval revision (preserving source statuses) and activates it atomically.
-    - When an active snapshot already exists, persists the new source snapshot
-      as 'proposed' with parent_snapshot_id set, never auto-activating or
-      auto-promoting commercial readiness.
     """
     snapshot = build_knowledge_snapshot(
         catalog_path=catalog_path,
@@ -309,7 +305,19 @@ def import_pybim_knowledge(
         language_policy=language_policy,
     )
     snapshot.created_by = actor
-    target_store = store or PybimKnowledgeStore(db_path=db_path or Path("data") / "sales_outreach.db")
+    target_db = resolve_knowledge_db_path(db_path=db_path) if store is None else Path(store.db_path)
+    target_store = store or PybimKnowledgeStore(db_path=target_db)
+
+    if fail_on_same_version_conflict:
+        for existing in target_store.list_snapshots(snapshot.knowledge_id):
+            if (
+                existing.provenance.source_version == snapshot.provenance.source_version
+                and existing.snapshot_checksum != snapshot.snapshot_checksum
+            ):
+                raise KnowledgeValidationError(
+                    f"Version conflict: source_version '{snapshot.provenance.source_version}' already exists "
+                    f"with checksum {existing.snapshot_checksum[:12]} (incoming {snapshot.snapshot_checksum[:12]})."
+                )
 
     active = target_store.get_active_snapshot(snapshot.knowledge_id)
     if parent_snapshot_id:
@@ -331,3 +339,45 @@ def import_pybim_knowledge(
             reason="Initial baseline activation",
         )
     return saved
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Safe manual pyBIM Knowledge Base importer")
+    parser.add_argument("--source", required=True, help="Path to pyBIM_Master_Service_Catalog_v2.5.json")
+    parser.add_argument("--email-master", default=None, help="Path to pyBIM_B2B_Email_Three_Mode_Master_v2.5_SKILL.md")
+    parser.add_argument("--db-path", default=None, help="Target Knowledge DB path (defaults to pybim_knowledge.sqlite3)")
+    parser.add_argument("--dry-run", action="store_true", help="Validate sources and print summary without DB writes")
+    parser.add_argument("--activate", action="store_true", help="Explicitly activate initial baseline if none active")
+    parser.add_argument("--allow-version-conflict", action="store_true", help="Stage conflicting same-version update as proposed")
+    parser.add_argument("--actor", default="operator", help="Operator actor identifier")
+    args = parser.parse_args(argv)
+
+    snap = build_knowledge_snapshot(args.source, args.email_master)
+    target_db = resolve_knowledge_db_path(db_path=args.db_path)
+    if args.dry_run:
+        print(
+            f"[DRY-RUN OK] schema={snap.provenance.source_schema} version={snap.provenance.source_version} "
+            f"services={len(snap.services)} families={len(snap.families)} packages={len(snap.cross_cutting_packages)} "
+            f"checksum={snap.snapshot_checksum[:12]} target={target_db}"
+        )
+        return 0
+
+    saved = import_pybim_knowledge(
+        args.source,
+        args.email_master,
+        db_path=target_db,
+        actor=args.actor,
+        activate_initial=args.activate,
+        fail_on_same_version_conflict=not args.allow_version_conflict,
+    )
+    print(
+        f"[IMPORTED] snapshot_id={saved.snapshot_id} version={saved.version_number} "
+        f"state={saved.lifecycle_state} active={saved.is_active} db={target_db}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

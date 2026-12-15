@@ -2938,10 +2938,11 @@ def _load_strategy_ui_context(svcs: Dict[str, Any]):
     kb_prov = None
     kb_discovery_ctx = None
     kb_missing_notice = None
-    kb_db_path = os.environ.get("SALESAI_KNOWLEDGE_DB") or str(Path(db_path).parent / "pybim_knowledge.sqlite3")
+    from sales_engine.knowledge import resolve_knowledge_db_path
+    kb_db_path = resolve_knowledge_db_path(sales_db_path=db_path)
     if Path(kb_db_path).exists():
         try:
-            kb_store = PybimKnowledgeStore(db_path=kb_db_path)
+            kb_store = PybimKnowledgeStore(db_path=kb_db_path, init_db=False)
             coord = KnowledgeContextCoordinator(kb_store)
             kb_session = coord.start_batch_context(strategy_profile=active_strategy, allow_refresh=False)
             kb_discovery_ctx = kb_session.get_discovery_context(strategy_profile=active_strategy)
@@ -12593,6 +12594,27 @@ async def admin_financial_governance_view(
             "request": request,
             "active_tab": "financial_governance",
             "gov": gov_view,
+        },
+    )
+
+
+@router.get("/admin/knowledge", response_class=HTMLResponse)
+async def admin_knowledge_view(
+    request: Request,
+    admin: OperatorUser = Depends(require_admin_operator),
+):
+    """Administration -> Knowledge Base (admin-only, read-only, zero DB mutations)."""
+    from sales_engine.knowledge import get_knowledge_admin_summary
+
+    sales_db = os.environ.get("SALES_OUTREACH_DB") or str(get_db_path())
+    kb_summary = get_knowledge_admin_summary(sales_db_path=sales_db)
+    return render_console_template(
+        request=request,
+        name="admin_knowledge.html",
+        context={
+            "request": request,
+            "active_tab": "knowledge",
+            "kb": kb_summary,
         },
     )
 

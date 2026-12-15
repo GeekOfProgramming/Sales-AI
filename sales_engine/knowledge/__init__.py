@@ -62,7 +62,12 @@ from sales_engine.knowledge.reconciler import (
     build_proposed_snapshot_from_reconciliation,
     reconcile_knowledge_sources,
 )
-from sales_engine.knowledge.store import PybimKnowledgeStore
+from sales_engine.knowledge.store import (
+    PybimKnowledgeStore,
+    get_knowledge_admin_summary,
+    lookup_service_details,
+    resolve_knowledge_db_path,
+)
 from sales_engine.knowledge.vocabulary import (
     CANONICAL_CONCEPTS,
     VOCABULARY_CHECKSUM,
@@ -148,12 +153,15 @@ __all__ = [
     "get_crawler_relevance_context",
     "get_discovery_knowledge_context",
     "get_email_generation_context",
+    "get_knowledge_admin_summary",
     "get_research_evidence_context",
     "import_pybim_knowledge",
+    "lookup_service_details",
     "map_concepts_to_pybim_services",
     "match_concepts",
     "parse_js_data_safely",
     "reconcile_knowledge_sources",
+    "resolve_knowledge_db_path",
     "validate_approved_pybim_url",
     "validate_knowledge_sources",
 ]

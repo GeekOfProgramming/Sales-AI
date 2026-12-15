@@ -1,0 +1,76 @@
+{% extends "base.html" %}
+{% block title %}Knowledge Base — Administration{% endblock %}
+{% block content %}
+<div class="page-header" style="margin-bottom: 1.5rem;">
+  <div style="display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 1rem;">
+    <div>
+      <h1 class="page-title">Knowledge Base</h1>
+      <p class="page-subtitle">
+        Read-only view of the authoritative pyBIM Service Catalog in <code>pybim_knowledge.sqlite3</code>.
+        Imports and activations are performed via explicit operator CLI commands only.
+      </p>
+    </div>
+    <div style="display: flex; gap: 0.5rem;">
+      <a href="/sales/admin/financial-governance" class="btn btn-secondary">Financial Governance</a>
+      <a href="/sales/admin/ai-providers" class="btn btn-secondary">AI Providers</a>
+    </div>
+  </div>
+</div>
+
+{% if not kb.imported %}
+<div class="alert alert-warning" style="margin-bottom: 1.25rem;">
+  <strong>NOT IMPORTED:</strong> No validated knowledge snapshot is present in <code>{{ kb.db_path }}</code>.
+  Active Version: <code>{{ kb.active_version }}</code> &bull; Validation Status: <code>{{ kb.validation_status }}</code>.
+</div>
+{% endif %}
+
+<div class="card" style="margin-bottom: 1.25rem; padding: 1rem; border: 1px solid var(--border-color);">
+  <h2 style="margin-top: 0; font-size: 1.05rem;">Knowledge Snapshot Metadata</h2>
+  <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0.75rem; font-size: 0.85rem;">
+    <div><strong>Active Knowledge Version:</strong> <code>{{ kb.active_version }}</code></div>
+    <div><strong>Snapshot ID:</strong> <code>{{ kb.snapshot_id }}</code></div>
+    <div><strong>Source Checksum:</strong> <code>{{ kb.checksum[:16] if kb.checksum != 'UNKNOWN' else 'UNKNOWN' }}</code></div>
+    <div><strong>Import Timestamp:</strong> <code>{{ kb.imported_at }}</code></div>
+    <div><strong>Validation Status:</strong> <code>{{ kb.validation_status }}</code></div>
+    <div><strong>Services / Families / Packages:</strong> <code>{{ kb.service_count }}</code> / <code>{{ kb.family_count }}</code> / <code>{{ kb.package_count }}</code></div>
+  </div>
+  {% if kb.status_breakdown %}
+  <div style="margin-top: 0.75rem; font-size: 0.82rem;">
+    <strong>Availability Status Breakdown:</strong>
+    {% for st, cnt in kb.status_breakdown.items() %}
+      <span class="badge badge-info" style="margin-left: 0.3rem;">{{ st }}: {{ cnt }}</span>
+    {% endfor %}
+  </div>
+  {% endif %}
+</div>
+
+<div class="card" style="padding: 1rem; border: 1px solid var(--border-color);">
+  <h2 style="margin-top: 0; font-size: 1.05rem;">Service Inventory ({{ kb.services|length }})</h2>
+  <table class="data-table" style="font-size: 0.78rem;">
+    <thead>
+      <tr>
+        <th>Service ID</th>
+        <th>Service Name</th>
+        <th>Family</th>
+        <th>Description</th>
+        <th>Availability Status</th>
+        <th>Prerequisites</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for s in kb.services %}
+      <tr>
+        <td><code>{{ s.service_id }}</code></td>
+        <td><strong>{{ s.name }}</strong></td>
+        <td>{{ s.family_name }}</td>
+        <td>{{ s.description }}</td>
+        <td><code>{{ s.availability_status }}</code></td>
+        <td>{{ s.prerequisites }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="6" style="color: var(--text-muted);">NOT IMPORTED — No services available.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}

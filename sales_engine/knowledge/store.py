@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 import uuid
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from sales_engine.knowledge.diff import diff_knowledge_snapshots
 from sales_engine.knowledge.models import (
@@ -20,6 +22,30 @@ from sales_engine.knowledge.models import (
 )
 
 EXPECTED_CATALOG_SCHEMA = "pybim.service-catalog/2.5"
+KNOWLEDGE_DB_FILENAME = "pybim_knowledge.sqlite3"
+
+
+def resolve_knowledge_db_path(
+    *,
+    db_path: Optional[str | Path] = None,
+    sales_db_path: Optional[str | Path] = None,
+) -> Path:
+    """
+    Shared authoritative Knowledge Base path resolver (STAB-04A).
+    Never falls back to sales_outreach.db.
+    """
+    if db_path is not None:
+        p = Path(db_path)
+        if p.name.lower() == "sales_outreach.db":
+            raise ValueError("Knowledge Base cannot target sales_outreach.db; use pybim_knowledge.sqlite3.")
+        return p
+    env_kb = (os.environ.get("SALESAI_KNOWLEDGE_DB") or "").strip()
+    if env_kb:
+        return Path(env_kb)
+    base_sales = sales_db_path or (os.environ.get("SALES_OUTREACH_DB") or "").strip() or None
+    if base_sales:
+        return Path(base_sales).parent / KNOWLEDGE_DB_FILENAME
+    return Path("data") / KNOWLEDGE_DB_FILENAME
 
 
 class PybimKnowledgeStore:
@@ -28,10 +54,11 @@ class PybimKnowledgeStore:
     commercial approval revisions, and atomic version activation history.
     """
 
-    def __init__(self, db_path: str | Path):
+    def __init__(self, db_path: str | Path, *, init_db: bool = True):
         self.db_path = str(db_path)
         self._lock = threading.RLock()
-        self._ensure_schema()
+        if init_db:
+            self._ensure_schema()
 
     def _get_connection(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=15.0)
@@ -638,8 +665,25 @@ class PybimKnowledgeStore:
             ).fetchone()
             return self._hydrate_snapshot_row(updated_row)
 
+    def _read_connection(self) -> Optional[sqlite3.Connection]:
+        p = Path(self.db_path)
+        if not p.exists():
+            return None
+        conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=15.0)
+        conn.row_factory = sqlite3.Row
+        tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pybim_knowledge_snapshots';"
+        ).fetchone()
+        if not tbl:
+            conn.close()
+            return None
+        return conn
+
     def get_active_snapshot(self, knowledge_id: str = DEFAULT_KNOWLEDGE_ID) -> Optional[PybimKnowledgeSnapshot]:
-        with self._get_connection() as conn:
+        conn = self._read_connection()
+        if conn is None:
+            return None
+        with conn:
             row = conn.execute(
                 """
                 SELECT * FROM pybim_knowledge_snapshots
@@ -653,7 +697,10 @@ class PybimKnowledgeStore:
             return self._hydrate_snapshot_row(row)
 
     def get_snapshot(self, snapshot_id: str) -> Optional[PybimKnowledgeSnapshot]:
-        with self._get_connection() as conn:
+        conn = self._read_connection()
+        if conn is None:
+            return None
+        with conn:
             row = conn.execute(
                 "SELECT * FROM pybim_knowledge_snapshots WHERE snapshot_id = ? LIMIT 1;",
                 (snapshot_id,),
@@ -663,7 +710,10 @@ class PybimKnowledgeStore:
             return self._hydrate_snapshot_row(row)
 
     def list_snapshots(self, knowledge_id: str = DEFAULT_KNOWLEDGE_ID) -> List[PybimKnowledgeSnapshot]:
-        with self._get_connection() as conn:
+        conn = self._read_connection()
+        if conn is None:
+            return []
+        with conn:
             rows = conn.execute(
                 """
                 SELECT * FROM pybim_knowledge_snapshots
@@ -728,3 +778,103 @@ class PybimKnowledgeStore:
                 )
                 for r in rows
             ]
+
+
+def get_knowledge_admin_summary(
+    *,
+    db_path: Optional[str | Path] = None,
+    sales_db_path: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    """Read-only Knowledge Base summary for Administration UI (zero DB mutations)."""
+    resolved = resolve_knowledge_db_path(db_path=db_path, sales_db_path=sales_db_path)
+    store = PybimKnowledgeStore(resolved, init_db=False)
+    active = store.get_active_snapshot()
+    snapshots = store.list_snapshots()
+    target = active or (snapshots[0] if snapshots else None)
+
+    if target is None:
+        return {
+            "imported": False,
+            "db_path": str(resolved),
+            "active_version": "NOT IMPORTED",
+            "snapshot_id": "NONE",
+            "checksum": "UNKNOWN",
+            "imported_at": "UNKNOWN",
+            "source_version": "UNKNOWN",
+            "lifecycle_state": "NOT_IMPORTED",
+            "validation_status": "NOT_IMPORTED",
+            "service_count": 0,
+            "family_count": 0,
+            "package_count": 0,
+            "status_breakdown": {},
+            "services": [],
+        }
+
+    fam_map = {f.family_number: (f.names.get("en") or f.names.get("it") or f"Family {f.family_number}") for f in target.families}
+    status_counts = Counter(s.commercial_status for s in target.services)
+    svc_rows = []
+    for s in target.services:
+        prereq = "Human review required" if s.review_required else "None"
+        if s.commercial_status == "user_confirmed_conditional":
+            prereq = "Conditional prerequisites / Human review"
+        elif s.commercial_status == "catalogued_phase1":
+            prereq = "Catalogued Phase 1 (not commercially ready)"
+        svc_rows.append({
+            "service_id": s.service_id,
+            "name": s.names.get("en") or s.names.get("it") or s.service_id,
+            "name_it": s.names.get("it") or "",
+            "family_number": s.family_number,
+            "family_name": fam_map.get(s.family_number, f"Family {s.family_number}"),
+            "description": s.description_fa or "",
+            "availability_status": s.commercial_status,
+            "review_required": s.review_required,
+            "prerequisites": prereq,
+        })
+
+    return {
+        "imported": True,
+        "db_path": str(resolved),
+        "active_version": f"v{target.provenance.source_version} (rev {target.approval_revision}, snap v{target.version_number})" if active else "NO_ACTIVE_VERSION",
+        "snapshot_id": target.snapshot_id,
+        "checksum": target.snapshot_checksum,
+        "imported_at": target.provenance.imported_at,
+        "source_version": target.provenance.source_version,
+        "lifecycle_state": target.lifecycle_state,
+        "validation_status": "VALIDATED" if target.provenance.source_schema == EXPECTED_CATALOG_SCHEMA else "UNKNOWN",
+        "service_count": len(target.services),
+        "family_count": len(target.families),
+        "package_count": len(target.cross_cutting_packages),
+        "status_breakdown": dict(status_counts),
+        "services": svc_rows,
+    }
+
+
+def lookup_service_details(
+    service_id: str,
+    *,
+    db_path: Optional[str | Path] = None,
+    sales_db_path: Optional[str | Path] = None,
+) -> Optional[Dict[str, Any]]:
+    """Downstream read contract for service lookup by ID (STAB-04A)."""
+    resolved = resolve_knowledge_db_path(db_path=db_path, sales_db_path=sales_db_path)
+    store = PybimKnowledgeStore(resolved, init_db=False)
+    active = store.get_active_snapshot()
+    if active is None:
+        return None
+    fam_map = {f.family_number: f for f in active.families}
+    for s in active.services:
+        if s.service_id == service_id:
+            fam = fam_map.get(s.family_number)
+            return {
+                "service_id": s.service_id,
+                "names": dict(s.names),
+                "description": s.description_fa,
+                "family_number": s.family_number,
+                "family_names": dict(fam.names) if fam else {},
+                "availability_status": s.commercial_status,
+                "review_required": s.review_required,
+                "catalog_version": active.provenance.source_version,
+                "snapshot_id": active.snapshot_id,
+                "snapshot_checksum": active.snapshot_checksum,
+            }
+    return None
