@@ -574,45 +574,64 @@ function rrUpdateNormTarget(rawVal) {
     }
 
     function rrRefreshPreview() {
-      var pid = document.getElementById('rrSelectProvider').value || 'gemini';
-      var mid = document.getElementById('rrSelectModel').value || '';
-      var tr = document.getElementById('rrSelectTransport').value || 'auto';
-      var rm = document.getElementById('rrSelectMode').value || 'FULL_RESEARCH';
+      var selP = document.getElementById('rrSelectProvider');
+      var selM = document.getElementById('rrSelectModel');
+      var selT = document.getElementById('rrSelectTransport');
+      var selMode = document.getElementById('rrSelectMode');
+      if (!selP || !selM || !selT || !selMode) return;
 
-      document.getElementById('rrInputProvider').value = pid;
-      document.getElementById('rrInputModel').value = mid;
-      document.getElementById('rrInputTransport').value = tr;
-      document.getElementById('rrInputMode').value = rm;
+      var pid = selP.value || 'gemini';
+      var mid = selM.value || '';
+      var tr = selT.value || 'auto';
+      var rm = selMode.value || 'FULL_RESEARCH';
+
+      var inP = document.getElementById('rrInputProvider');
+      var inM = document.getElementById('rrInputModel');
+      var inT = document.getElementById('rrInputTransport');
+      var inMode = document.getElementById('rrInputMode');
+      if (inP) inP.value = pid;
+      if (inM) inM.value = mid;
+      if (inT) inT.value = tr;
+      if (inMode) inMode.value = rm;
+
+      var snapshotId = '{{ snapshot.snapshot_id if snapshot else "" }}';
+      if (!snapshotId) return;
 
       var url = '/sales/candidates/{{ candidate.candidate_id }}/research/preview-estimate?provider=' + encodeURIComponent(pid)
         + '&model=' + encodeURIComponent(mid)
         + '&transport=' + encodeURIComponent(tr)
         + '&research_mode=' + encodeURIComponent(rm)
-        + '&snapshot_id={{ snapshot.snapshot_id }}';
+        + '&snapshot_id=' + encodeURIComponent(snapshotId);
       fetch(url, { credentials: 'same-origin' })
         .then(function(r) { return r.json(); })
         .then(function(data) {
           if (!data || !data.ok) return;
           var pf = data.preflight || {};
           var adm = data.admission || {};
-          document.getElementById('rrPreviewCostLabel').textContent = pf.pricing_known && pf.estimated_cost_usd !== null ? ('$' + Number(pf.estimated_cost_usd).toFixed(6)) : 'UNKNOWN (Unverified)';
-          document.getElementById('rrPreviewNextLabel').textContent = pf.pricing_known && pf.estimated_next_attempt_usd !== null ? ('$' + Number(pf.estimated_next_attempt_usd).toFixed(6)) : 'UNKNOWN';
-          document.getElementById('rrPreviewPricingVer').textContent = pf.pricing_version || 'UNKNOWN';
+          var costEl = document.getElementById('rrPreviewCostLabel');
+          var nextEl = document.getElementById('rrPreviewNextLabel');
+          var verEl = document.getElementById('rrPreviewPricingVer');
+          if (costEl) costEl.textContent = pf.pricing_known && pf.estimated_cost_usd !== null ? ('$' + Number(pf.estimated_cost_usd).toFixed(6)) : 'UNKNOWN (Unverified)';
+          if (nextEl) nextEl.textContent = pf.pricing_known && pf.estimated_next_attempt_usd !== null ? ('$' + Number(pf.estimated_next_attempt_usd).toFixed(6)) : 'UNKNOWN';
+          if (verEl) verEl.textContent = pf.pricing_version || 'UNKNOWN';
           var badge = document.getElementById('rrPreviewAdmissionBadge');
           var brEl = document.getElementById('rrProviderBlockReason');
-          if (adm.admitted) {
-            badge.className = 'badge badge-success';
-            badge.textContent = 'Admission: Eligible';
-          } else {
-            badge.className = 'badge badge-danger';
-            badge.textContent = 'Admission: Blocked';
-            if (brEl && adm.reason) {
-              brEl.style.display = 'block';
-              brEl.textContent = adm.reason;
+          if (badge) {
+            if (adm.admitted) {
+              badge.className = 'badge badge-success';
+              badge.textContent = 'Admission: Eligible';
+            } else {
+              badge.className = 'badge badge-danger';
+              badge.textContent = 'Admission: Blocked';
+              if (brEl && adm.reason) {
+                brEl.style.display = 'block';
+                brEl.textContent = adm.reason;
+              }
             }
           }
           if (data.auth_token) {
-            document.getElementById('rrInputAuthToken').value = data.auth_token;
+            var authEl = document.getElementById('rrInputAuthToken');
+            if (authEl) authEl.value = data.auth_token;
           }
         })
         .catch(function() {});
