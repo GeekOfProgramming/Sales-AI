@@ -39,7 +39,15 @@
     <p class="page-subtitle" style="margin-top: 0.25rem;">
       Candidate ID: <code>{{ detail.candidate.candidate_id }}</code> |
       Domain: <code>{{ detail.candidate.domain or 'None' }}</code> |
-      Location: <strong>{{ detail.candidate.city or 'Not Specified' }}{% if detail.candidate.city and detail.candidate.country %}, {% endif %}{{ detail.candidate.country or '' }}</strong>
+      Location: <strong>
+        {% if detail.candidate.city or detail.candidate.country %}
+          {{ detail.candidate.city or '' }}{% if detail.candidate.city and detail.candidate.country %}, {% endif %}{{ detail.candidate.country or '' }}
+        {% elif lead_record and lead_record.geographic_location and lead_record.geographic_location != 'Not Found' %}
+          {{ lead_record.geographic_location }}
+        {% else %}
+          Not Specified
+        {% endif %}
+      </strong>
       {% if detail.candidate.company_name != clean_display_title %}
         <br><span style="font-size: 0.78rem; color: var(--text-muted);">Authoritative Registered Name: <strong>{{ detail.candidate.company_name }}</strong></span>
       {% endif %}
@@ -511,10 +519,22 @@
       </div>
       <div style="font-size: 0.8rem; margin-bottom: 0.5rem;">
         <strong>Relevant pyBIM Services:</strong>
-        {% if qa.relevant_service_details %}
-          {% for sd in qa.relevant_service_details %}
-            <span class="badge badge-info">{{ sd.service_id }} ({{ sd.approved_status }})</span>
+        {% set svcs_list = enriched_services if enriched_services else qa.relevant_service_details %}
+        {% if svcs_list %}
+          <ul style="margin: 0.35rem 0 0 1.1rem; padding: 0;">
+          {% for sd in svcs_list %}
+            <li style="margin-bottom: 0.25rem;">
+              <code>{{ sd.service_id }}</code> &mdash;
+              <strong>{{ sd.service_name or 'UNKNOWN / UNRESOLVED' }}</strong>
+              {% if sd.family_name %}({{ sd.family_name }}){% endif %}
+              &bull; Availability: <code>{{ sd.availability_status or 'UNKNOWN' }}</code>
+              &bull; Approved: <code>{{ sd.approved_status }}</code>
+              {% if sd.prerequisites %} &bull; Prereq: {{ sd.prerequisites }}{% endif %}
+              {% if sd.catalog_version %} &bull; KB: v{{ sd.catalog_version }}{% endif %}
+              {% if sd.description %}<br><small style="color: var(--text-muted);">{{ sd.description }}</small>{% endif %}
+            </li>
           {% endfor %}
+          </ul>
         {% else %}
           <span style="color: var(--text-muted);">None matched</span>
         {% endif %}

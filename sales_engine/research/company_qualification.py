@@ -383,18 +383,30 @@ def assess_company_qualification(
         q_contract = knowledge_session.get_qualification_contract()
         kb_prov_dict = q_contract.provenance.model_dump()
         withdrawn_set = set(q_contract.withdrawn_service_ids)
+        svc_lookup = {s.service_id: s for s in getattr(getattr(knowledge_session, "snapshot", None), "services", []) or []}
+        fam_lookup = {
+            f.family_number: (f.names.get("en") or f.names.get("it") or f"Family {f.family_number}")
+            for f in (getattr(getattr(knowledge_session, "snapshot", None), "families", []) or [])
+        }
         cand_ids = list(strategic_rec.relevant_service_ids or [])
         for sid in cand_ids:
             if sid in withdrawn_set:
                 continue
             if sid in q_contract.eligible_service_statuses:
                 st = q_contract.eligible_service_statuses[sid]
-                eligible_svc_ids.append(sid)
+                s_obj = svc_lookup.get(sid)
                 svc_details.append({
                     "service_id": sid,
+                    "service_name": (s_obj.names.get("en") or s_obj.names.get("it")) if s_obj else None,
+                    "description": s_obj.description_fa if s_obj else "",
+                    "family_name": fam_lookup.get(s_obj.family_number, "") if s_obj else "",
+                    "availability_status": s_obj.commercial_status if s_obj else st,
                     "approved_status": st,
                     "commercially_ready": (st == "user_confirmed_ready"),
+                    "review_required": bool(s_obj.review_required) if s_obj else True,
+                    "catalog_version": q_contract.provenance.source_version,
                 })
+                eligible_svc_ids.append(sid)
     else:
         for sid in (strategic_rec.relevant_service_ids or []):
             eligible_svc_ids.append(sid)
