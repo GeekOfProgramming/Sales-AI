@@ -5532,6 +5532,28 @@ async def lead_register_research_new_action(
 # ---------------------------------------------------------------------------
 # 4. CANDIDATES LIST & DETAIL
 # ---------------------------------------------------------------------------
+@router.get("/finder", response_class=HTMLResponse)
+async def company_email_finder_view(
+    request: Request,
+    q: Optional[str] = Query(default=None),
+):
+    svcs = get_console_services()
+    from sales_engine.candidates.company_email_finder import search_companies_and_emails
+
+    data = search_companies_and_emails(query=q or "", db_path=svcs["cand_store"].db_path) if (q or "").strip() else {"query": "", "results": [], "total": 0}
+    return render_console_template(
+        request=request,
+        name="company_finder.html",
+        context={
+            "request": request,
+            "active_tab": "candidates",
+            "query": data["query"],
+            "results": data["results"],
+            "total": data["total"],
+        },
+    )
+
+
 @router.get("/candidates", response_class=HTMLResponse)
 async def candidates_list_view(
     request: Request,

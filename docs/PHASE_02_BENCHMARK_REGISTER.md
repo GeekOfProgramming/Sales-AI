@@ -325,3 +325,13 @@
   - [exclusion_store.py](file:///C:/Sales-AI-Dev/SalesAI/sales_engine/candidates/exclusion_store.py): `get_active_exclusion()` and `restore_company_detailed()` across trusted aliases while isolating `INCORRECT_REJECTED`.
   - [suppression_store.py](file:///C:/Sales-AI-Dev/SalesAI/sales_engine/sending/suppression_store.py) & [router.py](file:///C:/Sales-AI-Dev/SalesAI/backend/sales_ui/router.py): `is_suppressed()`, `check_authoritative_suppression()`, and `evaluate_candidate_readiness()` (Qualified Leads / Draft readiness) propagate domain-wide DNC across trusted aliases without broadening recipient-specific suppressions.
 - **QA ([test_alias_identity_governance_02f03b02.py](file:///C:/Sales-AI-Dev/SalesAI/tests/test_alias_identity_governance_02f03b02.py)):** `13 passed, 1 warning` across `02F-03B-02`, `02B-03`, `02B-05B`, and Qualified Leads suites. Next: `PHASE-02F-04`.
+
+
+---
+
+## 21. `PHASE-02F-03C` Company & Email Lookup Readiness + Phase 3 Follow-Up Roadmap
+
+- **Existing Search Audit:** `/sales/candidates?q=` only searched `company_name`, `company_domain`, and `candidate_id`; `/sales/leads` excludes previously contacted companies from `Ready to Email`; `/sales/mail-operations` only browses raw mailbox messages without unified outreach summary or Candidate Detail linking.
+- **Read-Only Company & Email Finder ([company_email_finder.py](file:///C:/Sales-AI-Dev/SalesAI/sales_engine/candidates/company_email_finder.py), [company_finder.html](file:///C:/Sales-AI-Dev/SalesAI/backend/sales_ui/templates/company_finder.html), [router.py](file:///C:/Sales-AI-Dev/SalesAI/backend/sales_ui/router.py), [candidates.html](file:///C:/Sales-AI-Dev/SalesAI/backend/sales_ui/templates/candidates.html)):** Added authenticated `GET /sales/finder` supporting exact recipient email, company name, current canonical domain, trusted historical alias (`HISTORICAL_ALIAS`, excluding `INCORRECT_REJECTED`), RFC `Message-ID`, and subject lookup. Summarizes deduplicated confirmed outreach events (`mailbox_messages`, `historical_sent_emails`, `historical_outreach_events`, `manual_outreach_log`), excludes unsent/exported drafts, preserves `UNKNOWN` reply status when unverified, and links directly to `/sales/candidates/{candidate_id}`.
+- **Phase 3 Roadmap Registered:** [PHASE_03_FOLLOWUP_OUTREACH_ROADMAP.md](file:///C:/Sales-AI-Dev/SalesAI/docs/PHASE_03_FOLLOWUP_OUTREACH_ROADMAP.md) documents future Follow-Up Outreach Management (reply detection, bounce tracking, follow-up eligibility, Register.it-compatible follow-up draft generation).
+- **QA ([test_company_email_finder_02f03c.py](file:///C:/Sales-AI-Dev/SalesAI/tests/test_company_email_finder_02f03c.py)):** `5 passed, 1 warning` across `02F-03C` and `02F-03B-02`. Next: `PHASE-02F-04`.

@@ -1,0 +1,97 @@
+{% extends "base.html" %}
+{% block title %}Company &amp; Email Finder — Sales-AI{% endblock %}
+{% block content %}
+<div class="container" style="max-width: 1200px; margin: 1.5rem auto;">
+  <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.75rem; margin-bottom: 1rem;">
+    <div>
+      <h2 style="margin: 0;">Company &amp; Email Finder</h2>
+      <p style="margin: 0.25rem 0 0; font-size: 0.85rem; color: var(--text-secondary);">
+        Read-only lookup across candidates, trusted domain aliases, contacts, synced sent emails, historical outreach, and manual logs.
+      </p>
+    </div>
+    <a href="/sales/candidates" class="btn btn-secondary" style="font-size: 0.85rem;">&larr; Candidate Work Queue</a>
+  </div>
+
+  <div class="card" style="padding: 1rem; margin-bottom: 1.25rem; border: 1px solid var(--border-color);">
+    <form method="GET" action="/sales/finder" style="display: flex; gap: 0.6rem; flex-wrap: wrap; align-items: center; margin: 0;">
+      <input
+        type="text"
+        name="q"
+        value="{{ query or '' }}"
+        placeholder="Search by exact recipient email, company name, domain, contact name, subject, or RFC Message-ID..."
+        class="form-control"
+        style="flex: 1; min-width: 280px;"
+      />
+      <button type="submit" class="btn btn-primary">Search</button>
+    </form>
+  </div>
+
+  {% if query %}
+  <div class="card" id="company-finder-results" style="border: 1px solid var(--border-color);">
+    <div class="card-header" style="padding: 0.75rem 1rem; background-color: var(--bg-hover); border-bottom: 1px solid var(--border-color);">
+      <strong>Results for <code>{{ query }}</code> ({{ results|length }})</strong>
+    </div>
+    <div class="card-body" style="padding: 0;">
+      {% if results %}
+      <div class="table-responsive">
+        <table class="table" style="margin-bottom: 0; font-size: 0.84rem;">
+          <thead>
+            <tr>
+              <th>Company &amp; Candidate</th>
+              <th>Recipient Email(s)</th>
+              <th>Confirmed Outreach</th>
+              <th>Sending Mailbox</th>
+              <th>Reply / Governance</th>
+              <th>Evidence Sources</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for r in results %}
+            <tr>
+              <td>
+                {% if r.candidate_id %}
+                  <a href="/sales/candidates/{{ r.candidate_id }}" style="font-weight: 700;">{{ r.company_name }}</a><br>
+                  <code style="font-size: 0.74rem;">{{ r.candidate_id }}</code>
+                {% else %}
+                  <strong>{{ r.company_name }}</strong><br>
+                  <span class="badge badge-secondary">UNMATCHED RECORD</span>
+                {% endif %}
+                {% if r.canonical_domain %}
+                  <div style="font-size: 0.76rem; color: var(--text-secondary);">{{ r.canonical_domain }}</div>
+                {% endif %}
+              </td>
+              <td>
+                {% for em in r.recipient_emails %}<code>{{ em }}</code>{% if not loop.last %}<br>{% endif %}{% else %}<span style="color: var(--text-secondary);">—</span>{% endfor %}
+              </td>
+              <td>
+                <strong>{{ r.confirmed_outreach_count }}</strong> confirmed<br>
+                <span style="font-size: 0.75rem; color: var(--text-secondary);">
+                  First: {{ r.first_confirmed_contact or 'UNKNOWN' }}<br>
+                  Last: {{ r.last_confirmed_contact or 'UNKNOWN' }}
+                </span>
+              </td>
+              <td>
+                {% for mb in r.sending_mailboxes %}<code>{{ mb }}</code>{% if not loop.last %}<br>{% endif %}{% else %}<span style="color: var(--text-secondary);">UNKNOWN</span>{% endfor %}
+              </td>
+              <td>
+                <span class="badge {% if r.reply_status == 'REPLIED' %}badge-success{% else %}badge-secondary{% endif %}">Reply: {{ r.reply_status }}</span>
+                {% if r.dnc_status %}<span class="badge badge-danger" style="margin-left: 0.2rem;">DNC</span>{% endif %}
+                {% if r.exclusion_status %}<span class="badge badge-warning" style="margin-left: 0.2rem;">EXCLUDED</span>{% endif %}
+              </td>
+              <td>
+                {% for src in r.evidence_sources %}<span class="badge badge-secondary" style="margin-right: 0.2rem;">{{ src }}</span>{% endfor %}
+                <div style="font-size: 0.72rem; color: var(--text-secondary); margin-top: 0.2rem;">via: {{ r.matched_via|join(', ') }}</div>
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% else %}
+      <p style="padding: 1rem; margin: 0; color: var(--text-secondary);">No matching companies or sent email records found.</p>
+      {% endif %}
+    </div>
+  </div>
+  {% endif %}
+</div>
+{% endblock %}
