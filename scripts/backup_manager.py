@@ -219,26 +219,13 @@ def cmd_schedule_task(action: str) -> int:
             return 1
 
     elif action == "install":
-        # Register task for daily at 20:00 local time
-        # Under current Windows user account, runs without elevation, starts when available if missed
-        ps_script = f"""
-        $action = New-ScheduledTaskAction -Execute '{str(python_exe)}' -Argument 'scripts\\backup_manager.py --mode automatic' -WorkingDirectory '{str(REPO_ROOT)}'
-        $trigger = New-ScheduledTaskTrigger -Daily -At '20:00'
-        $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
-        Register-ScheduledTask -TaskName '{SCHEDULED_TASK_NAME}' -Action $action -Trigger $trigger -Settings $settings -Description 'Sales-AI CRM Automated Daily SQLite Backup' -ErrorAction Stop | Out-Null
-        """
-        res = subprocess.run(["powershell", "-NoProfile", "-Command", ps_script], capture_output=True, text=True)
-        if res.returncode == 0:
-            print(f"[OK] Successfully registered Windows Task Scheduler task '{SCHEDULED_TASK_NAME}'.")
-            print("  Schedule: Daily at 20:00 (Europe/Rome local time)")
-            print("  Settings: StartWhenAvailable=True (runs missed backup on wake), MultipleInstances=IgnoreNew")
-            print("  Security: Runs under current Windows user account without administrator elevation.")
-            return 0
-        else:
-            print(f"[ERROR] Failed to register scheduled task: {res.stderr.strip()}")
-            print("To manually install, run the following in PowerShell:")
-            print(f"  Register-ScheduledTask -TaskName '{SCHEDULED_TASK_NAME}' -Action (New-ScheduledTaskAction -Execute '{python_exe}' -Argument 'scripts\\backup_manager.py --mode automatic' -WorkingDirectory '{REPO_ROOT}') -Trigger (New-ScheduledTaskTrigger -Daily -At '20:00') -Settings (New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew)")
-            return 1
+        print(
+            f"[BLOCKED] Scheduled task '{SCHEDULED_TASK_NAME}' is permanently retired under the "
+            "MANUAL EXECUTION POLICY. Automatic Windows Scheduled Tasks are not authorized."
+        )
+        print("Use manual backup instead:")
+        print(f"  {python_exe} scripts\\backup_manager.py backup --mode manual")
+        return 1
 
     return 0
 

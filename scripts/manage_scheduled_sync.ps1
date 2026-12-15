@@ -99,27 +99,13 @@ switch ($Action) {
     }
 
     "install" {
-        Write-Host "Registering task '$TaskName' from $XmlPath..." -ForegroundColor Cyan
-        if (-not (Test-Path $XmlPath)) {
-            Write-Error "Task XML file not found at $XmlPath"
-            exit 1
-        }
-        # Register task for current user
-        $user = "$env:USERDOMAIN\$env:USERNAME"
-        Write-Host "Registering task under user: $user"
-        schtasks.exe /Create /TN $TaskName /XML $XmlPath /F
-        if ($LASTEXITCODE -eq 0) {
-            Write-Host "Successfully registered task '$TaskName'." -ForegroundColor Green
-            Write-Host "NOTE: To enable live execution, mailboxes must also be enabled in database and task enabled."
-        } else {
-            Write-Error "Failed to register task '$TaskName'. Exit code: $LASTEXITCODE"
-        }
+        Write-Error "Task '$TaskName' is permanently retired under the MANUAL EXECUTION POLICY. Automatic scheduled task registration is blocked."
+        exit 1
     }
 
     "enable" {
-        Write-Host "Enabling task '$TaskName'..." -ForegroundColor Cyan
-        Enable-ScheduledTask -TaskName $TaskName -ErrorAction Stop
-        Write-Host "Task '$TaskName' is now ENABLED." -ForegroundColor Green
+        Write-Error "Task '$TaskName' is permanently retired under the MANUAL EXECUTION POLICY. Enabling scheduled sync is blocked."
+        exit 1
     }
 
     "disable" {

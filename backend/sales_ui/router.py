@@ -2409,13 +2409,13 @@ def resolve_safe_import_path(file_path: str) -> Path:
 
     staging_dir = (base_dir / "data" / "staging").resolve()
     staging_dir.mkdir(parents=True, exist_ok=True)
-    # Allow repository base dir, data dir, staging dir, workspace parent root (e.g. C:\Sales-AI), and configured roots
+    # Allow repository base dir, data dir, staging dir, repo parent root, workspace root, and configured roots
     allowed_roots = [
         base_dir.resolve(),
         (base_dir / "data").resolve(),
         staging_dir,
         base_dir.parent.resolve(),
-        Path(r"C:\Sales-AI").resolve() if Path(r"C:\Sales-AI").exists() else None,
+        base_dir.parent.parent.resolve() if base_dir.parent.parent.exists() else None,
     ]
     env_root = os.getenv("SALESAI_ALLOWED_IMPORT_ROOT")
     if env_root:

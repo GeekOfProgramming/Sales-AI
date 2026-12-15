@@ -26,8 +26,8 @@ $ProjectRoot = Resolve-Path "$ScriptDir\.."
 $PythonPath = $null
 if (Test-Path "$ProjectRoot\.venv\Scripts\python.exe") {
     $PythonPath = "$ProjectRoot\.venv\Scripts\python.exe"
-} elseif (Test-Path "C:\Sales-AI\.venv\Scripts\python.exe") {
-    $PythonPath = "C:\Sales-AI\.venv\Scripts\python.exe"
+} elseif (Test-Path "$ProjectRoot\.venv_c4\Scripts\python.exe") {
+    $PythonPath = "$ProjectRoot\.venv_c4\Scripts\python.exe"
 } else {
     $SysPy = Get-Command python -ErrorAction SilentlyContinue
     if ($SysPy) {

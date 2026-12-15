@@ -749,7 +749,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "--allow-browser-cache",
         action="store_true",
-        help="Explicitly authorize the dedicated QA Playwright Chromium browser cache (C:\\Sales-AI-Dev\\pw-browsers)",
+        help="Explicitly authorize the dedicated QA Playwright Chromium browser cache (..\\pw-browsers relative to repository parent)",
     )
     parser.add_argument(
         "--browser-cache",
