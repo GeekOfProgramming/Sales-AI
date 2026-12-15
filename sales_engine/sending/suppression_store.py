@@ -16,14 +16,34 @@ class SuppressionStore:
     def __init__(self, review_store: Optional[ReviewStore] = None):
         self.store = review_store or ReviewStore()
 
-    def is_suppressed(self, email: Optional[str] = None, company_domain: Optional[str] = None) -> bool:
-        if not email and not company_domain:
+    def is_suppressed(
+        self,
+        email: Optional[str] = None,
+        company_domain: Optional[str] = None,
+        candidate_id: Optional[str] = None,
+    ) -> bool:
+        if not email and not company_domain and not candidate_id:
             return False
         clean_email = email.strip().lower() if email else None
         clean_domain = company_domain.strip().lower() if company_domain else None
+        if clean_email and not clean_domain and "@" in clean_email:
+            clean_domain = clean_email.split("@", 1)[1].strip().lower()
 
+        trusted_domains: List[str] = [clean_domain] if clean_domain else []
         with self.store._get_connection() as conn:
-            # 1. Exact email match
+            has_alias_tbl = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='candidate_domain_aliases' LIMIT 1"
+            ).fetchone()
+            if has_alias_tbl and (candidate_id or clean_domain):
+                from sales_engine.research.domain_migration import DomainMigrationStore
+                dm = DomainMigrationStore(self.store.db_path)
+                rejected_set = dm.get_incorrect_rejected_domains(candidate_id) if candidate_id else set()
+                trusted_domains = [
+                    d for d in dm.expand_trusted_domains(candidate_id=candidate_id, domain=clean_domain)
+                    if d not in rejected_set
+                ]
+
+            # 1. Exact email match (recipient-specific, never broadened)
             if clean_email:
                 row = conn.execute(
                     "SELECT 1 FROM suppression_list WHERE email = ? LIMIT 1",
@@ -32,11 +52,11 @@ class SuppressionStore:
                 if row:
                     return True
 
-            # 2. Optional company domain suppression
-            if clean_domain:
+            # 2. Company domain suppression across trusted ACTIVE_CANONICAL + HISTORICAL_ALIAS domains
+            for dom in trusted_domains:
                 row_domain = conn.execute(
                     "SELECT 1 FROM suppression_list WHERE company_domain = ? OR email = ? LIMIT 1",
-                    (clean_domain, clean_domain),
+                    (dom, dom),
                 ).fetchone()
                 if row_domain:
                     return True

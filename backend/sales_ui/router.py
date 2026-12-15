@@ -952,13 +952,14 @@ def check_authoritative_suppression(
     supp_store: SuppressionStore,
     email: Optional[str] = None,
     domain: Optional[str] = None,
+    candidate_id: Optional[str] = None,
 ) -> bool:
-    """Consistent backend-derived suppression evaluation across email and domain scopes."""
+    """Consistent backend-derived suppression evaluation across email, domain, and trusted alias scopes."""
     clean_email = email.strip().lower() if email else None
     clean_domain = domain.strip().lower() if domain else None
     if clean_email and not clean_domain and "@" in clean_email:
         clean_domain = clean_email.split("@", 1)[1].strip().lower()
-    return supp_store.is_suppressed(email=clean_email, company_domain=clean_domain)
+    return supp_store.is_suppressed(email=clean_email, company_domain=clean_domain, candidate_id=candidate_id)
 
 
 def format_company_display_name(raw_name: Optional[str], canonical_domain: Optional[str] = None) -> str:
@@ -1823,11 +1824,22 @@ def evaluate_candidate_readiness(
     c_dom = getattr(cand, "company_domain", None) or getattr(cand, "domain", None)
     clean_dom = c_dom.strip().lower() if c_dom else None
 
-    # 1. Authoritative domain / candidate suppression
+    # 1. Authoritative domain / candidate suppression (alias-aware across trusted roles only)
+    trusted_domains: List[str] = [clean_dom] if clean_dom else []
+    if cand_store is not None and (cid or clean_dom):
+        try:
+            with cand_store._get_connection() as _ac:
+                if _ac.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='candidate_domain_aliases' LIMIT 1").fetchone():
+                    from sales_engine.research.domain_migration import DomainMigrationStore
+                    dm_r = DomainMigrationStore(cand_store.db_path)
+                    rej_r = dm_r.get_incorrect_rejected_domains(cid) if cid else set()
+                    trusted_domains = [d for d in dm_r.expand_trusted_domains(candidate_id=cid or None, domain=clean_dom) if d not in rej_r]
+        except Exception:
+            pass
     if has_prefetched and prefetched_suppressed_domains is not None:
-        auth_supp = clean_dom in prefetched_suppressed_domains if clean_dom else False
+        auth_supp = any(d in prefetched_suppressed_domains for d in trusted_domains)
     else:
-        auth_supp = check_authoritative_suppression(suppression_svc, domain=c_dom)
+        auth_supp = check_authoritative_suppression(suppression_svc, domain=c_dom, candidate_id=cid or None)
     cand_flag_supp = bool(getattr(cand, "suppressed", False))
     is_supp = bool(auth_supp or cand_flag_supp)
 

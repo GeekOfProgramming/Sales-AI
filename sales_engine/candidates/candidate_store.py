@@ -651,8 +651,10 @@ class CandidateStore:
             self.save_candidate(existing)
             return existing, False
 
-        # Create new CandidateCompany
+        # Create new CandidateCompany (guard against stable candidate_id collision after domain migration)
         cid = self._generate_candidate_id(canonical_dom, company_name, country)
+        if self.get_by_id(cid) is not None:
+            cid = f"{cid}:{uuid.uuid4().hex[:8]}"
 
         # Check Excluded Companies Registry: if newly discovered company is already excluded,
         # ensure it starts in rejected/suppressed status and cold outreach is prohibited.
@@ -1059,6 +1061,14 @@ class CandidateStore:
             row = conn.execute("SELECT * FROM candidate_companies WHERE company_domain = ?", (canon,)).fetchone()
             if row:
                 return self._row_to_candidate(row)
+            has_alias_tbl = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='candidate_domain_aliases' LIMIT 1"
+            ).fetchone()
+        if has_alias_tbl:
+            from sales_engine.research.domain_migration import DomainMigrationStore
+            resolved_cid, _ = DomainMigrationStore(self.db_path).resolve_trusted_identity(canon)
+            if resolved_cid:
+                return self.get_by_id(resolved_cid)
         return None
 
     get_by_domain = get_candidate_by_domain
@@ -1492,12 +1502,48 @@ class CandidateStore:
             return _exec(own_conn)
 
     def get_historical_outreach_for_candidate(self, candidate_id: str) -> List[Dict[str, Any]]:
+        trusted_domains: List[str] = []
+        with self._get_connection() as conn:
+            has_alias_tbl = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='candidate_domain_aliases' LIMIT 1"
+            ).fetchone()
+        if has_alias_tbl:
+            from sales_engine.research.domain_migration import DomainMigrationStore
+            trusted_domains = DomainMigrationStore(self.db_path).get_all_candidate_domains(candidate_id)
+
         with self._get_connection() as conn:
             rows = conn.execute(
                 "SELECT * FROM historical_outreach_events WHERE candidate_id = ? ORDER BY contacted_at DESC",
                 (candidate_id,)
             ).fetchall()
-            return [dict(r) for r in rows]
+            events = [dict(r) for r in rows]
+            seen_ids = {e.get("event_id") for e in events if e.get("event_id")}
+            if trusted_domains:
+                for dom in trusted_domains:
+                    like_pat = f"%@{dom}"
+                    extra_rows = conn.execute(
+                        "SELECT * FROM historical_outreach_events WHERE LOWER(COALESCE(contact_email, '')) LIKE ? ORDER BY contacted_at DESC",
+                        (like_pat,),
+                    ).fetchall()
+                    for r in extra_rows:
+                        d = dict(r)
+                        if d.get("event_id") not in seen_ids:
+                            seen_ids.add(d.get("event_id"))
+                            events.append(d)
+            has_hist_sent = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='historical_sent_emails' LIMIT 1"
+            ).fetchone()
+            if has_hist_sent and trusted_domains and not events:
+                for dom in trusted_domains:
+                    like_pat = f"%@{dom}%"
+                    s_row = conn.execute(
+                        "SELECT id, matched_candidate_id, recipient_email, sent_date FROM historical_sent_emails WHERE matched_candidate_id = ? OR LOWER(COALESCE(recipient_email, '')) LIKE ? LIMIT 1",
+                        (candidate_id, like_pat),
+                    ).fetchone()
+                    if s_row:
+                        events.append({"event_id": f"hist_sent_{s_row['id']}", "candidate_id": candidate_id, "contact_email": s_row["recipient_email"], "contacted_at": s_row["sent_date"]})
+                        break
+            return events
 
     def save_discovery_run(self, run: DiscoveryRunRecord):
         with self._get_connection() as conn:

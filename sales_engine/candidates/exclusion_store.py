@@ -209,6 +209,21 @@ class ExcludedCompaniesStore:
                 if al_clean not in all_domains:
                     all_domains.append(al_clean)
 
+        # Expand trusted ACTIVE_CANONICAL + HISTORICAL_ALIAS domains (excluding INCORRECT_REJECTED)
+        with self._get_connection() as _aconn:
+            has_alias_tbl = _aconn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='candidate_domain_aliases' LIMIT 1"
+            ).fetchone()
+        if has_alias_tbl and (clean_cid or clean_dom):
+            from sales_engine.research.domain_migration import DomainMigrationStore
+            dm = DomainMigrationStore(self.db_path)
+            rejected_set = dm.get_incorrect_rejected_domains(clean_cid) if clean_cid else set()
+            if rejected_set:
+                all_domains = [d for d in all_domains if d not in rejected_set]
+            for td in dm.expand_trusted_domains(candidate_id=clean_cid, domain=clean_dom):
+                if td and td not in rejected_set and td not in all_domains:
+                    all_domains.append(td)
+
         with self._get_connection() as conn:
             # 1. Match by candidate_id
             if clean_cid:
@@ -449,6 +464,19 @@ class ExcludedCompaniesStore:
                             seen_ids.add(r["registry_id"])
                             active_rows.append(r)
 
+                trusted_restore_domains: List[str] = [dom_norm] if dom_norm else []
+                has_alias_tbl = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='candidate_domain_aliases' LIMIT 1"
+                ).fetchone()
+                if has_alias_tbl and (target or dom_norm):
+                    from sales_engine.research.domain_migration import DomainMigrationStore
+                    dm = DomainMigrationStore(self.db_path)
+                    rejected_set = dm.get_incorrect_rejected_domains(target) if target else set()
+                    trusted_restore_domains = [
+                        d for d in dm.expand_trusted_domains(candidate_id=target or None, domain=dom_norm or None)
+                        if d not in rejected_set
+                    ]
+
                 if sel_reg:
                     sel_row = conn.execute(
                         "SELECT * FROM excluded_companies WHERE registry_id = ? AND exclusion_status = 'ACTIVE'",
@@ -461,7 +489,7 @@ class ExcludedCompaniesStore:
                         row_name = (sel_row["company_name"] or "").strip().lower()
                         relates = (
                             (target and row_cid == target)
-                            or (dom_norm and row_dom == dom_norm)
+                            or (row_dom and row_dom in trusted_restore_domains)
                             or (not row_dom and name_norm and row_name == name_norm)
                         )
                         if relates:

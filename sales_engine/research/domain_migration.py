@@ -481,6 +481,56 @@ class DomainMigrationStore:
             ).fetchall()
         return {str(r["domain"]).strip().lower() for r in rows if r["domain"]}
 
+    def resolve_trusted_identity(self, domain: Optional[str]) -> Tuple[Optional[str], List[str]]:
+        """
+        Given a domain, resolve an unambiguous candidate_id ONLY through trusted roles
+        (ACTIVE_CANONICAL or HISTORICAL_ALIAS with is_active=1).
+        INCORRECT_REJECTED domains are never treated as trusted identity links, and
+        ambiguous multi-candidate matches return (None, [norm_domain]).
+        """
+        norm_dom = strip_www_prefix(normalize_hostname(domain))
+        if not norm_dom:
+            return None, []
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT candidate_id
+                FROM candidate_domain_aliases
+                WHERE domain = ? AND alias_role IN ('ACTIVE_CANONICAL', 'HISTORICAL_ALIAS') AND is_active = 1;
+                """,
+                (norm_dom,),
+            ).fetchall()
+        matched_cids = [str(r["candidate_id"]) for r in rows if r["candidate_id"]]
+        if len(matched_cids) != 1:
+            return None, [norm_dom]
+        cid = matched_cids[0]
+        trusted = self.get_all_candidate_domains(cid)
+        if norm_dom not in trusted:
+            trusted.append(norm_dom)
+        return cid, trusted
+
+    def expand_trusted_domains(
+        self,
+        *,
+        candidate_id: Optional[str] = None,
+        domain: Optional[str] = None,
+    ) -> List[str]:
+        """
+        Return all trusted domains (ACTIVE_CANONICAL + HISTORICAL_ALIAS + non-rejected registered)
+        for governance checks (exclusions, DNC/suppression, duplicate detection, prior outreach).
+        """
+        cid = candidate_id.strip() if candidate_id else None
+        norm_dom = strip_www_prefix(normalize_hostname(domain)) if domain else None
+        if cid:
+            trusted = self.get_all_candidate_domains(cid, norm_dom)
+            if norm_dom and norm_dom not in trusted and norm_dom not in self.get_incorrect_rejected_domains(cid):
+                trusted.append(norm_dom)
+            return trusted
+        if norm_dom:
+            _, trusted = self.resolve_trusted_identity(norm_dom)
+            return trusted
+        return []
+
     def is_snapshot_domain_compatible(
         self,
         candidate_id: str,
