@@ -46,7 +46,18 @@ from sales_engine.research.company_analysis_service import (
 )
 from sales_engine.research.research_store import PageEvidence, ResearchSnapshotStore
 
-KNOWLEDGE_INPUT_DIR = Path(r"C:\Sales-AI-Dev\Knowledge-Input")
+def _resolve_knowledge_input_dir() -> Path:
+    repo_root = Path(__file__).resolve().parent.parent
+    for candidate in (
+        repo_root.parent / "Knowledge-Input",
+        Path(r"C:\pyBIM Project Files\Sales-AI-Workspace\Sales-AI-Dev\Knowledge-Input"),
+    ):
+        if candidate.is_dir():
+            return candidate
+    return repo_root.parent / "Knowledge-Input"
+
+
+KNOWLEDGE_INPUT_DIR = _resolve_knowledge_input_dir()
 CATALOG_JSON = KNOWLEDGE_INPUT_DIR / "pyBIM_Master_Service_Catalog_v2.5.json"
 EMAIL_MASTER_MD = KNOWLEDGE_INPUT_DIR / "pyBIM_B2B_Email_Three_Mode_Master_v2.5_SKILL.md"
 
@@ -284,6 +295,18 @@ def test_06_research_boundary_integration_preserves_budget_and_payload(tmp_path:
     session = coord.start_batch_context()
 
     snap_store = ResearchSnapshotStore(db_path=tmp_path / "rc.sqlite3")
+    from sales_engine.llm_gateway.provider_governance import ProviderAccountStore
+    ProviderAccountStore(tmp_path / "rc.sqlite3").save_config(
+        provider_id="gemini",
+        account_tier="PAID",
+        usage_policy="PAID_AUTHORIZED",
+        entitlement_verified=True,
+        quota_rpm=60,
+        quota_tpm=1_000_000,
+        quota_rpd=1500,
+        is_draft=False,
+        actor_id="qa_synthetic",
+    )
     snap = snap_store.create_snapshot(
         candidate_id="cand:domain:mep-test.it",
         canonical_domain="mep-test.it",

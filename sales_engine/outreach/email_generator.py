@@ -69,6 +69,153 @@ class EmailGenerator:
         except Exception as e:
             return None, str(e)
 
+    def _governed_generate(
+        self,
+        req: SalesLLMRequest,
+        *,
+        eff_pid: str,
+        lead_id: str,
+        revision: int,
+        attempt_tag: str,
+        company_available_micro_usd: Optional[int],
+    ) -> Tuple[Optional[Any], Optional[str], Optional[str]]:
+        """
+        Execute a single governed LLM dispatch with atomic quota and monetary reservation.
+        Returns: (gen_resp, error_code, error_message)
+        """
+        import uuid
+        from sales_engine.llm_gateway.budget_ledger import BudgetLedger, BudgetPolicyConfig
+        from sales_engine.llm_gateway.errors import LLMUncertainUsageError
+        from sales_engine.llm_gateway.interface import LLMNotConfiguredError
+        from sales_engine.llm_gateway.contracts import LLMRequest, LLMResponse, ModelTier
+        from sales_engine.llm_gateway.model_catalog import ModelCandidate, PricingMetadata
+        from sales_engine.llm_gateway.provider_governance import (
+            ProviderAccountStore,
+            ProviderQuotaStore,
+            evaluate_pre_dispatch_admission,
+        )
+
+        rc_db = self.research_db_path or Path(
+            os.environ.get("SALESAI_RESEARCH_CACHE_DB") or Path("data") / "research_snapshots" / "research_cache.sqlite3"
+        )
+        acct_store = ProviderAccountStore(rc_db, init_db=False)
+        quota_store = ProviderQuotaStore(rc_db, init_db=rc_db.exists())
+        acct_cfg = acct_store.get_effective_config(eff_pid, is_draft=False)
+
+        adm = evaluate_pre_dispatch_admission(
+            provider_id=eff_pid,
+            model_id=self.model_name,
+            account_cfg=acct_cfg,
+            quota_store=quota_store,
+            serialized_input_chars=len(req.user_prompt),
+            max_output_tokens=600,
+            company_available_micro_usd=company_available_micro_usd,
+        )
+        if not adm.get("admitted"):
+            return None, "BLOCKED_GOVERNANCE", adm.get("reason") or "Provider admission blocked."
+
+        frozen_pricing = adm.get("frozen_pricing")
+        in_rate = frozen_pricing.get("input_usd_per_1m") if isinstance(frozen_pricing, dict) else getattr(frozen_pricing, "input_usd_per_1m", None)
+        out_rate = frozen_pricing.get("output_usd_per_1m") if isinstance(frozen_pricing, dict) else getattr(frozen_pricing, "output_usd_per_1m", None)
+        if frozen_pricing is None or in_rate is None or out_rate is None:
+            return None, "BLOCKED_GOVERNANCE", f"Verified pricing missing for '{eff_pid}:{self.model_name}'."
+
+        projected_tokens = max(1, (len(req.user_prompt) + 3) // 4) + 600
+        ok_q, err_q, quota_ev_id = quota_store.reserve_quota_slot(
+            provider_id=eff_pid,
+            model_id=self.model_name,
+            quota_cfg=acct_cfg.quota,
+            projected_tokens=projected_tokens,
+            require_known_limits=True,
+        )
+        if not ok_q or not quota_ev_id:
+            return None, "BLOCKED_GOVERNANCE", err_q or "Provider quota reservation failed."
+
+        llm_db = self.llm_db_path or Path(os.environ.get("SALESAI_LLM_USAGE_DB") or Path("data") / "llm_usage.db")
+        req_id = f"email_{attempt_tag}_{uuid.uuid4().hex[:12]}"
+        eff_date = (frozen_pricing.get("effective_date") if isinstance(frozen_pricing, dict) else getattr(frozen_pricing, "effective_date", None)) or "2026-12-15"
+        cand = ModelCandidate(
+            candidate_id=f"{eff_pid}:{self.model_name}",
+            tier=ModelTier.TIER_1_BUDGET,
+            priority=1,
+            provider_id=eff_pid,
+            exact_model_id=self.model_name,
+            enabled=True,
+            allowed_tasks=["outreach_draft"],
+            verified_capabilities={"json_mode": True},
+            pricing=PricingMetadata(
+                currency="USD",
+                input_per_1m=float(in_rate),
+                output_per_1m=float(out_rate),
+                effective_date=eff_date,
+            ),
+        )
+        ledger_req = LLMRequest(
+            request_id=req_id,
+            task_id="outreach_draft",
+            prompt=req.user_prompt,
+            max_output_tokens=600,
+            provider=eff_pid,
+            model=self.model_name,
+            tier=ModelTier.TIER_1_BUDGET,
+        )
+
+        ledger = BudgetLedger(db_path=llm_db, config=BudgetPolicyConfig.from_env())
+        try:
+            reservation = ledger.reserve(
+                ledger_req,
+                cand,
+                subtask_id=f"email:{lead_id}:r{revision}:{attempt_tag}",
+            )
+        except (LLMNotConfiguredError, Exception) as exc:
+            quota_store.release_quota_slot(quota_ev_id)
+            return None, "BUDGET_EXHAUSTED", str(exc)
+
+        try:
+            gen_resp = self.llm_client.generate(req, model_name=self.model_name)
+        except (TimeoutError, TimeoutException if "TimeoutException" in globals() else TimeoutError) as e:
+            ledger.mark_reservation_failed(reservation.reservation_id, error_code="TIMEOUT", dispatched=True)
+            quota_store.settle_quota_slot(quota_ev_id, actual_tokens=0, paid_equivalent_micro_usd=0)
+            logger.error(f"LLM call timed out: {e}")
+            return None, "timeout", str(e)
+        except Exception as e:
+            ledger.mark_reservation_failed(reservation.reservation_id, error_code="PROVIDER_ERROR", dispatched=True)
+            quota_store.settle_quota_slot(quota_ev_id, actual_tokens=0, paid_equivalent_micro_usd=0)
+            err_str = str(e).lower()
+            if "timeout" in err_str or "timed out" in err_str:
+                logger.error(f"LLM call timed out: {e}")
+                return None, "timeout", str(e)
+            logger.error(f"LLM call failed: {e}")
+            return None, "model_unavailable", str(e)
+
+        raw_in = getattr(gen_resp, "input_tokens", None)
+        raw_out = getattr(gen_resp, "output_tokens", None)
+        in_tok = raw_in if isinstance(raw_in, int) and not isinstance(raw_in, bool) else None
+        out_tok = raw_out if isinstance(raw_out, int) and not isinstance(raw_out, bool) else None
+        try:
+            reconciled = ledger.reconcile_response(
+                reservation.reservation_id,
+                LLMResponse(
+                    request_id=req_id,
+                    task_id="outreach_draft",
+                    provider=eff_pid,
+                    model=self.model_name,
+                    content=gen_resp.raw_text,
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                ),
+                cand,
+            )
+            paid_eq_micro = int(round((reconciled.final_cost_usd or 0.0) * 1_000_000))
+        except LLMUncertainUsageError:
+            paid_eq_micro = int(round((reservation.reserved_usd or 0.0) * 1_000_000))
+        quota_store.settle_quota_slot(
+            quota_ev_id,
+            actual_tokens=(in_tok or 0) + (out_tok or 0),
+            paid_equivalent_micro_usd=paid_eq_micro,
+        )
+        return gen_resp, None, None
+
     def generate_draft(
         self,
         context: OutreachContext,
@@ -79,41 +226,10 @@ class EmailGenerator:
     ) -> Tuple[Optional[EmailDraft], Optional[str], Optional[str]]:
         """
         Generate a validated EmailDraft.
-        Enforces fail-closed provider and financial admission before any external dispatch.
+        Enforces fail-closed provider and atomic financial admission before any external dispatch.
         Returns: (draft, error_code, error_message)
         """
         eff_pid = (provider_id or self.provider_id or "").strip().lower()
-        if eff_pid and eff_pid != "ollama":
-            from sales_engine.llm_gateway.budget_ledger import BudgetLedger
-            from sales_engine.llm_gateway.provider_governance import (
-                ProviderAccountStore,
-                ProviderQuotaStore,
-                evaluate_pre_dispatch_admission,
-            )
-
-            rc_db = self.research_db_path or Path(
-                os.environ.get("SALESAI_RESEARCH_CACHE_DB") or Path("data") / "research_snapshots" / "research_cache.sqlite3"
-            )
-            acct_store = ProviderAccountStore(rc_db, init_db=False)
-            quota_store = ProviderQuotaStore(rc_db, init_db=False)
-            acct_cfg = acct_store.get_effective_config(eff_pid, is_draft=False)
-            adm = evaluate_pre_dispatch_admission(
-                provider_id=eff_pid,
-                model_id=self.model_name,
-                account_cfg=acct_cfg,
-                quota_store=quota_store,
-                serialized_input_chars=4000,
-                max_output_tokens=600,
-                company_available_micro_usd=company_available_micro_usd,
-            )
-            if not adm.get("admitted"):
-                return None, "BLOCKED_GOVERNANCE", adm.get("reason") or "Provider admission blocked."
-
-            llm_db = self.llm_db_path or Path(os.environ.get("SALESAI_LLM_USAGE_DB") or Path("data") / "llm_usage.db")
-            if llm_db.exists():
-                summary = BudgetLedger(db_path=llm_db).get_budget_summary()
-                if summary.daily_remaining_usd <= 0.0 or summary.monthly_remaining_usd <= 0.0:
-                    return None, "BUDGET_EXHAUSTED", "Global daily or monthly financial budget exhausted."
 
         resolved_lang, _ = resolve_email_language(context.verified_country)
         if context.verified_country is not None:
@@ -133,23 +249,36 @@ class EmailGenerator:
         )
 
         # 1. Primary generation call
-        try:
-            gen_resp = self.llm_client.generate(req, model_name=self.model_name)
+        if eff_pid and eff_pid != "ollama":
+            gen_resp, err_code, err_msg = self._governed_generate(
+                req,
+                eff_pid=eff_pid,
+                lead_id=context.lead_id,
+                revision=revision,
+                attempt_tag="primary",
+                company_available_micro_usd=company_available_micro_usd,
+            )
+            if err_code:
+                return None, err_code, err_msg
             raw_output = gen_resp.raw_text
-        except (TimeoutError, TimeoutException if "TimeoutException" in globals() else TimeoutError) as e:
-            logger.error(f"LLM call timed out: {e}")
-            return None, "timeout", str(e)
-        except Exception as e:
-            err_str = str(e).lower()
-            if "timeout" in err_str or "timed out" in err_str:
+        else:
+            try:
+                gen_resp = self.llm_client.generate(req, model_name=self.model_name)
+                raw_output = gen_resp.raw_text
+            except (TimeoutError, TimeoutException if "TimeoutException" in globals() else TimeoutError) as e:
                 logger.error(f"LLM call timed out: {e}")
                 return None, "timeout", str(e)
-            logger.error(f"LLM call failed: {e}")
-            return None, "model_unavailable", str(e)
+            except Exception as e:
+                err_str = str(e).lower()
+                if "timeout" in err_str or "timed out" in err_str:
+                    logger.error(f"LLM call timed out: {e}")
+                    return None, "timeout", str(e)
+                logger.error(f"LLM call failed: {e}")
+                return None, "model_unavailable", str(e)
 
         parsed, parse_err = self._parse_llm_response(raw_output)
 
-        # 2. Single repair retry if JSON parse failed
+        # 2. Single repair retry if JSON parse failed (individually authorized and accounted)
         if not parsed:
             logger.warning(f"Initial JSON parse failed: {parse_err}. Triggering single repair retry.")
             repair_prompt = (
@@ -165,11 +294,24 @@ class EmailGenerator:
                 temperature=0.0,
                 num_ctx=4096,
             )
-            try:
-                repair_resp = self.llm_client.generate(repair_req, model_name=self.model_name)
+            if eff_pid and eff_pid != "ollama":
+                repair_resp, r_code, r_msg = self._governed_generate(
+                    repair_req,
+                    eff_pid=eff_pid,
+                    lead_id=context.lead_id,
+                    revision=revision,
+                    attempt_tag="repair",
+                    company_available_micro_usd=company_available_micro_usd,
+                )
+                if r_code:
+                    return None, r_code, f"Repair retry blocked: {r_msg}"
                 parsed, parse_err = self._parse_llm_response(repair_resp.raw_text)
-            except Exception as e:
-                return None, "generation_failed", f"Repair retry failed: {e}"
+            else:
+                try:
+                    repair_resp = self.llm_client.generate(repair_req, model_name=self.model_name)
+                    parsed, parse_err = self._parse_llm_response(repair_resp.raw_text)
+                except Exception as e:
+                    return None, "generation_failed", f"Repair retry failed: {e}"
 
             if not parsed:
                 return None, "parse_failed", f"JSON parsing failed after repair retry: {parse_err}"

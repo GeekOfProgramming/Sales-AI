@@ -32,7 +32,18 @@ from sales_engine.knowledge.vocabulary import (
     normalize_language_code,
 )
 
-KNOWLEDGE_INPUT_DIR = Path(r"C:\Sales-AI-Dev\Knowledge-Input")
+def _resolve_knowledge_input_dir() -> Path:
+    repo_root = Path(__file__).resolve().parent.parent
+    for candidate in (
+        repo_root.parent / "Knowledge-Input",
+        Path(r"C:\pyBIM Project Files\Sales-AI-Workspace\Sales-AI-Dev\Knowledge-Input"),
+    ):
+        if candidate.is_dir():
+            return candidate
+    return repo_root.parent / "Knowledge-Input"
+
+
+KNOWLEDGE_INPUT_DIR = _resolve_knowledge_input_dir()
 CATALOG_JSON = KNOWLEDGE_INPUT_DIR / "pyBIM_Master_Service_Catalog_v2.5.json"
 EMAIL_MASTER_MD = KNOWLEDGE_INPUT_DIR / "pyBIM_B2B_Email_Three_Mode_Master_v2.5_SKILL.md"
 

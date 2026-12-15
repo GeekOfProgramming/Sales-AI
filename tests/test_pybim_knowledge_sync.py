@@ -32,8 +32,20 @@ from sales_engine.knowledge import (
     parse_js_data_safely,
 )
 
-CATALOG_PATH = Path(r"C:\Sales-AI-Dev\Knowledge-Input\pyBIM_Master_Service_Catalog_v2.5.json")
-EMAIL_MASTER_PATH = Path(r"C:\Sales-AI-Dev\Knowledge-Input\pyBIM_B2B_Email_Three_Mode_Master_v2.5_SKILL.md")
+def _resolve_knowledge_input_dir() -> Path:
+    repo_root = Path(__file__).resolve().parent.parent
+    for candidate in (
+        repo_root.parent / "Knowledge-Input",
+        Path(r"C:\pyBIM Project Files\Sales-AI-Workspace\Sales-AI-Dev\Knowledge-Input"),
+    ):
+        if candidate.is_dir():
+            return candidate
+    return repo_root.parent / "Knowledge-Input"
+
+
+_KI_DIR = _resolve_knowledge_input_dir()
+CATALOG_PATH = _KI_DIR / "pyBIM_Master_Service_Catalog_v2.5.json"
+EMAIL_MASTER_PATH = _KI_DIR / "pyBIM_B2B_Email_Three_Mode_Master_v2.5_SKILL.md"
 
 COMMIT_A = "a" * 40
 COMMIT_B = "b" * 40

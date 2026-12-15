@@ -99,6 +99,7 @@ def test_stab04c_b_h_i_j_k_l_m_n_o_p_q_prompt_and_language_alignment():
 
 
 def test_stab04c_r_s_u_v_provider_and_financial_admission_in_generator(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("SALESAI_BUDGET_ENABLED", "true")
     rc_db = tmp_path / "research_cache.sqlite3"
     llm_db = tmp_path / "llm_usage.db"
     ResearchSnapshotStore(db_path=rc_db)

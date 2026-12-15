@@ -106,6 +106,18 @@ def test_research_commit_dispatched_vs_planned_retries_and_redaction(tmp_path: P
     cid = "cand:domain:trace-firm.it"
     other_cid = "cand:domain:other-firm.it"
     _, reg_store, snap_store = _seed_candidate(db_path, cid, "trace-firm.it", "Traceability Firm Srl")
+    from sales_engine.llm_gateway.provider_governance import ProviderAccountStore
+    ProviderAccountStore(snap_store.db_path).save_config(
+        provider_id="gemini",
+        account_tier="PAID",
+        usage_policy="PAID_AUTHORIZED",
+        entitlement_verified=True,
+        quota_rpm=60,
+        quota_tpm=1_000_000,
+        quota_rpd=1500,
+        is_draft=False,
+        actor_id="qa_synthetic",
+    )
     _seed_candidate(db_path, other_cid, "other-firm.it", "Other Firm Srl")
 
     # Preserve operator-approved field

@@ -186,6 +186,7 @@ def create_coordinated_recovery_set(
     knowledge_db_path: Optional[str | Path] = None,
     mode: str = "manual",
     quiescence_verified: bool = False,
+    quiescence_evidence: Optional[Dict[str, Any]] = None,
     actor: str = "operator",
 ) -> Dict[str, Any]:
     """
@@ -210,10 +211,20 @@ def create_coordinated_recovery_set(
     final_dir = base_dest / rec_id
     incomplete_dir = base_dest / f".incomplete_{rec_id}"
 
-    consistency_cls = "VERIFIED_QUIESCENT" if quiescence_verified else "ONLINE_BEST_EFFORT"
+    # Do not accept an unverified caller boolean flag as proof of write quiescence.
+    ev = quiescence_evidence or {}
+    evidence_valid = (
+        bool(quiescence_verified)
+        and isinstance(ev, dict)
+        and ev.get("server_stopped") is True
+        and ev.get("no_active_writers") is True
+        and bool(str(ev.get("verified_by") or "").strip())
+        and bool(str(ev.get("verified_at_utc") or "").strip())
+    )
+    consistency_cls = "VERIFIED_QUIESCENT" if evidence_valid else "ONLINE_BEST_EFFORT"
     consistency_note = (
-        "Write quiescence explicitly verified prior to snapshot."
-        if quiescence_verified
+        "Write quiescence verified with process/writer evidence prior to snapshot."
+        if evidence_valid
         else "Online best-effort snapshot across independent SQLite files; cross-database atomic point-in-time consistency is not guaranteed while writers may be active."
     )
 
