@@ -163,9 +163,12 @@ def build_research_commits_history(
         cycle_rows: List[Any] = []
         b_conn = conn
         close_b_conn = False
-        if budget_store is not None and getattr(budget_store, "db_path", None) and budget_store.db_path != snap_store.db_path:
-            if budget_store.db_path.exists():
-                b_conn = budget_store._get_connection()
+        if budget_store is not None and getattr(budget_store, "db_path", None):
+            from pathlib import Path as _Path
+            b_p = _Path(str(budget_store.db_path)).resolve()
+            s_p = _Path(str(snap_store.db_path)).resolve()
+            if b_p != s_p and b_p.exists():
+                b_conn = budget_store._connect() if hasattr(budget_store, "_connect") else budget_store._get_connection()
                 close_b_conn = True
         try:
             btables = {r[0] for r in b_conn.execute("SELECT name FROM sqlite_master WHERE type='table';").fetchall()}
@@ -412,6 +415,19 @@ def build_research_commits_history(
         modes_set.add(rmode)
         statuses_set.add(st)
 
+        # Accurate physical dispatch & retry counters (DTA-06)
+        physical_attempts_count = len(unique_res) if unique_res else (row.get("provider_calls_count") or 0)
+        dispatched_chunks_count = (
+            len({r.get("chunk_index") for r in unique_res if r.get("chunk_index") is not None})
+            if unique_res
+            else (len(chunk_views) or (row.get("chunks_count") or 0))
+        )
+        computed_retry_count = (
+            max(0, physical_attempts_count - max(1, dispatched_chunks_count))
+            if physical_attempts_count > 0
+            else 0
+        )
+
         commit_obj = {
             "research_commit_id": commit_id,
             "is_legacy_incomplete": is_legacy_incomplete,
@@ -439,7 +455,8 @@ def build_research_commits_history(
             "analyzed_pages_count": row.get("analyzed_pages_count") or 0,
             "chunks_count": row.get("chunks_count") or len(chunk_views),
             "omitted_pages_count": row.get("omitted_pages_count") or len(omitted_pages),
-            "provider_calls_count": row.get("provider_calls_count") or 0,
+            "provider_calls_count": physical_attempts_count,
+            "physical_attempts_count": physical_attempts_count,
             "dispatch_verified": dispatch_verified,
             "selected_evidence": selected_evidence,
             "planned_evidence": planned_evidence,
@@ -448,7 +465,7 @@ def build_research_commits_history(
             "omitted_pages": omitted_pages,
             "chunks": chunk_views,
             "attempts": attempt_views,
-            "retry_count": max(0, len(attempt_views) - len(chunk_views)),
+            "retry_count": computed_retry_count,
             "field_proposals": [
                 {
                     "field_name": p.get("field_name"),
@@ -516,6 +533,9 @@ def build_research_commits_history(
                 "authorized_cap_micro_usd": active_c["authorized_cap_micro_usd"],
                 "status": active_c["status"],
             }
+        # Ensure consistent alias so Research History and Research Review display identical remaining authorization
+        if "available_budget_micro_usd" in cycle_summary and "available_micro_usd" not in cycle_summary:
+            cycle_summary["available_micro_usd"] = cycle_summary["available_budget_micro_usd"]
 
     return {
         "candidate_id": candidate_id,

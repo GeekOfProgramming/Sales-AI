@@ -715,9 +715,8 @@ class OpenAIProvider(BaseLLMProvider):
                 client_kwargs = {
                     "timeout": timeout,
                     "follow_redirects": False,
+                    "transport": self._transport or httpx.HTTPTransport(retries=0),
                 }
-                if self._transport:
-                    client_kwargs["transport"] = self._transport
 
                 active_res_id: Optional[str] = None
                 if callable(attempt_reserve_fn):

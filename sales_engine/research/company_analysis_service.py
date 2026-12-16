@@ -443,8 +443,31 @@ def partition_snapshot_into_chunks(
     current_chunk_urls: List[str] = []
     current_chunk_chars = 0
 
-    for idx, p in enumerate(eligible_pages, 1):
+    # Deduplicate identical body content in prompt payload while preserving ALL selected source URLs
+    deduped_entries: List[Dict[str, Any]] = []
+    by_body_hash: Dict[str, Dict[str, Any]] = {}
+    for p in eligible_pages:
         raw_text = (p.cleaned_text or "").strip()
+        if not raw_text:
+            continue
+        bhash = (
+            getattr(p, "body_content_sha256", None)
+            or getattr(p, "content_sha256", None)
+            or hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
+        )
+        p_url = p.resolved_url or p.requested_url
+        if bhash in by_body_hash:
+            if p_url and p_url not in by_body_hash[bhash]["urls"]:
+                by_body_hash[bhash]["urls"].append(p_url)
+            continue
+        ent = {"page": p, "raw_text": raw_text, "urls": [p_url] if p_url else []}
+        by_body_hash[bhash] = ent
+        deduped_entries.append(ent)
+
+    for idx, ent in enumerate(deduped_entries, 1):
+        p = ent["page"]
+        raw_text = ent["raw_text"]
+        alias_line = (f"Alias URLs: {', '.join(ent['urls'][1:])}\n" if len(ent["urls"]) > 1 else "")
         # Oversized page handling: if page text alone exceeds chunk_size_chars,
         # split it into sub-parts preserving URL and section metadata
         page_blocks: List[str] = []
@@ -455,6 +478,7 @@ def partition_snapshot_into_chunks(
                 page_blocks.append(
                     f"=== DOCUMENT #{idx} (Part {sub_idx}/{len(parts)}) ===\n"
                     f"URL: {p.resolved_url}\n"
+                    f"{alias_line}"
                     f"Section: {p.page_type}\n"
                     f"Title: {p.title or 'N/A'}\n"
                     f"Content:\n{sub_text.strip()}\n"
@@ -463,6 +487,7 @@ def partition_snapshot_into_chunks(
             page_blocks.append(
                 f"=== DOCUMENT #{idx} ===\n"
                 f"URL: {p.resolved_url}\n"
+                f"{alias_line}"
                 f"Section: {p.page_type}\n"
                 f"Title: {p.title or 'N/A'}\n"
                 f"Content:\n{raw_text}\n"
@@ -477,12 +502,13 @@ def partition_snapshot_into_chunks(
                     "urls": list(current_chunk_urls),
                 })
                 current_chunk_blocks = [block]
-                current_chunk_urls = [p.resolved_url]
+                current_chunk_urls = list(ent["urls"])
                 current_chunk_chars = block_len
             else:
                 current_chunk_blocks.append(block)
-                if p.resolved_url not in current_chunk_urls:
-                    current_chunk_urls.append(p.resolved_url)
+                for u_item in ent["urls"]:
+                    if u_item not in current_chunk_urls:
+                        current_chunk_urls.append(u_item)
                 current_chunk_chars += block_len
 
     if current_chunk_blocks:
@@ -895,6 +921,24 @@ def execute_company_analysis(
                 )
                 store.save_analysis_record(rec)
                 return rec
+            if saved_sel.get("needs_review"):
+                rev_rsns = "; ".join(saved_sel.get("review_reasons") or ["Selected evidence changed during continuation."])
+                rec = CompanyAnalysisRecord(
+                    analysis_id=analysis_id,
+                    candidate_id=candidate_id,
+                    snapshot_id=snapshot.snapshot_id,
+                    provider=pid,
+                    model=effective_model,
+                    created_at=now_iso,
+                    status="FAILED",
+                    proposed_fields={},
+                    diagnostic_info=(
+                        f"Saved manual selection requires explicit operator review before dispatch: {rev_rsns}. "
+                        "Review and re-save selection. Zero budget reservations or provider calls were made."
+                    ),
+                )
+                store.save_analysis_record(rec)
+                return rec
             if saved_sel.get("selection_mode") == "MANUAL_OVERRIDE":
                 from sales_engine.research.intelligent_page_selector import SelectionOverrideContract
                 effective_overrides = SelectionOverrideContract(
@@ -962,10 +1006,40 @@ def execute_company_analysis(
     prior_analyzed_ids = list((prior_plan or {}).get("analyzed_evidence_ids") or [])
 
     if eff_stage == "INITIAL" and len(pre_sel_pages) > INITIAL_MAX_PAGES:
-        pre_sel_pages = pre_sel_pages[:INITIAL_MAX_PAGES]
+        rec = CompanyAnalysisRecord(
+            analysis_id=analysis_id,
+            candidate_id=candidate_id,
+            snapshot_id=snapshot.snapshot_id,
+            provider=pid,
+            model=effective_model,
+            created_at=now_iso,
+            status="FAILED",
+            proposed_fields={},
+            diagnostic_info=(
+                f"Initial selection ({len(pre_sel_pages)} pages) exceeds maximum initial limit of "
+                f"{INITIAL_MAX_PAGES} pages. Reduce selection and re-save before dispatching."
+            ),
+        )
+        store.save_analysis_record(rec)
+        return rec
     elif eff_stage == "SUPPLEMENTARY":
         if len(pre_sel_pages) > SUPPLEMENTARY_MAX_PAGES:
-            pre_sel_pages = pre_sel_pages[:SUPPLEMENTARY_MAX_PAGES]
+            rec = CompanyAnalysisRecord(
+                analysis_id=analysis_id,
+                candidate_id=candidate_id,
+                snapshot_id=snapshot.snapshot_id,
+                provider=pid,
+                model=effective_model,
+                created_at=now_iso,
+                status="FAILED",
+                proposed_fields={},
+                diagnostic_info=(
+                    f"Supplementary selection ({len(pre_sel_pages)} pages) exceeds maximum supplementary limit of "
+                    f"{SUPPLEMENTARY_MAX_PAGES} pages."
+                ),
+            )
+            store.save_analysis_record(rec)
+            return rec
         combined_ids = set(prior_analyzed_ids) | {
             str(getattr(p, "evidence_id", "")) for p in pre_sel_pages if getattr(p, "evidence_id", None)
         }
@@ -1323,7 +1397,7 @@ def execute_company_analysis(
 
     sel_fp = str(sel_meta.get("selection_plan_fingerprint") or "")
     current_ev_ids = [str(getattr(p, "evidence_id", "")) for p in eligible_pages if getattr(p, "evidence_id", None)]
-    all_analyzed_ids = list(dict.fromkeys(prior_analyzed_ids + current_ev_ids))
+    # STAB-05B-R (DTA-08): NEVER mark current_ev_ids as analyzed before chunks actually succeed!
     plan_record = store.save_research_plan(
         plan_id=(prior_plan or {}).get("plan_id"),
         plan_version=INCREMENTAL_PLAN_VERSION,
@@ -1340,7 +1414,7 @@ def execute_company_analysis(
         supplementary_evidence_ids=(
             current_ev_ids if eff_stage == "SUPPLEMENTARY" else list((prior_plan or {}).get("supplementary_evidence_ids") or [])
         ),
-        analyzed_evidence_ids=all_analyzed_ids,
+        analyzed_evidence_ids=list(prior_analyzed_ids),
         selection_plan_fingerprint=sel_fp,
         provider=pid,
         model=effective_model,
@@ -1379,6 +1453,7 @@ def execute_company_analysis(
         overall_status = "SUCCESS"
         diag_msgs: List[str] = []
         executed_chunks_count = 0
+        physical_attempts_total = 0
         resumed_chunks_count = 0
         planned_evidence_ids: List[str] = []
         dispatched_evidence_ids: List[str] = []
@@ -1610,6 +1685,7 @@ def execute_company_analysis(
             )
             linked_global_res_map: Dict[str, str] = {}
             linked_quota_res_map: Dict[str, str] = {}
+            chunk_reserved_attempts = {"count": 0}
 
             def _attempt_reserve_fn(
                 attempt_num: int,
@@ -1699,6 +1775,7 @@ def execute_company_analysis(
                     linked_global_res_map[res_id] = g_res_id
                 if q_ev_id and res_id:
                     linked_quota_res_map[res_id] = q_ev_id
+                chunk_reserved_attempts["count"] += 1
                 return True, res_id, st
 
             def _attempt_settle_fn(
@@ -1815,6 +1892,9 @@ def execute_company_analysis(
                         if _u and _u not in dispatched_urls:
                             dispatched_urls.append(_u)
                 resp: LLMResponse = gw.generate(req)
+                ok_diag = (getattr(resp, "raw_metadata", None) or {}).get("reliability_diagnostics") if isinstance(getattr(resp, "raw_metadata", None), dict) else None
+                chunk_attempts_used = int((ok_diag or {}).get("attempts_made") or chunk_reserved_attempts["count"] or 1)
+                physical_attempts_total += chunk_attempts_used
                 if not linked_quota_res_map:
                     try:
                         tok_used = (getattr(resp, "input_tokens", 0) or 0) + (getattr(resp, "output_tokens", 0) or 0)
@@ -1841,6 +1921,8 @@ def execute_company_analysis(
                 store.save_analysis_record(rec)
                 return rec
             except LLMTimeoutError as e:
+                rel_t = getattr(e, "reliability_diagnostics", None)
+                physical_attempts_total += int((rel_t or {}).get("attempts_made") if isinstance(rel_t, dict) and rel_t.get("attempts_made") is not None else (chunk_reserved_attempts["count"] or 1))
                 cat = getattr(e, "timeout_category", "REQUEST_TIMEOUT")
                 logger.error(f"LLM analysis timed out on chunk {c['chunk_index']} ({cat}): {e}")
                 overall_status = "TIMEOUT"
@@ -1868,6 +1950,7 @@ def execute_company_analysis(
             except Exception as e:
                 logger.error(f"LLM analysis execution failed on chunk {c['chunk_index']}: {e}", exc_info=True)
                 rel_diag = getattr(e, "reliability_diagnostics", None)
+                physical_attempts_total += int((rel_diag or {}).get("attempts_made") if isinstance(rel_diag, dict) and rel_diag.get("attempts_made") is not None else chunk_reserved_attempts["count"])
                 is_uncertain = bool(isinstance(rel_diag, dict) and rel_diag.get("uncertain_execution"))
                 diag_suffix = ""
                 if isinstance(rel_diag, dict):
@@ -2126,13 +2209,53 @@ def execute_company_analysis(
             overall_status = "INCOMPLETE"
             diag_msgs.append(f"Incomplete analysis: {completed_chunks_count}/{len(chunks)} chunks completed ({pending_chunks_count} pending).")
 
-    # Calculate actual pages covered by completed chunks
+    # Calculate actual pages covered by completed chunks (ONLY genuinely completed chunks!)
     covered_urls = set()
+    completed_ev_ids: List[str] = []
     for c in chunks:
         if c["chunk_index"] in genuinely_completed_chunk_indices:
             covered_urls.update(c.get("urls", []))
+            for eid in (c.get("evidence_ids") or []):
+                if eid and eid not in completed_ev_ids:
+                    completed_ev_ids.append(eid)
+    if not completed_ev_ids and covered_urls:
+        for p in eligible_pages:
+            if (p.resolved_url in covered_urls or p.requested_url in covered_urls) and getattr(p, "evidence_id", None):
+                if p.evidence_id not in completed_ev_ids:
+                    completed_ev_ids.append(p.evidence_id)
     covered_pages_count = sum(1 for p in eligible_pages if (p.resolved_url in covered_urls or p.requested_url in covered_urls))
     coverage_pct = round((covered_pages_count / len(eligible_pages) * 100.0), 1) if eligible_pages else 0.0
+
+    # Update research_plans with ONLY genuinely completed evidence IDs (DTA-08)
+    try:
+        updated_analyzed_ids = list(dict.fromkeys(prior_analyzed_ids + completed_ev_ids))
+        store.save_research_plan(
+            plan_id=active_plan_id,
+            plan_version=INCREMENTAL_PLAN_VERSION,
+            candidate_id=candidate_id,
+            cycle_id=cycle.cycle_id,
+            snapshot_id=snapshot.snapshot_id,
+            snapshot_checksum=snapshot.content_checksum,
+            stage=eff_stage,
+            research_mode=eff_rmode,
+            target_fields=eff_target_fields,
+            initial_evidence_ids=(
+                current_ev_ids if eff_stage == "INITIAL" else list((prior_plan or {}).get("initial_evidence_ids") or [])
+            ),
+            supplementary_evidence_ids=(
+                current_ev_ids if eff_stage == "SUPPLEMENTARY" else list((prior_plan or {}).get("supplementary_evidence_ids") or [])
+            ),
+            analyzed_evidence_ids=updated_analyzed_ids,
+            selection_plan_fingerprint=sel_fp,
+            provider=pid,
+            model=effective_model,
+            transport=chunk_plan.get("transport"),
+            pricing_version=chunk_plan.get("pricing_version"),
+            knowledge_provenance=kb_prov_tag.strip() or None,
+            status="COMPLETED" if overall_status == "SUCCESS" else overall_status,
+        )
+    except Exception:
+        pass
 
     # Calculate actual cost using authoritative pricing config
     actual_cost = calculate_cost(
@@ -2181,7 +2304,7 @@ def execute_company_analysis(
         analyzed_pages_count=analyzed_page_count,
         chunks_count=len(chunks),
         omitted_pages_count=len(omitted_reasons),
-        provider_calls_count=executed_chunks_count,
+        provider_calls_count=physical_attempts_total,
         omitted_pages_reasons=omitted_reasons,
         cycle_id=cycle.cycle_id,
         budget_level=cycle.budget_level,
@@ -2365,6 +2488,17 @@ def estimate_analysis_preflight(
     estimated_cost = micro_to_usd(total_micro_usd) if pricing_known else None
     estimated_next_attempt_usd = micro_to_usd(next_attempt_micro_usd) if (pricing_known and next_attempt_micro_usd is not None) else None
 
+    # Compute maximum authorized retry exposure (STAB-05B-R Sections 5 & 6)
+    max_attempts_per_chunk = 1
+    if pid == "gemini":
+        try:
+            from sales_engine.llm_gateway.gemini_reliability import resolve_gemini_retry_policy
+            max_attempts_per_chunk = int(resolve_gemini_retry_policy().max_attempts)
+        except Exception:
+            max_attempts_per_chunk = 2
+    max_retry_exposure_micro = (total_micro_usd * max_attempts_per_chunk) if pricing_known else None
+    estimated_max_retry_exposure_usd = micro_to_usd(max_retry_exposure_micro) if max_retry_exposure_micro is not None else None
+
     planned_chunks_count = len(chunks)
     capped_chunks_count = min(planned_chunks_count, 5)  # MAX_ALLOWED_CHUNKS = 5
     will_omit_chunks = planned_chunks_count > capped_chunks_count
@@ -2394,9 +2528,16 @@ def estimate_analysis_preflight(
         "estimated_input_tokens": estimated_input_tokens,
         "estimated_output_tokens": estimated_output_tokens,
         "pricing_known": pricing_known,
+        "estimated_cost_micro_usd": total_micro_usd if pricing_known else None,
         "estimated_cost_usd": estimated_cost,
+        "estimated_selected_evidence_usd": estimated_cost,
+        "estimated_full_plan_micro_usd": total_micro_usd if pricing_known else None,
+        "estimated_full_plan_usd": estimated_cost,
         "estimated_next_attempt_micro_usd": next_attempt_micro_usd if pricing_known else None,
         "estimated_next_attempt_usd": estimated_next_attempt_usd,
+        "max_attempts_per_chunk": max_attempts_per_chunk,
+        "estimated_max_retry_exposure_micro_usd": max_retry_exposure_micro,
+        "estimated_max_retry_exposure_usd": estimated_max_retry_exposure_usd,
         "hypothetical_commercial_cost_usd": estimated_cost,
         "pricing_catalog_tier": pricing.billing_tier if pricing else "UNKNOWN",
         "billing_tier": "Not verified",
@@ -2405,4 +2546,71 @@ def estimate_analysis_preflight(
         "rate_input_1m": pricing.input_usd_per_1m if pricing else None,
         "rate_output_1m": pricing.output_usd_per_1m if pricing else None,
         "selection_metadata": selection_meta,
+    }
+
+
+def classify_financial_eligibility(
+    *,
+    pricing_known: bool,
+    provider_admitted: bool,
+    provider_block_reason: Optional[str] = None,
+    available_budget_micro_usd: Optional[int] = None,
+    next_attempt_micro_usd: Optional[int] = None,
+    full_plan_micro_usd: Optional[int] = None,
+    budget_exhaustion_reason: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    STAB-05B-R Section 6: Distinguish chunk-level next-attempt eligibility from
+    full-plan affordability without ever presenting chunk-1 eligibility as
+    guaranteed full-plan affordability.
+
+    Returns dict with `eligibility_status` in:
+      FULL_PLAN_AFFORDABLE | NEXT_ATTEMPT_ELIGIBLE | FULL_PLAN_NOT_AFFORDABLE |
+      BLOCKED_BUDGET | BLOCKED_PROVIDER | UNKNOWN
+    """
+    if not pricing_known or available_budget_micro_usd is None or next_attempt_micro_usd is None:
+        return {
+            "eligibility_status": "UNKNOWN",
+            "reason": "Pricing or budget state is UNKNOWN; live dispatch requires verified pricing and authorization.",
+        }
+    if not provider_admitted:
+        rsn = (provider_block_reason or "").upper()
+        if "BUDGET" in rsn or "CEILING" in rsn:
+            return {
+                "eligibility_status": "BLOCKED_BUDGET",
+                "reason": provider_block_reason or "Blocked by financial budget ceiling.",
+            }
+        return {
+            "eligibility_status": "BLOCKED_PROVIDER",
+            "reason": provider_block_reason or "Provider admission blocked.",
+        }
+    if budget_exhaustion_reason:
+        return {
+            "eligibility_status": "BLOCKED_BUDGET",
+            "reason": f"Blocked by budget policy ({budget_exhaustion_reason}).",
+        }
+    if next_attempt_micro_usd > available_budget_micro_usd:
+        return {
+            "eligibility_status": "BLOCKED_BUDGET",
+            "reason": (
+                f"Next physical attempt (${next_attempt_micro_usd / 1_000_000.0:.6f}) exceeds "
+                f"remaining company budget (${available_budget_micro_usd / 1_000_000.0:.6f})."
+            ),
+        }
+    fp_micro = full_plan_micro_usd if full_plan_micro_usd is not None else next_attempt_micro_usd
+    if fp_micro <= available_budget_micro_usd:
+        return {
+            "eligibility_status": "FULL_PLAN_AFFORDABLE",
+            "reason": (
+                f"Full selected analysis plan (${fp_micro / 1_000_000.0:.6f}) fits within "
+                f"remaining budget (${available_budget_micro_usd / 1_000_000.0:.6f})."
+            ),
+        }
+    return {
+        "eligibility_status": "NEXT_ATTEMPT_ELIGIBLE",
+        "full_plan_status": "FULL_PLAN_NOT_AFFORDABLE",
+        "reason": (
+            f"Chunk 1 (${next_attempt_micro_usd / 1_000_000.0:.6f}) is eligible, but full selected plan "
+            f"(${fp_micro / 1_000_000.0:.6f}) exceeds remaining budget (${available_budget_micro_usd / 1_000_000.0:.6f})."
+        ),
     }
