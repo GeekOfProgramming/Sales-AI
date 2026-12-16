@@ -199,12 +199,21 @@ def is_malformed_contact_email(email_str: Optional[str]) -> bool:
     """
     Checks if a contact email address is demonstrably malformed or contaminated
     by trailing web scraping tokens (e.g. 'info@domain.com.Per', 'info@domain.comParla').
+    Returns False for empty or missing sentinel values ('Not Found', 'None', 'N/A', etc.)
+    so operators never see a scraping-noise warning on a nonexistent email (ST12-10, TI-11).
     """
     if not email_str:
         return False
+    cleaned_raw = str(email_str).strip()
+    if not cleaned_raw or cleaned_raw.lower() in ("not found", "none", "null", "n/a", "not verified", "unknown", "-"):
+        return False
     # Check each comma-separated email token
-    tokens = [e.strip() for e in email_str.split(",") if e.strip()]
+    tokens = [e.strip() for e in cleaned_raw.split(",") if e.strip()]
+    if not tokens:
+        return False
     for token in tokens:
+        if token.lower() in ("not found", "none", "null", "n/a", "not verified", "unknown", "-"):
+            continue
         if "@" not in token:
             return True
         domain_part = token.split("@", 1)[1].strip().lower()
@@ -6485,38 +6494,44 @@ async def candidate_research_view(
     authorized_domain = domain_migration_view.get("active_canonical_domain") or strip_www_prefix(cdom) or domain
     incorrect_domains = set(domain_migration_view.get("incorrect_rejected_domains") or [])
 
-    # 1. Check in-memory session cache first (only if compatible with authorized domain)
-    research_res = _RESEARCH_SESSION_CACHE.get(candidate_id)
-    if research_res and not dm_store_rr.is_snapshot_domain_compatible(
-        candidate_id, getattr(research_res, "canonical_domain", None), cdom
-    ):
-        research_res = None
-
-    # 2. If not in memory, check persistent ResearchSnapshotStore (zero external network calls, zero DDL on GET!)
+    # 1. Resolve the single authoritative active snapshot from persistent ResearchSnapshotStore FIRST
+    # (STAB-05B-R Sections 8-10: never let stale _RESEARCH_SESSION_CACHE override a cumulative snapshot!)
     snap_store = ResearchSnapshotStore(init_db=False)
     latest_snapshot = None
+    research_res = None
     has_snap_db = snap_store.db_path.exists()
     if has_snap_db:
         try:
-            if not research_res:
-                latest_snapshot = snap_store.get_latest_snapshot(candidate_id)
-                if latest_snapshot and not dm_store_rr.is_snapshot_domain_compatible(
-                    candidate_id, latest_snapshot.canonical_domain, cdom
+            latest_snapshot = snap_store.get_authoritative_active_snapshot(
+                candidate_id,
+                authorized_domain=authorized_domain,
+                domain_migration_store=dm_store_rr,
+                registered_domain=cdom,
+            )
+            if latest_snapshot:
+                cached_res = _RESEARCH_SESSION_CACHE.get(candidate_id)
+                if (
+                    cached_res is not None
+                    and getattr(cached_res, "snapshot_id", None) == latest_snapshot.snapshot_id
+                    and getattr(cached_res, "_snapshot_checksum", None) == latest_snapshot.content_checksum
+                    and dm_store_rr.is_snapshot_domain_compatible(
+                        candidate_id, getattr(cached_res, "canonical_domain", None), cdom
+                    )
                 ):
-                    latest_snapshot = snap_store.get_latest_snapshot_for_domain(candidate_id, authorized_domain)
-                if latest_snapshot:
+                    research_res = cached_res
+                else:
                     research_res = load_research_from_snapshot(latest_snapshot, use_llm=False)
+                    setattr(research_res, "_snapshot_checksum", latest_snapshot.content_checksum)
                     _RESEARCH_SESSION_CACHE[candidate_id] = research_res
-            else:
-                if research_res.snapshot_id:
-                    latest_snapshot = snap_store.get_snapshot_by_id(research_res.snapshot_id)
-                    if latest_snapshot and not dm_store_rr.is_snapshot_domain_compatible(
-                        candidate_id, latest_snapshot.canonical_domain, cdom
-                    ):
-                        latest_snapshot = snap_store.get_latest_snapshot_for_domain(candidate_id, authorized_domain)
-                        research_res = load_research_from_snapshot(latest_snapshot, use_llm=False) if latest_snapshot else None
         except Exception:
             latest_snapshot = None
+            research_res = None
+    else:
+        cached_res = _RESEARCH_SESSION_CACHE.get(candidate_id)
+        if cached_res and dm_store_rr.is_snapshot_domain_compatible(
+            candidate_id, getattr(cached_res, "canonical_domain", None), cdom
+        ):
+            research_res = cached_res
 
     # 3. If still no snapshot exists, do NOT crawl implicitly! Show explicit action view.
     proposed_rec = None
@@ -6844,6 +6859,7 @@ async def candidate_research_view(
                 already_selected_ids=analyzed_ids or selected_ids_ro,
                 missing_fields=field_coverage["missing_or_weak_fields"],
                 approved_fields=valid_field_reviews,
+                has_initial_successful_analysis=bool(latest_successful_analysis),
             )
             incremental_plan_view = {
                 "plan_id": (active_plan or {}).get("plan_id"),
@@ -6900,6 +6916,40 @@ async def candidate_research_view(
     except Exception:
         pass
 
+    # STAB-05B-R Sections 6, 22, 23: Explicit financial eligibility, priority provenance & HQ validation separation
+    financial_eligibility = None
+    try:
+        from sales_engine.research.company_analysis_service import classify_financial_eligibility
+        if analysis_preflight and budget_view:
+            prov_blocked = bool(budget_view.get("cooldown_active"))
+            prov_block_rsn = (
+                f"Provider cooldown active until {budget_view.get('next_eligible_retry_utc') or 'pending'}"
+                if prov_blocked
+                else None
+            )
+            financial_eligibility = classify_financial_eligibility(
+                pricing_known=bool(analysis_preflight.get("pricing_known")),
+                provider_admitted=not prov_blocked,
+                provider_block_reason=prov_block_rsn,
+                available_budget_micro_usd=budget_view.get("available_budget_micro_usd"),
+                next_attempt_micro_usd=analysis_preflight.get("estimated_next_attempt_micro_usd"),
+                full_plan_micro_usd=analysis_preflight.get("estimated_full_plan_micro_usd"),
+                budget_exhaustion_reason=budget_view.get("budget_exhaustion_reason"),
+            )
+    except Exception:
+        financial_eligibility = None
+
+    if "priority_level" in valid_field_reviews:
+        priority_provenance = "OPERATOR_APPROVED"
+    elif effective_analysis_for_proposals and effective_analysis_for_proposals.status == "SUCCESS":
+        priority_provenance = "AI_GENERATED"
+    else:
+        priority_provenance = "LOCAL_HEURISTIC"
+
+    hq_ev_item = (research_res.evidence_items or {}).get("geographic_location") if research_res else None
+    hq_validation_status = getattr(hq_ev_item, "validation_status", "NOT_VERIFIED") if hq_ev_item else "NOT_VERIFIED"
+    hq_is_verified = hq_validation_status == "COHERENT_HQ_ADDRESS_IDENTIFIED"
+
     return render_console_template(
         request=request,
         name="company_research_review.html",
@@ -6913,6 +6963,7 @@ async def candidate_research_view(
             "current_record": current_reg,
             "proposed_record": proposed_rec,
             "latest_analysis": latest_analysis,
+            "latest_successful_analysis": latest_successful_analysis,
             "analysis_fields": analysis_fields,
             "field_reviews": valid_field_reviews,
             "raw_field_reviews": field_reviews,
@@ -6923,6 +6974,10 @@ async def candidate_research_view(
             "analysis_auth_token": analysis_auth_token,
             "active_page_selection": active_page_selection,
             "budget_view": budget_view,
+            "financial_eligibility": financial_eligibility,
+            "priority_provenance": priority_provenance,
+            "hq_validation_status": hq_validation_status,
+            "hq_is_verified": hq_is_verified,
             "provider_matrix": provider_matrix,
             "has_prior_usable_research": has_prior_usable_research,
             "default_research_mode": default_research_mode,
@@ -7001,7 +7056,12 @@ async def crawl_candidate_website_action(
     snap_store = ResearchSnapshotStore()
     resume_snap_id = None
     if resume == "1":
-        latest_snap = snap_store.get_latest_snapshot(candidate_id)
+        latest_snap = snap_store.get_authoritative_active_snapshot(
+            candidate_id,
+            authorized_domain=domain,
+            domain_migration_store=dm_store,
+            registered_domain=cand.company_domain,
+        ) or snap_store.get_latest_snapshot(candidate_id)
         if latest_snap and latest_snap.pages_succeeded > 0:
             if not dm_store.is_snapshot_domain_compatible(candidate_id, latest_snap.canonical_domain, cand.company_domain):
                 err_msg = (
@@ -7049,7 +7109,17 @@ async def crawl_candidate_website_action(
             f"/sales/candidates/{candidate_id}/research?error={quote(summary.diagnostic_info or 'Invalid continuation snapshot reference.')}",
             status_code=status.HTTP_303_SEE_OTHER,
         )
+    def _refresh_session_cache_for_summary() -> None:
+        _RESEARCH_SESSION_CACHE.pop(candidate_id, None)
+        if getattr(summary, "snapshot_id", None):
+            fresh_snap = snap_store.get_snapshot_by_id(summary.snapshot_id)
+            if fresh_snap and fresh_snap.pages_succeeded > 0:
+                fresh_res = load_research_from_snapshot(fresh_snap, use_llm=False)
+                setattr(fresh_res, "_snapshot_checksum", fresh_snap.content_checksum)
+                _RESEARCH_SESSION_CACHE[candidate_id] = fresh_res
+
     if cont_status == "frontier_exhausted":
+        _refresh_session_cache_for_summary()
         msg = (
             f"Frontier exhausted: 0 pending URLs remaining "
             f"({summary.previous_pages_count} previously retrieved, {summary.newly_fetched_count} newly retrieved, "
@@ -7060,6 +7130,7 @@ async def crawl_candidate_website_action(
             status_code=status.HTTP_303_SEE_OTHER,
         )
     if cont_status == "no_eligible_pending":
+        _refresh_session_cache_for_summary()
         msg = (
             f"No URLs immediately eligible for continuation "
             f"({summary.retry_eligible_failures_count} transient failure(s) waiting for backoff). "
@@ -7088,9 +7159,7 @@ async def crawl_candidate_website_action(
         )
 
     # Update in-memory session cache with deterministic extraction from newly stored snapshot
-    snapshot = snap_store.get_snapshot_by_id(summary.snapshot_id) if summary.snapshot_id else None
-    if snapshot:
-        _RESEARCH_SESSION_CACHE[candidate_id] = load_research_from_snapshot(snapshot, use_llm=False)
+    _refresh_session_cache_for_summary()
 
     msg = (
         f"Crawl {summary.status}: {summary.pages_succeeded} total page(s) "
@@ -7403,6 +7472,26 @@ async def save_research_page_selection_action(
         )
 
     act = (action or "save").strip().lower()
+    pages_by_ev_sel = {p.evidence_id: p for p in (snap.pages or [])}
+
+    def _build_identities(ev_ids: List[str]) -> List[Dict[str, Any]]:
+        ident_out = []
+        for eid in ev_ids:
+            pe = pages_by_ev_sel.get(eid)
+            if pe is None:
+                continue
+            r_url = pe.resolved_url or pe.requested_url or ""
+            n_url = r_url.strip().lower().rstrip("/") if r_url.count("/") > 2 else r_url.strip().lower()
+            ident_out.append({
+                "evidence_id": pe.evidence_id,
+                "normalized_url": n_url,
+                "resolved_url": r_url,
+                "content_sha256": pe.content_sha256,
+                "body_content_sha256": pe.body_content_sha256 or pe.content_sha256,
+                "title": pe.title or "",
+            })
+        return ident_out
+
     if act == "restore":
         _, _, meta = run_intelligent_page_selection(snap)
         snap_store.save_page_selection(
@@ -7417,6 +7506,9 @@ async def save_research_page_selection_action(
             selection_plan_fingerprint=meta["selection_plan_fingerprint"],
             knowledge_provenance=meta.get("knowledge_provenance"),
             operator_id=operator.username,
+            selected_page_identities=_build_identities(meta["selected_evidence_ids"]),
+            needs_review=False,
+            review_reasons=[],
         )
         return RedirectResponse(
             f"/sales/candidates/{candidate_id}/research?message={quote('Restored automatic recommended page selection.')}",
@@ -7424,7 +7516,7 @@ async def save_research_page_selection_action(
         )
 
     chosen_ids = [] if act == "clear" else [str(x).strip() for x in (selected_evidence_ids or []) if str(x).strip()]
-    ok, errs = validate_operator_selection_request(snap, chosen_ids)
+    ok, errs = validate_operator_selection_request(snap, chosen_ids, max_total_pages=20)
     if not ok:
         return RedirectResponse(
             f"/sales/candidates/{candidate_id}/research?error={quote('Selection rejected: ' + '; '.join(errs))}",
@@ -7451,6 +7543,9 @@ async def save_research_page_selection_action(
         selection_plan_fingerprint=meta["selection_plan_fingerprint"],
         knowledge_provenance=meta.get("knowledge_provenance"),
         operator_id=operator.username,
+        selected_page_identities=_build_identities(chosen_ids),
+        needs_review=False,
+        review_reasons=[],
     )
     msg = (
         "Cleared page selection (0 pages selected; analysis disabled until at least 1 eligible page is selected)."
@@ -7513,9 +7608,34 @@ async def preview_research_estimate_action(
         )
 
     snap_store = ResearchSnapshotStore(init_db=False)
-    snap = snap_store.get_snapshot_by_id(snapshot_id) if snapshot_id else snap_store.get_latest_snapshot(candidate_id)
+    snap = (
+        snap_store.get_snapshot_by_id(snapshot_id)
+        if snapshot_id
+        else snap_store.get_authoritative_active_snapshot(candidate_id)
+    )
     if not snap or snap.candidate_id != candidate_id or snap.pages_succeeded == 0:
         return JSONResponse({"ok": False, "error": "No usable saved snapshot found."}, status_code=404)
+
+    # STAB-05B-R Section 15: Bind preview-estimate strictly to the active saved manual selection!
+    from sales_engine.research.intelligent_page_selector import SelectionOverrideContract
+    from sales_engine.research.company_analysis_service import classify_financial_eligibility
+
+    saved_sel_prev = snap_store.get_active_page_selection(
+        candidate_id,
+        snap.snapshot_id,
+        expected_snapshot_checksum=snap.content_checksum,
+    )
+    sel_overrides_prev = None
+    if (
+        saved_sel_prev
+        and not saved_sel_prev.get("is_stale")
+        and saved_sel_prev.get("selection_mode") == "MANUAL_OVERRIDE"
+    ):
+        sel_overrides_prev = SelectionOverrideContract(
+            selected_evidence_ids=list(saved_sel_prev.get("selected_evidence_ids") or []),
+            selection_mode="MANUAL_OVERRIDE",
+            override_actor=saved_sel_prev.get("operator_id"),
+        )
 
     preflight = estimate_analysis_preflight(
         snap,
@@ -7523,6 +7643,7 @@ async def preview_research_estimate_action(
         model=eff_model,
         transport=transport,
         research_mode=research_mode,
+        overrides=sel_overrides_prev,
     )
 
     acct_store = ProviderAccountStore(snap_store.db_path, init_db=False)
@@ -7534,6 +7655,7 @@ async def preview_research_estimate_action(
         snapshot_id=snap.snapshot_id,
         provider=pid,
         model=eff_model,
+        api_key=os.environ.get("GEMINI_API_KEY", "") if pid == "gemini" else "",
         estimated_next_attempt_micro_usd=preflight.get("estimated_next_attempt_micro_usd") or 0,
     )
     schema_chars = len(json.dumps(LEAD_REGISTER_13_FIELDS_SCHEMA, separators=(",", ":")))
@@ -7562,11 +7684,27 @@ async def preview_research_estimate_action(
         has_blocking_uncertain_attempt=bool(bview["uncertain_replay_state"]["blocked"]),
         allow_mock_unverified=False,
     )
+    if bview.get("cooldown_active"):
+        adm = {
+            **adm,
+            "admitted": False,
+            "reason": f"Provider cooldown active until {bview.get('next_eligible_retry_utc') or 'pending'} ({bview.get('cooldown_reason') or 'transient error'}).",
+        }
 
     rmode = (research_mode or "MISSING_FIELDS").strip().upper()
     from sales_engine.research.multi_provider_research import VALID_RESEARCH_MODES
     if rmode not in VALID_RESEARCH_MODES:
         adm = {"admitted": False, "reason": f"Invalid research mode '{research_mode}'."}
+
+    eligibility = classify_financial_eligibility(
+        pricing_known=bool(preflight.get("pricing_known")),
+        provider_admitted=bool(adm.get("admitted")),
+        provider_block_reason=adm.get("reason"),
+        available_budget_micro_usd=bview.get("available_budget_micro_usd"),
+        next_attempt_micro_usd=preflight.get("estimated_next_attempt_micro_usd"),
+        full_plan_micro_usd=preflight.get("estimated_full_plan_micro_usd"),
+        budget_exhaustion_reason=bview.get("budget_exhaustion_reason"),
+    )
 
     auth_token = generate_analysis_auth_token(
         candidate_id=candidate_id,
@@ -7583,9 +7721,14 @@ async def preview_research_estimate_action(
         "transport": transport or "auto",
         "research_mode": rmode,
         "preflight": preflight,
+        "available_budget_usd": bview.get("available_budget_usd"),
+        "cooldown_active": bool(bview.get("cooldown_active")),
+        "next_eligible_retry_utc": bview.get("next_eligible_retry_utc"),
+        "eligibility": eligibility,
         "admission": {
             "admitted": bool(adm.get("admitted")),
             "reason": adm.get("reason"),
+            "eligibility_status": eligibility.get("eligibility_status"),
             "estimated_paid_equivalent_micro_usd": adm.get("estimated_paid_equivalent_micro_usd"),
             "expected_actual_billed_micro_usd": adm.get("expected_actual_billed_micro_usd"),
         },
@@ -7631,11 +7774,11 @@ async def analyze_candidate_snapshot_action(
         return gov_block
 
     snap_store = ResearchSnapshotStore()
-    # Resolve snapshot: if snapshot_id provided, bind to it explicitly, else latest
+    # Resolve snapshot: if snapshot_id provided, bind to it explicitly, else authoritative active snapshot
     if snapshot_id:
         target_snapshot = snap_store.get_snapshot_by_id(snapshot_id)
     else:
-        target_snapshot = snap_store.get_latest_snapshot(candidate_id)
+        target_snapshot = snap_store.get_authoritative_active_snapshot(candidate_id)
 
     if not target_snapshot or target_snapshot.pages_succeeded == 0:
         return RedirectResponse(

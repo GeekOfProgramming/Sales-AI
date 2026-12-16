@@ -311,7 +311,8 @@ function rrUpdateNormTarget(rawVal) {
       {% set is_uncertain_blocked = (budget_view and budget_view.uncertain_replay_state and budget_view.uncertain_replay_state.blocked and not active_replay_approval) %}
       {% set is_cooldown_blocked = (budget_view and budget_view.cooldown_active) %}
       {% set is_no_usable_content = (analysis_preflight is not none and analysis_preflight.has_usable_content is defined and not analysis_preflight.has_usable_content) %}
-      {% set analyze_blocked = is_budget_blocked or is_uncertain_blocked or is_cooldown_blocked or is_no_usable_content %}
+      {% set is_selection_needs_review = (active_page_selection and active_page_selection.needs_review) %}
+      {% set analyze_blocked = is_budget_blocked or is_uncertain_blocked or is_cooldown_blocked or is_no_usable_content or is_selection_needs_review %}
       <form method="POST" action="/sales/candidates/{{ candidate.candidate_id }}/analyze" style="display: inline-block;" id="formAnalyzeLLM" onsubmit="return confirm('Confirm Authorized Paid LLM Analysis?\n\nProvider: ' + (document.getElementById('rrInputProvider').value || 'gemini').toUpperCase() + '\nModel: ' + (document.getElementById('rrInputModel').value || 'gemini-3.5-flash-lite') + '\nMode: ' + (document.getElementById('rrInputMode').value || 'FULL_RESEARCH') + '\nSnapshot: {{ snapshot.snapshot_id }}\nEligible Pages: {{ analysis_preflight.eligible_pages_count|default(snapshot.pages_succeeded) }}\nChunks: {{ analysis_preflight.chunks_count|default(1) }}\nEstimated Cost: ' + (document.getElementById('rrPreviewCostLabel') ? document.getElementById('rrPreviewCostLabel').innerText : '${{ analysis_preflight.estimated_cost_usd|default(0.0) }}') + '\nServer Authorization Token verified.');">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <input type="hidden" name="provider" value="gemini" id="rrInputProvider">
@@ -338,6 +339,8 @@ function rrUpdateNormTarget(rawVal) {
           ⛔ Blocked: Uncertain Replay Approval Required
           {% elif is_cooldown_blocked %}
           ⏳ Blocked: Gemini Cooldown Active
+          {% elif is_selection_needs_review %}
+          ⚠️ Blocked: Review Saved Selection After Crawl Continuation
           {% elif is_no_usable_content %}
           ⛔ Blocked: No Usable Content Extracted
           {% endif %}
@@ -414,6 +417,10 @@ function rrUpdateNormTarget(rawVal) {
       <details>
         <summary style="cursor: pointer; font-weight: 600; color: var(--border-focus);">
           ➕ Review Supplementary Evidence ({{ supplementary_plan.recommended_evidence_ids|length }} recommended, Est: {% if supplementary_plan.pricing_known and supplementary_plan.estimated_cost_usd is not none %}${{ '%.6f'|format(supplementary_plan.estimated_cost_usd) }}{% else %}UNKNOWN{% endif %})
+          <span class="badge {% if supplementary_plan.recommendation_basis == 'POST_ANALYSIS_RECOMMENDATIONS' %}badge-success{% else %}badge-secondary{% endif %}" style="margin-left: 0.35rem; font-size: 0.7rem;">{{ supplementary_plan.recommendation_basis|default('PROVISIONAL_RECOMMENDATIONS') }}</span>
+          {% if supplementary_plan.excluded_duplicate_count %}
+          <span class="badge badge-info" style="margin-left: 0.25rem; font-size: 0.7rem;">{{ supplementary_plan.excluded_duplicate_count }} duplicate(s) excluded</span>
+          {% endif %}
         </summary>
         {% if supplementary_plan.no_useful_additional_evidence %}
           <p style="margin: 0.4rem 0 0 0; color: var(--text-secondary);">{{ supplementary_plan.reason }}</p>
@@ -518,10 +525,13 @@ function rrUpdateNormTarget(rawVal) {
 
     <!-- Provider-Aware Cost & Admission Preview (Zero Dispatch) -->
     <div style="display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center; padding: 0.45rem 0.6rem; border-radius: 4px; background: var(--bg-card); border: 1px solid var(--border-color); font-size: 0.78rem;">
-      <span title="Advisory full-snapshot estimate across all planned chunks">Advisory Full-Snapshot Est.: <strong id="rrPreviewCostLabel">{% if analysis_preflight and analysis_preflight.pricing_known %}${{ "%.6f"|format(analysis_preflight.estimated_cost_usd) }}{% else %}UNKNOWN{% endif %}</strong></span>
-      <span title="Chunk-1 preflight estimate used for financial admission">Chunk-1 Preflight (Controls Admission): <strong id="rrPreviewNextLabel">{% if analysis_preflight and analysis_preflight.pricing_known and analysis_preflight.estimated_next_attempt_usd is not none %}${{ "%.6f"|format(analysis_preflight.estimated_next_attempt_usd) }}{% else %}UNKNOWN{% endif %}</strong></span>
+      <span title="Estimated cost for all selected evidence / full planned analysis">Selected / Full Plan — Advisory Full-Snapshot Est.: <strong id="rrPreviewCostLabel">{% if analysis_preflight and analysis_preflight.pricing_known %}${{ "%.6f"|format(analysis_preflight.estimated_cost_usd) }}{% else %}UNKNOWN{% endif %}</strong></span>
+      <span title="Next physical attempt (Chunk 1) estimate controlling per-attempt admission">Next Attempt — Chunk-1 Preflight (Controls Admission): <strong id="rrPreviewNextLabel">{% if analysis_preflight and analysis_preflight.pricing_known and analysis_preflight.estimated_next_attempt_usd is not none %}${{ "%.6f"|format(analysis_preflight.estimated_next_attempt_usd) }}{% else %}UNKNOWN{% endif %}</strong></span>
+      <span title="Worst-case authorized retry exposure (Full Plan x max_attempts)">Max Retry Exposure: <strong id="rrPreviewMaxRetryLabel">{% if analysis_preflight and analysis_preflight.pricing_known and analysis_preflight.estimated_max_retry_exposure_usd is not none %}${{ "%.6f"|format(analysis_preflight.estimated_max_retry_exposure_usd) }}{% else %}UNKNOWN{% endif %}</strong></span>
+      <span title="Remaining company budget authorization">Remaining Budget: <strong id="rrPreviewRemBudgetLabel">{% if budget_view %}${{ "%.6f"|format(budget_view.available_budget_usd) }}{% else %}UNKNOWN{% endif %}</strong></span>
       <span>Pricing: <code id="rrPreviewPricingVer">{{ analysis_preflight.pricing_version|default('UNKNOWN') if analysis_preflight else 'UNKNOWN' }}</code></span>
-      <span id="rrPreviewAdmissionBadge" class="badge badge-info">Admission: Ready</span>
+      {% set elig_st = financial_eligibility.eligibility_status if financial_eligibility else 'UNKNOWN' %}
+      <span id="rrPreviewAdmissionBadge" class="badge {% if elig_st == 'FULL_PLAN_AFFORDABLE' %}badge-success{% elif elig_st == 'NEXT_ATTEMPT_ELIGIBLE' %}badge-warning{% elif elig_st in ('BLOCKED_BUDGET', 'BLOCKED_PROVIDER') %}badge-danger{% else %}badge-info{% endif %}">Eligibility: {{ elig_st }}</span>
     </div>
     <div id="rrProviderBlockReason" style="margin-top: 0.4rem; color: #b45309; font-size: 0.76rem; display: none;"></div>
   </div>
@@ -610,22 +620,38 @@ function rrUpdateNormTarget(rawVal) {
           var adm = data.admission || {};
           var costEl = document.getElementById('rrPreviewCostLabel');
           var nextEl = document.getElementById('rrPreviewNextLabel');
+          var maxRetryEl = document.getElementById('rrPreviewMaxRetryLabel');
+          var remBudEl = document.getElementById('rrPreviewRemBudgetLabel');
           var verEl = document.getElementById('rrPreviewPricingVer');
           if (costEl) costEl.textContent = pf.pricing_known && pf.estimated_cost_usd !== null ? ('$' + Number(pf.estimated_cost_usd).toFixed(6)) : 'UNKNOWN (Unverified)';
           if (nextEl) nextEl.textContent = pf.pricing_known && pf.estimated_next_attempt_usd !== null ? ('$' + Number(pf.estimated_next_attempt_usd).toFixed(6)) : 'UNKNOWN';
+          if (maxRetryEl) maxRetryEl.textContent = pf.pricing_known && pf.estimated_max_retry_exposure_usd !== null ? ('$' + Number(pf.estimated_max_retry_exposure_usd).toFixed(6)) : 'UNKNOWN';
+          if (remBudEl && data.available_budget_usd !== undefined && data.available_budget_usd !== null) remBudEl.textContent = '$' + Number(data.available_budget_usd).toFixed(6);
           if (verEl) verEl.textContent = pf.pricing_version || 'UNKNOWN';
           var badge = document.getElementById('rrPreviewAdmissionBadge');
           var brEl = document.getElementById('rrProviderBlockReason');
+          var elig = data.eligibility || {};
+          var eligSt = elig.eligibility_status || (adm.admitted ? 'NEXT_ATTEMPT_ELIGIBLE' : 'BLOCKED_PROVIDER');
           if (badge) {
-            if (adm.admitted) {
+            if (eligSt === 'FULL_PLAN_AFFORDABLE') {
               badge.className = 'badge badge-success';
-              badge.textContent = 'Admission: Eligible';
+              badge.textContent = 'Eligibility: FULL_PLAN_AFFORDABLE';
+            } else if (eligSt === 'NEXT_ATTEMPT_ELIGIBLE') {
+              badge.className = 'badge badge-warning';
+              badge.textContent = 'Eligibility: NEXT_ATTEMPT_ELIGIBLE (Full Plan Not Affordable)';
+              if (brEl && elig.reason) {
+                brEl.style.display = 'block';
+                brEl.textContent = elig.reason;
+              }
+            } else if (eligSt === 'UNKNOWN') {
+              badge.className = 'badge badge-info';
+              badge.textContent = 'Eligibility: UNKNOWN';
             } else {
               badge.className = 'badge badge-danger';
-              badge.textContent = 'Admission: Blocked';
-              if (brEl && adm.reason) {
+              badge.textContent = 'Eligibility: ' + eligSt;
+              if (brEl && (adm.reason || elig.reason)) {
                 brEl.style.display = 'block';
-                brEl.textContent = adm.reason;
+                brEl.textContent = adm.reason || elig.reason;
               }
             }
           }
@@ -742,7 +768,7 @@ function rrUpdateNormTarget(rawVal) {
         {% if bv.next_eligible_budget_tier %}
         Next Eligible Tier: <strong>{{ bv.next_eligible_budget_tier }}</strong>
         {% else %}
-        <strong>Maximum ceiling ($0.050 / DEEP) reached</strong>
+        <strong>Maximum ceiling (${{ "%.3f"|format(bv.authorized_cap_usd) }} / {{ bv.budget_level }}) reached</strong>
         {% endif %}
       </div>
     </div>
@@ -1051,25 +1077,60 @@ function rrUpdateNormTarget(rawVal) {
       {% endif %}
     </div>
 
-    <!-- Collapsible Inspection Drawer + Operator Page Selection Controls (PHASE-02C-02) -->
-    <details style="margin-top: 0.6rem;">
+    <!-- Independent Pipeline Progress Counters (STAB-05B-R Section 23) -->
+    <div style="display: flex; align-items: center; flex-wrap: wrap; gap: 0.4rem; margin-bottom: 0.5rem; font-size: 0.74rem;" id="rrIndependentCounters">
+      <span style="font-weight: 700; color: var(--text-primary);">📊 Evidence Counters:</span>
+      <span class="badge badge-secondary">Discovered: {{ frontier_view.discovered_total if (frontier_view and frontier_view.discovered_total is defined) else (sm.all_pages_inspector|length) }}</span>
+      <span class="badge badge-secondary">Retrieved: {{ eq.pages_retrieved if eq else (sm.all_pages_inspector|length) }}</span>
+      <span class="badge badge-success">Usable: {{ eq.usable_content_pages if eq else sm.valid_pages_count }}</span>
+      <span class="badge badge-secondary">Duplicates: {{ eq.valid_duplicate_pages if eq else 0 }}</span>
+      <span class="badge badge-info">Selected: {{ sm.selected_pages_count }}</span>
+      <span class="badge badge-secondary">Omitted: {{ sm.omitted_pages_count }}</span>
+      <span class="badge badge-success">Analyzed: {{ incremental_plan_view.analyzed_pages_count if incremental_plan_view else 0 }}</span>
+      <span class="badge {% if chunk_stats and chunk_stats.failed > 0 %}badge-danger{% else %}badge-secondary{% endif %}">Failed Chunks: {{ chunk_stats.failed if chunk_stats else 0 }}</span>
+      <span class="badge badge-secondary">Pending Chunks: {{ chunk_stats.remaining if chunk_stats else 0 }}</span>
+    </div>
+
+    {% if active_page_selection and active_page_selection.needs_review %}
+    <div id="rrSelectionNeedsReviewBanner" style="margin-bottom: 0.55rem; padding: 0.55rem 0.75rem; border-radius: 4px; background-color: #fffbeb; border: 1px solid #f59e0b; color: #92400e;">
+      <strong>⚠️ Operator Review Required (Selection Remapped After Continuation):</strong>
+      {{ (active_page_selection.review_reasons or ['Selected evidence changed during crawl continuation.'])|join(' | ') }}
+      Review selections below and click <strong>Save Selection</strong> before running AI analysis.
+    </div>
+    {% endif %}
+
+    {% if sm.manual_duplicate_warnings %}
+    <div id="rrManualDuplicateWarningBanner" style="margin-bottom: 0.55rem; padding: 0.55rem 0.75rem; border-radius: 4px; background-color: #fffbeb; border: 1px solid #f59e0b; color: #92400e;">
+      <strong>⚠️ Duplicate Content Selected ({{ sm.manual_duplicate_warnings|length }}):</strong>
+      {% for mw in sm.manual_duplicate_warnings %}
+        <code>{{ mw.evidence_id }}</code> ({{ mw.url }}) matches <code>{{ mw.duplicate_of_evidence_id }}</code> ({{ mw.duplicate_of_url }}){% if not loop.last %}; {% endif %}
+      {% endfor %}. Identical body content is deduplicated in the AI payload while preserving source provenance.
+    </div>
+    {% endif %}
+
+    <!-- Collapsible Inspection Drawer + Operator Page Selection Controls (PHASE-02C-02 / STAB-05B-R) -->
+    <details style="margin-top: 0.6rem;" id="rrEvidenceSelectionDrawer">
       <summary style="cursor: pointer; color: var(--border-focus); font-weight: 600; user-select: none;">
-        🔍 Inspect &amp; Edit AI Page Selection ({{ sm.selected_pages_count }} selected, {{ sm.omitted_pages_count }} omitted) ▾
+        🔍 Inspect &amp; Edit AI Page Selection ({{ sm.selected_pages_count }} selected, {{ sm.omitted_pages_count }} omitted, {{ sm.all_pages_inspector|length }} total retrieved) ▾
       </summary>
       {% if sm.all_pages_inspector and snapshot %}
       <form method="POST" action="/sales/candidates/{{ candidate.candidate_id }}/research/selection" style="margin-top: 0.5rem; background-color: var(--bg-hover); padding: 0.75rem; border-radius: 4px; border: 1px solid var(--border-color);" id="formOperatorPageSelection">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <input type="hidden" name="snapshot_id" value="{{ snapshot.snapshot_id }}">
+        <div id="rrUnsavedSelectionAlert" style="display: none; margin-bottom: 0.5rem; padding: 0.45rem 0.65rem; border-radius: 4px; background-color: #fef3c7; border: 1px solid #f59e0b; color: #92400e; font-weight: 600; font-size: 0.76rem;">
+          ⚠️ Unsaved selection changes — click <strong>Save Selection</strong> before running AI analysis. (<span id="rrLiveSelectedCount">{{ sm.selected_pages_count }}</span> / 20 max)
+        </div>
         <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.5rem;">
-          <div style="display: flex; gap: 0.35rem; align-items: center;">
+          <div style="display: flex; gap: 0.35rem; align-items: center; flex-wrap: wrap;">
             <button type="button" class="btn btn-secondary" style="font-size: 0.72rem; padding: 0.2rem 0.5rem;" onclick="filterSelectionRows('all')">All ({{ sm.all_pages_inspector|length }})</button>
             <button type="button" class="btn btn-secondary" style="font-size: 0.72rem; padding: 0.2rem 0.5rem;" onclick="filterSelectionRows('selected')">Selected ({{ sm.selected_pages_count }})</button>
             <button type="button" class="btn btn-secondary" style="font-size: 0.72rem; padding: 0.2rem 0.5rem;" onclick="filterSelectionRows('omitted')">Omitted ({{ sm.omitted_pages_count }})</button>
+            <input type="text" id="rrSelectionSearchInput" placeholder="Search URL, title, label..." oninput="filterSelectionRows(window._rrActiveFilterMode || 'all')" style="font-size: 0.72rem; padding: 0.2rem 0.45rem; border-radius: 4px; border: 1px solid var(--border-color); background: var(--bg-input); color: var(--text-primary); width: 180px;">
           </div>
           <div style="display: flex; gap: 0.4rem; align-items: center;">
-            <button type="submit" name="action" value="save" class="btn btn-primary" style="font-size: 0.74rem; padding: 0.25rem 0.65rem;">💾 Save Selection</button>
-            <button type="submit" name="action" value="restore" class="btn btn-secondary" style="font-size: 0.74rem; padding: 0.25rem 0.65rem;">↩️ Restore Recommended</button>
-            <button type="submit" name="action" value="clear" class="btn btn-secondary" style="font-size: 0.74rem; padding: 0.25rem 0.65rem;">🗑️ Clear Selection</button>
+            <button type="submit" name="action" value="save" id="btnSavePageSelection" class="btn btn-primary" style="font-size: 0.74rem; padding: 0.25rem 0.65rem;">💾 Save Selection</button>
+            <button type="submit" name="action" value="restore" id="btnRestoreRecommended" class="btn btn-secondary" style="font-size: 0.74rem; padding: 0.25rem 0.65rem;">↩️ Restore Recommended</button>
+            <button type="submit" name="action" value="clear" id="btnClearSelection" class="btn btn-secondary" style="font-size: 0.74rem; padding: 0.25rem 0.65rem;">🗑️ Clear Selection</button>
           </div>
         </div>
         <div style="max-height: 260px; overflow-y: auto;">
@@ -1077,28 +1138,31 @@ function rrUpdateNormTarget(rawVal) {
             <thead>
               <tr>
                 <th style="width: 30px;">Use</th>
-                <th>ID / Labels</th>
-                <th>URL / Preview / Reason</th>
+                <th>ID / Category / Labels</th>
+                <th>URL / Title / Preview / Reason</th>
                 <th>Chars / Est. Tok</th>
               </tr>
             </thead>
             <tbody>
               {% for row in sm.all_pages_inspector %}
-              <tr class="sel-inspector-row" data-sel-state="{{ 'selected' if row.is_selected else 'omitted' }}">
+              <tr class="sel-inspector-row" data-sel-state="{{ 'selected' if row.is_selected else 'omitted' }}" data-search-haystack="{{ (row.evidence_id ~ ' ' ~ row.url ~ ' ' ~ row.title ~ ' ' ~ row.category ~ ' ' ~ (row.labels|join(' ')) ~ ' ' ~ (row.duplicate_status|default('unique')))|lower }}">
                 <td>
                   {% if row.is_ai_eligible %}
-                  <input type="checkbox" name="selected_evidence_ids" value="{{ row.evidence_id }}" {% if row.is_selected %}checked{% endif %}>
+                  <input type="checkbox" class="rr-sel-checkbox" name="selected_evidence_ids" value="{{ row.evidence_id }}" data-initial-checked="{{ '1' if row.is_selected else '0' }}" {% if row.is_selected %}checked{% endif %} onchange="rrOnSelectionCheckboxChange()">
                   {% else %}
                   <input type="checkbox" disabled title="Ineligible: {{ row.quality_status }}">
                   {% endif %}
                 </td>
                 <td>
                   <code>{{ row.evidence_id }}</code>
+                  <span class="badge" style="background-color: #e0f2fe; color: #0369a1; font-size: 0.65rem;">{{ row.category }}</span>
+                  {% if row.duplicate_status and row.duplicate_status != 'unique' %}<span class="badge" style="background-color: #fef3c7; color: #92400e; font-size: 0.65rem;">{{ row.duplicate_status }}</span>{% endif %}
                   {% if not row.is_ai_eligible %}<span class="badge" style="background-color: #b91c1c; color: #fff; font-size: 0.65rem;">{{ row.quality_status }}</span>{% endif %}
                   {% if row.labels %}<div style="font-size: 0.67rem; color: #475569;">{{ row.labels|join(', ') }}</div>{% endif %}
                 </td>
                 <td style="word-break: break-all;">
                   <code>{{ row.url }}</code><br>
+                  <strong style="font-size: 0.72rem; color: var(--text-primary);">{{ row.title }}</strong><br>
                   <span style="color: var(--text-secondary);">{{ row.reason }}</span>
                   {% if row.text_preview %}
                   <details style="margin-top: 0.2rem;">
@@ -1115,11 +1179,58 @@ function rrUpdateNormTarget(rawVal) {
         </div>
       </form>
       <script>
+        window._rrActiveFilterMode = 'all';
         function filterSelectionRows(mode) {
+          window._rrActiveFilterMode = mode || 'all';
+          var qEl = document.getElementById('rrSelectionSearchInput');
+          var q = qEl ? (qEl.value || '').trim().toLowerCase() : '';
           document.querySelectorAll('.sel-inspector-row').forEach(function(tr) {
             var st = tr.getAttribute('data-sel-state');
-            tr.style.display = (mode === 'all' || mode === st) ? '' : 'none';
+            var hay = tr.getAttribute('data-search-haystack') || '';
+            var modeOk = (window._rrActiveFilterMode === 'all' || window._rrActiveFilterMode === st);
+            var qOk = (!q || hay.indexOf(q) !== -1);
+            tr.style.display = (modeOk && qOk) ? '' : 'none';
           });
+        }
+        function rrOnSelectionCheckboxChange() {
+          var boxes = document.querySelectorAll('.rr-sel-checkbox');
+          var checkedCount = 0;
+          var dirty = false;
+          boxes.forEach(function(cb) {
+            if (cb.checked) checkedCount++;
+            var initVal = cb.getAttribute('data-initial-checked') === '1';
+            if (cb.checked !== initVal) dirty = true;
+          });
+          var countEl = document.getElementById('rrLiveSelectedCount');
+          if (countEl) countEl.textContent = String(checkedCount);
+          var alertEl = document.getElementById('rrUnsavedSelectionAlert');
+          if (alertEl) {
+            alertEl.style.display = dirty ? 'block' : 'none';
+            if (checkedCount > 20) {
+              alertEl.style.backgroundColor = '#fee2e2';
+              alertEl.style.borderColor = '#dc2626';
+              alertEl.style.color = '#991b1b';
+            } else {
+              alertEl.style.backgroundColor = '#fef3c7';
+              alertEl.style.borderColor = '#f59e0b';
+              alertEl.style.color = '#92400e';
+            }
+          }
+          var saveBtn = document.getElementById('btnSavePageSelection');
+          if (saveBtn) saveBtn.disabled = (checkedCount > 20);
+          var analyzeBtn = document.getElementById('btnAnalyzeLLM');
+          if (analyzeBtn) {
+            if (dirty) {
+              if (!analyzeBtn.hasAttribute('data-orig-disabled')) {
+                analyzeBtn.setAttribute('data-orig-disabled', analyzeBtn.disabled ? '1' : '0');
+              }
+              analyzeBtn.disabled = true;
+              analyzeBtn.title = 'Unsaved selection changes: click Save Selection before running AI analysis.';
+            } else if (analyzeBtn.hasAttribute('data-orig-disabled')) {
+              analyzeBtn.disabled = analyzeBtn.getAttribute('data-orig-disabled') === '1';
+              analyzeBtn.title = '';
+            }
+          }
         }
       </script>
       {% endif %}
@@ -1204,7 +1315,15 @@ function rrUpdateNormTarget(rawVal) {
     <div style="font-size: 1.3rem; font-weight: 700; color: {% if 'A' in proposed_record.priority_level %}#15803d{% else %}#b45309{% endif %}; margin-top: 0.25rem;">
       Priority {{ proposed_record.priority_level }}
     </div>
-    <div class="stat-card-sub" style="color: #b45309; font-weight: 600;">(AI Hypothesis &mdash; Pending Operator Verification)</div>
+    <div class="stat-card-sub" style="color: {% if priority_provenance == 'OPERATOR_APPROVED' %}#15803d{% elif priority_provenance == 'AI_GENERATED' %}#0369a1{% else %}#b45309{% endif %}; font-weight: 600;">
+      {% if priority_provenance == 'OPERATOR_APPROVED' %}
+        (Operator Approved)
+      {% elif priority_provenance == 'AI_GENERATED' %}
+        (AI Hypothesis &mdash; Pending Operator Verification)
+      {% else %}
+        (Local Heuristic &mdash; AI Analysis Not Executed)
+      {% endif %}
+    </div>
   </div>
 
   <!-- Card 2: Website Crawl Snapshot -->
@@ -1976,13 +2095,16 @@ function rrUpdateNormTarget(rawVal) {
               </td>
               <td>
                 <span class="badge badge-primary">
-                  {% if latest_analysis and latest_analysis.status == 'SUCCESS' %}
-                    {{ latest_analysis.provider }}:{{ latest_analysis.model }}
+                  {% if latest_successful_analysis and latest_successful_analysis.status == 'SUCCESS' %}
+                    AI_GENERATED ({{ latest_successful_analysis.provider }}:{{ latest_successful_analysis.model }})
                   {% else %}
-                    local_research_mvp
+                    LOCAL_HEURISTIC (local_research_mvp)
                   {% endif %}
                 </span>
-                <span class="badge badge-info">EXTRACTED (Checksum/HQ Validated)</span>
+                {% if snapshot and snapshot.content_checksum %}
+                <span class="badge badge-info">Snapshot Checksum: Verified</span>
+                {% endif %}
+                <span class="badge {% if hq_is_verified %}badge-success{% else %}badge-warning{% endif %}">HQ Status: {{ hq_validation_status|default('NOT_VERIFIED') }}</span>
                 <div style="font-size: 0.8rem; color: var(--text-secondary); margin-top: 0.25rem;">Research Date: {{ proposed_record.research_date }}</div>
               </td>
               <td style="text-align: center; vertical-align: middle; color: #888;">
@@ -2128,10 +2250,14 @@ function rrUpdateNormTarget(rawVal) {
         Research Commits / History ({{ research_commits_view.filtered_count if research_commits_view else 0 }}{% if research_commits_view and research_commits_view.total_count != research_commits_view.filtered_count %} of {{ research_commits_view.total_count }}{% endif %})
       </h4>
       {% if research_commits_view and research_commits_view.cycle_summary %}
+      {% set cs = research_commits_view.cycle_summary %}
+      {% set cs_avail = cs.available_budget_micro_usd if cs.available_budget_micro_usd is defined else (cs.available_micro_usd if cs.available_micro_usd is defined else None) %}
       <div style="font-size: 0.76rem; color: var(--text-secondary); margin-top: 0.2rem;">
-        Cycle <code>{{ research_commits_view.cycle_summary.cycle_id }}</code> &bull;
-        Level: <strong>{{ research_commits_view.cycle_summary.budget_level }}</strong> &bull;
-        Remaining Auth: <strong>{% if research_commits_view.cycle_summary.available_micro_usd is defined %}${{ "%.6f"|format(research_commits_view.cycle_summary.available_micro_usd / 1000000.0) }}{% else %}UNKNOWN{% endif %}</strong>
+        Cycle <code>{{ cs.cycle_id }}</code> &bull;
+        Level: <strong>{{ cs.budget_level }}</strong> &bull;
+        Confirmed: <strong>{% if cs.confirmed_cost_micro_usd is defined %}${{ "%.6f"|format(cs.confirmed_cost_micro_usd / 1000000.0) }}{% else %}UNKNOWN{% endif %}</strong> &bull;
+        Uncertain Exposure: <strong>{% if cs.unsettled_potential_micro_usd is defined %}${{ "%.6f"|format(cs.unsettled_potential_micro_usd / 1000000.0) }}{% else %}UNKNOWN{% endif %}</strong> &bull;
+        Remaining Auth: <strong>{% if cs_avail is not none %}${{ "%.6f"|format(cs_avail / 1000000.0) }}{% else %}UNKNOWN{% endif %}</strong>
       </div>
       {% endif %}
     </div>
@@ -2173,7 +2299,7 @@ function rrUpdateNormTarget(rawVal) {
             </span>
           </div>
           <div style="font-size: 0.76rem; color: var(--text-secondary);">
-            {{ rc.created_at }} &bull; Dispatched Pages: <strong>{{ rc.dispatched_evidence|length }}</strong> &bull; Chunks: {{ rc.chunks_count }} &bull; Retries: {{ rc.retry_count }}
+            {{ rc.created_at }} &bull; Dispatched Pages: <strong>{{ rc.dispatched_evidence|length }}</strong> &bull; Chunks: {{ rc.chunks_count }} &bull; Physical Attempts: <strong>{{ rc.physical_attempts_count|default(rc.provider_calls_count) }}</strong> &bull; Retries: {{ rc.retry_count }}
           </div>
         </div>
 

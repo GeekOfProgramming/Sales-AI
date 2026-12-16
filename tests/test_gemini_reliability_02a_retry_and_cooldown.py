@@ -106,7 +106,7 @@ def _make_req(metadata=None, provider="gemini", model="gemini-3.5-flash-lite") -
 
 def test_01_policy_defaults_validation_and_backoff_jitter():
     p = resolve_gemini_retry_policy()
-    assert p.max_attempts == 5
+    assert p.max_attempts == 2
     assert p.initial_backoff_seconds == 5.0
     assert p.backoff_multiplier == 2.0
     assert p.max_base_backoff_seconds == 40.0
@@ -145,13 +145,13 @@ def test_02_503_recovery_exhaustion_and_exponential_backoff():
             return httpx.Response(503, json={"error": {"message": "Service unavailable"}})
         return _ok_response()
 
-    prov = _make_provider(h_recover, clock=clk)
+    prov = _make_provider(h_recover, clock=clk, policy=GeminiRetryPolicy(max_attempts=5))
     resp = prov.generate(_make_req())
     assert calls["n"] == 3
     assert clk.sleeps == [5.0, 10.0]
     assert resp.content
 
-    # 2. Repeated 503 exhausts retry limit (5 attempts) and activates cooldown
+    # 2. Repeated 503 exhausts retry limit (explicit 5 attempts) and activates cooldown
     clk2 = _FakeClock()
     cd2 = GeminiCooldownRegistry(monotonic_fn=clk2.monotonic)
     calls2 = {"n": 0}
@@ -160,7 +160,7 @@ def test_02_503_recovery_exhaustion_and_exponential_backoff():
         calls2["n"] += 1
         return httpx.Response(503, json={"error": {"message": "Overloaded"}})
 
-    prov2 = _make_provider(h_all_503, clock=clk2, cooldown=cd2)
+    prov2 = _make_provider(h_all_503, clock=clk2, cooldown=cd2, policy=GeminiRetryPolicy(max_attempts=5))
     with pytest.raises(LLMProviderUnavailableError) as exc_info:
         prov2.generate(_make_req())
     assert calls2["n"] == 5
@@ -245,7 +245,7 @@ def test_04_transport_errors_auth_invalid_output_and_non_gemini():
             raise httpx.ConnectError("connection refused")
         return _ok_response()
 
-    prov = _make_provider(h_conn, clock=clk)
+    prov = _make_provider(h_conn, clock=clk, policy=GeminiRetryPolicy(max_attempts=5))
     prov.generate(_make_req())
     assert c_calls["n"] == 3
     assert clk.sleeps == [5.0, 10.0]
