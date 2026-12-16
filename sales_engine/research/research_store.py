@@ -824,6 +824,132 @@ class ResearchSnapshotStore:
         logger.info(f"Persisted research snapshot {sid} for candidate {candidate_id} ({pages_succeeded}/{pages_attempted} pages)")
         return snapshot
 
+    def get_authoritative_active_snapshot(
+        self,
+        candidate_id: str,
+        *,
+        authorized_domain: Optional[str] = None,
+        domain_migration_store: Optional[Any] = None,
+        registered_domain: Optional[str] = None,
+        load_raw_html: bool = False,
+    ) -> Optional[ResearchSnapshot]:
+        """
+        Resolve the single authoritative active ResearchSnapshot for `candidate_id`.
+
+        Contract (STAB-05B-R):
+        - Never blindly activates a snapshot solely by newest timestamp.
+        - Validates candidate identity, domain compatibility, non-empty usable evidence
+          (pages_succeeded > 0), and checksum integrity.
+        - Prefers the valid cumulative snapshot recorded by the latest completed/partial
+          continuation run over stale parent snapshots, and refuses to replace a valid
+          snapshot with a failed/0-page snapshot.
+        - Strictly read-only (zero mutations).
+        """
+        from sales_engine.research.domain_migration import is_same_registrable_domain, strip_www_prefix
+
+        if not self.db_path.exists():
+            return None
+
+        target_norm = strip_www_prefix(authorized_domain) if authorized_domain else None
+
+        def _is_domain_ok(row_dom_raw: Optional[str]) -> bool:
+            if domain_migration_store is not None:
+                try:
+                    return bool(
+                        domain_migration_store.is_snapshot_domain_compatible(
+                            candidate_id, row_dom_raw, registered_domain
+                        )
+                    )
+                except Exception:
+                    pass
+            if not target_norm:
+                return True
+            row_dom = strip_www_prefix(row_dom_raw or "")
+            return bool(row_dom and (row_dom == target_norm or is_same_registrable_domain(row_dom, target_norm)))
+
+        def _is_snapshot_row_valid(conn: sqlite3.Connection, row: sqlite3.Row) -> bool:
+            if row["candidate_id"] != candidate_id:
+                return False
+            if not _is_domain_ok(row["canonical_domain"]):
+                return False
+            if int(row["pages_succeeded"] or 0) <= 0:
+                return False
+            if not (row["content_checksum"] or "").strip():
+                return False
+            actual_cnt = conn.execute(
+                "SELECT COUNT(*) FROM page_evidences WHERE snapshot_id = ?;",
+                (row["snapshot_id"],),
+            ).fetchone()[0]
+            if actual_cnt <= 0:
+                return False
+            return True
+
+        with self._get_connection() as conn:
+            # 1. Check cumulative continuation lineage if table exists
+            has_runs = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='crawl_continuation_runs';"
+            ).fetchone()
+            lineage_children: Dict[str, str] = {}
+            preferred_ids: List[str] = []
+            if has_runs:
+                run_rows = conn.execute(
+                    """
+                    SELECT parent_snapshot_id, result_snapshot_id, status, usable_content_count, completed_at
+                    FROM crawl_continuation_runs
+                    WHERE candidate_id = ? AND result_snapshot_id IS NOT NULL AND result_snapshot_id != ''
+                    ORDER BY COALESCE(completed_at, updated_at, started_at) DESC, rowid DESC;
+                    """,
+                    (candidate_id,),
+                ).fetchall()
+                for rr in run_rows:
+                    rsid = rr["result_snapshot_id"]
+                    psid = rr["parent_snapshot_id"]
+                    if psid and rsid and psid != rsid and psid not in lineage_children:
+                        lineage_children[psid] = rsid
+                    if rsid and rsid not in preferred_ids and (rr["status"] or "").upper() in (
+                        "COMPLETED",
+                        "PARTIAL",
+                        "FRONTIER_EXHAUSTED",
+                        "NO_ELIGIBLE_PENDING",
+                    ):
+                        preferred_ids.append(rsid)
+
+            all_rows = conn.execute(
+                """
+                SELECT * FROM research_snapshots
+                WHERE candidate_id = ?
+                ORDER BY created_at DESC, rowid DESC;
+                """,
+                (candidate_id,),
+            ).fetchall()
+            if not all_rows:
+                return None
+
+            row_by_id = {r["snapshot_id"]: r for r in all_rows}
+
+            # Prefer the latest valid continuation result snapshot (following cumulative lineage)
+            for pid in preferred_ids:
+                cand_row = row_by_id.get(pid)
+                if cand_row is not None and _is_snapshot_row_valid(conn, cand_row):
+                    return self._build_snapshot_from_row(conn, cand_row, load_raw_html=load_raw_html)
+
+            # Next, prefer the most recent valid snapshot that is not superseded by a valid child in lineage
+            valid_rows = [r for r in all_rows if _is_snapshot_row_valid(conn, r)]
+            if valid_rows:
+                valid_ids = {r["snapshot_id"] for r in valid_rows}
+                for vr in valid_rows:
+                    child_id = lineage_children.get(vr["snapshot_id"])
+                    if child_id and child_id in valid_ids:
+                        continue
+                    return self._build_snapshot_from_row(conn, vr, load_raw_html=load_raw_html)
+                return self._build_snapshot_from_row(conn, valid_rows[0], load_raw_html=load_raw_html)
+
+            # Fallback: return most recent domain-compatible snapshot (e.g. 0-page crawl failure for diagnostics)
+            for r in all_rows:
+                if _is_domain_ok(r["canonical_domain"]):
+                    return self._build_snapshot_from_row(conn, r, load_raw_html=load_raw_html)
+            return None
+
     def get_latest_snapshot(self, candidate_id: str, load_raw_html: bool = False) -> Optional[ResearchSnapshot]:
         """Retrieve the most recent snapshot for a candidate."""
         with self._get_connection() as conn:
@@ -2327,8 +2453,22 @@ class ResearchSnapshotStore:
         return reclaimed
 
     # ------------------------------------------------------------------
-    # PHASE-02C-02: Versioned Operator Page Selection Persistence
+    # PHASE-02C-02 / STAB-05B-R: Versioned Operator Page Selection Persistence
     # ------------------------------------------------------------------
+
+    def _ensure_page_selection_columns(self, conn: sqlite3.Connection) -> None:
+        """Idempotent additive migration for stable selection revision & continuation review metadata."""
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(research_page_selections);").fetchall()}
+        add_cols = (
+            ("selection_revision", "INTEGER DEFAULT 1"),
+            ("selected_page_identities_json", "TEXT"),
+            ("needs_review", "INTEGER DEFAULT 0"),
+            ("review_reasons_json", "TEXT"),
+            ("remapped_from_snapshot_id", "TEXT"),
+        )
+        for cname, ctype in add_cols:
+            if cname not in cols:
+                conn.execute(f"ALTER TABLE research_page_selections ADD COLUMN {cname} {ctype};")
 
     def save_page_selection(
         self,
@@ -2344,12 +2484,26 @@ class ResearchSnapshotStore:
         selection_plan_fingerprint: str,
         knowledge_provenance: Optional[Dict[str, Any]],
         operator_id: str,
+        selected_page_identities: Optional[List[Dict[str, Any]]] = None,
+        needs_review: bool = False,
+        review_reasons: Optional[List[str]] = None,
+        remapped_from_snapshot_id: Optional[str] = None,
     ) -> str:
         """Atomically persist a versioned operator page selection (never mutates on GET)."""
         selection_id = f"psel_{uuid.uuid4().hex[:14]}"
         now_iso = datetime.now(timezone.utc).isoformat()
         with self._get_connection() as conn:
             conn.execute("BEGIN IMMEDIATE;")
+            self._ensure_page_selection_columns(conn)
+            rev_row = conn.execute(
+                """
+                SELECT COALESCE(MAX(selection_revision), 0) AS max_rev
+                FROM research_page_selections
+                WHERE candidate_id = ? AND snapshot_id = ?;
+                """,
+                (candidate_id, snapshot_id),
+            ).fetchone()
+            next_rev = int((rev_row["max_rev"] if rev_row else 0) or 0) + 1
             conn.execute(
                 """
                 UPDATE research_page_selections
@@ -2365,8 +2519,10 @@ class ResearchSnapshotStore:
                     selection_mode, selected_evidence_ids_json, excluded_evidence_ids_json,
                     content_fingerprints_json, selection_policy_version,
                     selection_plan_fingerprint, knowledge_provenance_json,
-                    operator_id, is_active, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?);
+                    operator_id, is_active, created_at,
+                    selection_revision, selected_page_identities_json,
+                    needs_review, review_reasons_json, remapped_from_snapshot_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     selection_id,
@@ -2382,6 +2538,11 @@ class ResearchSnapshotStore:
                     json.dumps(knowledge_provenance, ensure_ascii=False) if knowledge_provenance is not None else None,
                     operator_id,
                     now_iso,
+                    next_rev,
+                    json.dumps(list(selected_page_identities or []), ensure_ascii=False),
+                    1 if needs_review else 0,
+                    json.dumps(list(review_reasons or []), ensure_ascii=False),
+                    remapped_from_snapshot_id,
                 ),
             )
             conn.commit()
@@ -2395,6 +2556,8 @@ class ResearchSnapshotStore:
         expected_snapshot_checksum: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """Read-only lookup of the active saved operator selection for (candidate_id, snapshot_id)."""
+        if not self.db_path.exists():
+            return None
         with self._get_connection() as conn:
             tbl = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='research_page_selections';"
@@ -2405,7 +2568,7 @@ class ResearchSnapshotStore:
                 """
                 SELECT * FROM research_page_selections
                 WHERE candidate_id = ? AND snapshot_id = ? AND is_active = 1
-                ORDER BY created_at DESC
+                ORDER BY created_at DESC, rowid DESC
                 LIMIT 1;
                 """,
                 (candidate_id, snapshot_id),
@@ -2417,9 +2580,158 @@ class ResearchSnapshotStore:
         d["excluded_evidence_ids"] = json.loads(d.get("excluded_evidence_ids_json") or "[]")
         d["content_fingerprints"] = json.loads(d.get("content_fingerprints_json") or "{}")
         d["knowledge_provenance"] = json.loads(d["knowledge_provenance_json"]) if d.get("knowledge_provenance_json") else None
+        d["selection_revision"] = int(d.get("selection_revision") or 1)
+        d["selected_page_identities"] = json.loads(d.get("selected_page_identities_json") or "[]") if d.get("selected_page_identities_json") else []
+        d["needs_review"] = bool(d.get("needs_review"))
+        d["review_reasons"] = json.loads(d.get("review_reasons_json") or "[]") if d.get("review_reasons_json") else []
+        d["remapped_from_snapshot_id"] = d.get("remapped_from_snapshot_id")
         is_stale = bool(expected_snapshot_checksum and d.get("snapshot_checksum") != expected_snapshot_checksum)
         d["is_stale"] = is_stale
         return d
+
+    def remap_page_selection_for_continuation(
+        self,
+        *,
+        candidate_id: str,
+        old_snapshot: ResearchSnapshot,
+        new_snapshot: ResearchSnapshot,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Preserve an operator's saved MANUAL_OVERRIDE selection across a cumulative
+        Continue Crawl snapshot transition using stable evidence identity (normalized URL
+        + content hash), rather than temporary EV_01 list positions.
+
+        - Preserves all valid selected pages present in `new_snapshot`.
+        - Never silently replaces manual selection with automatic recommendations.
+        - Flags `needs_review=True` if any previously selected evidence was removed
+          or its content hash materially changed in `new_snapshot`.
+        """
+        from sales_engine.research.intelligent_page_selector import (
+            SelectionOverrideContract,
+            run_intelligent_page_selection,
+        )
+
+        old_sel = self.get_active_page_selection(
+            candidate_id,
+            old_snapshot.snapshot_id,
+            expected_snapshot_checksum=old_snapshot.content_checksum,
+        )
+        if not old_sel or old_sel.get("selection_mode") != "MANUAL_OVERRIDE":
+            return None
+
+        def _norm_url_key(u: Optional[str]) -> str:
+            raw = (u or "").strip().lower()
+            if not raw:
+                return ""
+            if raw.endswith("/") and raw.count("/") > 2:
+                raw = raw.rstrip("/")
+            return raw
+
+        old_pages_by_ev = {p.evidence_id: p for p in (old_snapshot.pages or [])}
+        old_identities_by_ev: Dict[str, Dict[str, Any]] = {}
+        for ident in (old_sel.get("selected_page_identities") or []):
+            if isinstance(ident, dict) and ident.get("evidence_id"):
+                old_identities_by_ev[str(ident["evidence_id"])] = ident
+
+        new_by_url_hash: Dict[Tuple[str, str], PageEvidence] = {}
+        new_by_url: Dict[str, PageEvidence] = {}
+        new_by_hash: Dict[str, PageEvidence] = {}
+        for np in (new_snapshot.pages or []):
+            n_url = _norm_url_key(np.resolved_url or np.requested_url)
+            n_hash = (np.body_content_sha256 or np.content_sha256 or "").strip()
+            if n_url and n_hash:
+                new_by_url_hash.setdefault((n_url, n_hash), np)
+            if n_url:
+                new_by_url.setdefault(n_url, np)
+            if n_hash:
+                new_by_hash.setdefault(n_hash, np)
+
+        remapped_ids: List[str] = []
+        remapped_identities: List[Dict[str, Any]] = []
+        review_reasons: List[str] = []
+        old_fps = old_sel.get("content_fingerprints") or {}
+
+        for old_ev_id in (old_sel.get("selected_evidence_ids") or []):
+            ident = old_identities_by_ev.get(old_ev_id) or {}
+            old_p = old_pages_by_ev.get(old_ev_id)
+            orig_url = _norm_url_key(
+                ident.get("resolved_url")
+                or ident.get("normalized_url")
+                or (old_p.resolved_url if old_p else None)
+                or (old_p.requested_url if old_p else None)
+            )
+            orig_hash = (
+                ident.get("body_content_sha256")
+                or ident.get("content_sha256")
+                or old_fps.get(old_ev_id)
+                or (old_p.body_content_sha256 if old_p else None)
+                or (old_p.content_sha256 if old_p else None)
+                or ""
+            ).strip()
+
+            matched: Optional[PageEvidence] = None
+            if orig_url and orig_hash and (orig_url, orig_hash) in new_by_url_hash:
+                matched = new_by_url_hash[(orig_url, orig_hash)]
+            elif orig_url and orig_url in new_by_url:
+                matched = new_by_url[orig_url]
+                new_h = (matched.body_content_sha256 or matched.content_sha256 or "").strip()
+                if orig_hash and new_h and new_h != orig_hash:
+                    review_reasons.append(
+                        f"Selected page '{matched.resolved_url}' content changed during continuation (review required)."
+                    )
+            elif orig_hash and orig_hash in new_by_hash:
+                matched = new_by_hash[orig_hash]
+                review_reasons.append(
+                    f"Selected evidence '{old_ev_id}' matched by content hash at new URL '{matched.resolved_url}' (review required)."
+                )
+            else:
+                review_reasons.append(
+                    f"Previously selected page '{orig_url or old_ev_id}' is no longer present in cumulative snapshot '{new_snapshot.snapshot_id}'."
+                )
+
+            if matched is not None and matched.evidence_id not in remapped_ids:
+                remapped_ids.append(matched.evidence_id)
+                remapped_identities.append({
+                    "evidence_id": matched.evidence_id,
+                    "normalized_url": _norm_url_key(matched.resolved_url or matched.requested_url),
+                    "resolved_url": matched.resolved_url or matched.requested_url,
+                    "content_sha256": matched.content_sha256,
+                    "body_content_sha256": matched.body_content_sha256 or matched.content_sha256,
+                    "title": matched.title or "",
+                })
+
+        ov = SelectionOverrideContract(
+            selected_evidence_ids=remapped_ids,
+            selection_mode="MANUAL_OVERRIDE",
+            override_actor=old_sel.get("operator_id") or "operator",
+        )
+        _, _, meta = run_intelligent_page_selection(new_snapshot, overrides=ov)
+        excluded_ids = [p.evidence_id for p in (new_snapshot.pages or []) if p.evidence_id not in set(remapped_ids)]
+        needs_rev = bool(review_reasons) or bool(old_sel.get("needs_review"))
+        sel_id = self.save_page_selection(
+            candidate_id=candidate_id,
+            snapshot_id=new_snapshot.snapshot_id,
+            snapshot_checksum=new_snapshot.content_checksum,
+            selection_mode="MANUAL_OVERRIDE",
+            selected_evidence_ids=remapped_ids,
+            excluded_evidence_ids=excluded_ids,
+            content_fingerprints=meta.get("content_fingerprints") or {},
+            selection_policy_version=meta.get("selection_policy_version") or "2.3.0",
+            selection_plan_fingerprint=meta.get("selection_plan_fingerprint") or "",
+            knowledge_provenance=meta.get("knowledge_provenance"),
+            operator_id=old_sel.get("operator_id") or "operator",
+            selected_page_identities=remapped_identities,
+            needs_review=needs_rev,
+            review_reasons=review_reasons,
+            remapped_from_snapshot_id=old_snapshot.snapshot_id,
+        )
+        return {
+            "selection_id": sel_id,
+            "selected_evidence_ids": remapped_ids,
+            "needs_review": needs_rev,
+            "review_reasons": review_reasons,
+            "remapped_from_snapshot_id": old_snapshot.snapshot_id,
+        }
 
     def list_page_selections(self, candidate_id: str, snapshot_id: str) -> List[Dict[str, Any]]:
         """Return historical saved selections for reversibility & audit."""

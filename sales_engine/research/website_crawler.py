@@ -242,44 +242,109 @@ class CrawlSummary:
     recovery_succeeded_count: int = 0
     rendering_availability: Optional[Dict[str, Any]] = None
     knowledge_provenance: Optional[Dict[str, Any]] = None
+    rejected_urls_count: int = 0
+    rejected_urls_reasons: Dict[str, str] = field(default_factory=dict)
 
 
-def normalize_url(url: str, base_domain: str) -> Optional[str]:
+_TEMPLATE_EXPR_RE = re.compile(
+    r"(?:\{\{|\}\}|\{%|%\}|\$\{[^}]*\}|<%|%>|%7b%7b|%7d%7d|%24%7b|\[%|\[\s*ng-|v-bind:)",
+    re.IGNORECASE,
+)
+_NON_NAVIGABLE_SCHEMES = (
+    "javascript:",
+    "mailto:",
+    "tel:",
+    "data:",
+    "blob:",
+    "about:",
+    "sms:",
+    "fax:",
+    "callto:",
+    "urn:",
+    "file:",
+    "vbscript:",
+)
+_CONTROL_OR_UNENCODED_SPACE_RE = re.compile(r"[\x00-\x20\x7f<>\"`\\^{}|]")
+
+
+def validate_and_normalize_crawl_url(
+    url: str,
+    base_domain: str,
+    *,
+    raw_href: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[str]]:
     """
-    Normalizes a candidate URL:
-    - Strips fragment (#...) and trailing whitespace.
-    - Strips tracking/session query parameters (utm_*, ref, etc.).
-    - Ensures scheme is http or https.
-    - Disallows non-web extensions (images, documents, archives).
-    - Ensures exact same-site domain or subdomain match.
+    Validate and normalize a candidate crawl URL before it enters the crawl queue.
+    Returns (normalized_url, None) on success, or (None, rejection_reason) on rejection.
+
+    Rejects:
+    - Empty, fragment-only (#...), or non-navigable URI schemes (javascript:, mailto:, tel:, data:, etc.)
+    - Unresolved template expressions ({{ n.href }}, {% ... %}, ${...}, <%...%>, %7B%7B)
+    - Control characters, raw whitespace, or illegal template/angle-bracket chars in URL
+    - Malformed URLs or non-authorized domains
+    - Disallowed binary/asset extensions and trap paths
     """
+    raw_check = (raw_href if raw_href is not None else url) or ""
+    raw_stripped = raw_check.strip()
+    if not raw_stripped:
+        return None, "empty_url"
+    if raw_stripped.startswith("#"):
+        return None, "fragment_only_link"
+    raw_low = raw_stripped.lower()
+    if any(raw_low.startswith(sc) for sc in _NON_NAVIGABLE_SCHEMES):
+        return None, "non_navigable_scheme"
+    if _TEMPLATE_EXPR_RE.search(raw_stripped):
+        return None, "unresolved_template_expression"
+
     if not url or not url.strip():
-        return None
-
+        return None, "empty_url"
     cleaned = url.strip()
+    if _TEMPLATE_EXPR_RE.search(cleaned):
+        return None, "unresolved_template_expression"
+    if any(cleaned.lower().startswith(sc) for sc in _NON_NAVIGABLE_SCHEMES):
+        return None, "non_navigable_scheme"
+
     if cleaned.startswith("//"):
         cleaned = "https:" + cleaned
     elif not cleaned.startswith("http://") and not cleaned.startswith("https://"):
-        return None
+        return None, "invalid_scheme"
 
-    parsed = urllib.parse.urlsplit(cleaned)
+    # Reject raw control chars, spaces, curly braces, angle brackets, backticks anywhere in URL
+    if _CONTROL_OR_UNENCODED_SPACE_RE.search(cleaned):
+        return None, "malformed_url_illegal_characters"
+
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+    except Exception:
+        return None, "malformed_url_parse_error"
+
     if parsed.scheme.lower() not in ("http", "https"):
-        return None
+        return None, "invalid_scheme"
+    if parsed.username or parsed.password:
+        return None, "embedded_credentials_disallowed"
 
     host = (parsed.hostname or "").lower()
+    if not host or "." not in host:
+        return None, "malformed_hostname"
     clean_base = strip_www_prefix(base_domain) or canonicalize_domain(base_domain)
     # Safe registrable-domain + authorized host boundary check (no naive suffix matching)
     if not is_authorized_crawl_host(host, clean_base):
-        return None
+        return None, "out_of_scope_domain"
 
     path = parsed.path or "/"
+    decoded_path = urllib.parse.unquote(path)
+    if _TEMPLATE_EXPR_RE.search(decoded_path) or _TEMPLATE_EXPR_RE.search(urllib.parse.unquote(parsed.query or "")):
+        return None, "unresolved_template_expression"
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in decoded_path):
+        return None, "control_characters_in_path"
+
     lower_path = path.lower()
     if any(lower_path.endswith(ext) for ext in DISALLOWED_EXTENSIONS):
-        return None
+        return None, "disallowed_file_extension"
 
     # Filter out common infinite traps or asset paths
     if any(p in lower_path for p in ("/wp-json/", "/xmlrpc.php", "/cdn-cgi/", "/feed/", "/rss/")):
-        return None
+        return None, "crawler_trap_path"
 
     # Strip query parameters that are tracking or session tokens
     query_parts = []
@@ -294,6 +359,20 @@ def normalize_url(url: str, base_domain: str) -> Optional[str]:
 
     new_query = "&".join(query_parts)
     rebuilt = urllib.parse.urlunsplit((parsed.scheme.lower(), host, path, new_query, ""))
+    return rebuilt, None
+
+
+def normalize_url(url: str, base_domain: str) -> Optional[str]:
+    """
+    Normalizes a candidate URL:
+    - Rejects unresolved template expressions, JS placeholders, fragment-only, and malformed URLs.
+    - Strips fragment (#...) and trailing whitespace.
+    - Strips tracking/session query parameters (utm_*, ref, etc.).
+    - Ensures scheme is http or https.
+    - Disallows non-web extensions (images, documents, archives).
+    - Ensures exact same-site domain or subdomain match.
+    """
+    rebuilt, _ = validate_and_normalize_crawl_url(url, base_domain)
     return rebuilt
 
 
@@ -881,6 +960,7 @@ class WebsiteCrawlerV2:
         total_bytes = 0
         attempted_this_run: Set[str] = set()
         observed_migration_proposal: Optional[Dict[str, Any]] = None
+        rejected_urls_reasons: Dict[str, str] = {}
         recovery_attempted_count = 0
         recovery_succeeded_count = 0
         rendering_avail = get_local_browser_rendering_availability(self.rendering_policy).to_dict()
@@ -1060,7 +1140,13 @@ class WebsiteCrawlerV2:
                             break
                         raw_href = lk.get("href", "")
                         abs_url = urllib.parse.urljoin(cur_url, raw_href)
-                        norm_l = normalize_url(abs_url, clean_domain)
+                        norm_l, rej_reason = validate_and_normalize_crawl_url(
+                            abs_url, clean_domain, raw_href=raw_href
+                        )
+                        if rej_reason:
+                            if rej_reason not in ("out_of_scope_domain", "disallowed_file_extension", "empty_url"):
+                                rejected_urls_reasons[str(raw_href or abs_url)[:200]] = rej_reason
+                            continue
                         if norm_l and norm_l not in frontier_by_url:
                             l_ptype = classify_page_type(norm_l, lk.get("text"))
                             fe_new = CrawlFrontierEntry(
@@ -1082,6 +1168,8 @@ class WebsiteCrawlerV2:
 
                 if has_durable_frontier:
                     self.snapshot_store.upsert_frontier_entries([entry], allow_state_overwrite=True)
+                    if newly_discovered:
+                        self.snapshot_store.upsert_frontier_entries(newly_discovered, allow_state_overwrite=False)
 
                 # Capture valid public cross-domain redirect as a PROPOSED migration (zero auto-fetch!)
                 obs_redir = getattr(fetch_res, "observed_cross_domain_redirect", None)
@@ -1104,8 +1192,6 @@ class WebsiteCrawlerV2:
                             "http_status": obs_redir.get("http_status"),
                             "status": "PROPOSED",
                         }
-                    if newly_discovered:
-                        self.snapshot_store.upsert_frontier_entries(newly_discovered, allow_state_overwrite=False)
             else:
                 pages_failed += 1
                 err_cls, f_st, retry_el, next_retry = classify_retrieval_failure(
@@ -1221,6 +1307,16 @@ class WebsiteCrawlerV2:
             )
             snapshot_id = snapshot.snapshot_id
             combined_checksum = snapshot.content_checksum
+            # STAB-05B-R: Preserve operator's saved MANUAL_OVERRIDE selection across cumulative continuation
+            if resume_snapshot_id and prior_snap is not None and hasattr(self.snapshot_store, "remap_page_selection_for_continuation"):
+                try:
+                    self.snapshot_store.remap_page_selection_for_continuation(
+                        candidate_id=candidate_id,
+                        old_snapshot=prior_snap,
+                        new_snapshot=snapshot,
+                    )
+                except Exception as remap_exc:
+                    logger.warning(f"Failed to remap manual selection across continuation {resume_snapshot_id} -> {snapshot_id}: {remap_exc}")
 
         if run_id and has_durable_frontier:
             self.snapshot_store.finish_crawl_run(
@@ -1267,6 +1363,8 @@ class WebsiteCrawlerV2:
             recovery_succeeded_count=recovery_succeeded_count,
             rendering_availability=rendering_avail,
             knowledge_provenance=self._last_knowledge_provenance,
+            rejected_urls_count=len(rejected_urls_reasons),
+            rejected_urls_reasons=dict(rejected_urls_reasons),
         )
 
     def _fetch_robots_txt(self, domain: str) -> Tuple[Optional[urllib.robotparser.RobotFileParser], str]:
