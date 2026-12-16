@@ -1094,17 +1094,18 @@
     
     <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1.25rem; border-bottom: 1px solid var(--border-color); padding-bottom: 0.75rem;">
       <h3 style="margin: 0; font-size: 1.15rem; font-weight: 700; color: var(--text-primary);">
-        ⚙️ Mailbox Sync &amp; Windows Scheduler Status
+        ⚙️ Mailbox Synchronization Policy &amp; Checkpoints
       </h3>
       <button onclick="toggleSyncStatusModal()" style="border: none; background: none; font-size: 1.25rem; cursor: pointer; color: var(--text-muted);">✕</button>
     </div>
 
-    <!-- Windows Task Scheduler Parameters -->
+    <!-- PRE-02: Manual-Only Mailbox Synchronization Policy -->
     <div style="margin-bottom: 1.25rem; background: var(--bg-secondary); padding: 0.875rem 1rem; border-radius: var(--radius-md); font-size: 0.8125rem; border: 1px solid var(--border-color);">
-      <div style="font-weight: 700; color: var(--text-primary); margin-bottom: 0.35rem;">Daily Windows Scheduled Task (IMAP-AUTO-SYNC-01A)</div>
-      <div style="color: var(--text-secondary); margin-bottom: 0.2rem;">Task Name: <code>pyBIM_SalesAI_MailboxSync</code></div>
-      <div style="color: var(--text-secondary); margin-bottom: 0.2rem;">Permitted Operating Windows: <strong>12:15</strong> and <strong>18:00</strong> Europe/Rome</div>
-      <div style="color: var(--text-secondary); margin-bottom: 0.2rem;">Next Scheduled Run: <strong>{{ scheduler_info.next_scheduled_window or '12:15 Europe/Rome' }}</strong></div>
+      <div style="font-weight: 700; color: var(--text-primary); margin-bottom: 0.35rem;">Mailbox Synchronization Policy (Manual Execution Only)</div>
+      <div style="color: var(--text-secondary); margin-bottom: 0.2rem;">Mailbox Synchronization: <strong>{{ scheduler_info.sync_policy or 'MANUAL ONLY' }}</strong></div>
+      <div style="color: var(--text-secondary); margin-bottom: 0.2rem;">Automatic Synchronization: <strong>{{ scheduler_info.automatic_sync or 'DISABLED' }}</strong></div>
+      <div style="color: var(--text-secondary); margin-bottom: 0.2rem;">Windows Scheduled Task: <strong>{{ scheduler_info.windows_task_status or 'RETIRED' }}</strong> (<code>pyBIM_SalesAI_MailboxSync</code> &amp; <code>SalesAI-DailyBackup</code> permanently unregistered)</div>
+      <div style="color: var(--text-secondary); margin-bottom: 0.2rem;">Next Automatic Run: <strong>{{ scheduler_info.next_automatic_run or 'NONE' }}</strong></div>
       <div style="color: var(--text-secondary);">Concurrency Lock Status: <code>{{ scheduler_info.lock_status }}</code></div>
     </div>
 
@@ -1150,7 +1151,7 @@
     </div>
 
     <div style="background: rgba(37, 99, 235, 0.15); border: 1px solid rgba(56, 189, 248, 0.3); padding: 0.875rem; border-radius: var(--radius-md); font-size: 0.78rem; color: #bfdbfe; margin-bottom: 1.25rem; line-height: 1.45;">
-      🛡️ <strong>Sync Now Security Guard:</strong> Unattended synchronization is triggered by Windows Task Scheduler (12:15 &amp; 18:00 Europe/Rome). Manual "Sync Now" can be executed by authenticated operators using the primary toolbar button, which respects process file locks and strictly syncs primary sales accounts.
+      🛡️ <strong>Manual Sync Security Guard:</strong> Automatic background synchronization is disabled and Windows Scheduled Tasks are permanently retired. Manual "Sync Now" can be executed only by authenticated operators using the primary toolbar button, which respects process file locks, CSRF protection, and strictly syncs primary sales accounts.
     </div>
 
     <div style="text-align: right;">

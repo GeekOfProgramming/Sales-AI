@@ -1084,6 +1084,27 @@ class MailboxRepository:
                 return None
             return self._row_to_crm_link(row)
 
+    def get_crm_links_for_messages(
+        self,
+        message_ids: Sequence[str],
+    ) -> Dict[str, MessageCrmLinkRecord]:
+        """PRE-03: Batch-fetch CRM links for a page of messages in one indexed query (eliminates N+1)."""
+        clean_ids = [str(mid) for mid in message_ids if mid]
+        if not clean_ids:
+            return {}
+        placeholders = ",".join("?" for _ in clean_ids)
+        result: Dict[str, MessageCrmLinkRecord] = {}
+        with self.get_connection() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM message_crm_links WHERE message_id IN ({placeholders});",
+                clean_ids,
+            ).fetchall()
+            for row in rows:
+                mid = row["message_id"]
+                if mid not in result:
+                    result[mid] = self._row_to_crm_link(row)
+        return result
+
     def get_thread_for_message(self, message: MailboxMessageRecord) -> List[MailboxMessageRecord]:
         """
         Retrieve related messages in the same thread using RFC Message-ID, In-Reply-To,

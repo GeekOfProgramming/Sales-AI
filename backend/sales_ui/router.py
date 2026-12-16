@@ -6852,7 +6852,12 @@ async def candidate_research_view(
         )
         if latest_snapshot and has_snap_db:
             active_plan = snap_store.get_active_research_plan(candidate_id, latest_snapshot.snapshot_id)
-            analyzed_ids = list(dict.fromkeys((active_plan or {}).get("analyzed_evidence_ids") or []))
+            verified_progress = snap_store.resolve_verified_analyzed_evidence(
+                candidate_id,
+                latest_snapshot.snapshot_id,
+                snapshot_pages=latest_snapshot.pages,
+            )
+            analyzed_ids = list(verified_progress.get("verified_evidence_ids") or [])
             selected_ids_ro = list(dict.fromkeys((sel_meta_ro or {}).get("selected_evidence_ids") or []))
             supplementary_plan = recommend_supplementary_pages(
                 latest_snapshot,
@@ -6870,6 +6875,9 @@ async def candidate_research_view(
                 "selected_pages_count": len(selected_ids_ro),
                 "analyzed_pages_count": len(analyzed_ids),
                 "remaining_plan_cap": max(0, INCREMENTAL_MAX_TOTAL_PAGES - len(analyzed_ids)),
+                "verification_status": verified_progress.get("verification_status"),
+                "unverified_completed_chunks_count": verified_progress.get("completed_chunks_missing_provenance", 0),
+                "has_stale_legacy_plan_ids": bool(verified_progress.get("has_stale_legacy_plan_ids")),
             }
     except Exception:
         incremental_plan_view = None
@@ -13399,10 +13407,11 @@ async def mail_operations_view(
         offset=offset,
     )
 
-    # Attach CRM matching proposals for message list
+    # Attach CRM matching proposals for message list (PRE-03: single batched indexed query)
+    crm_links_map = repo.get_crm_links_for_messages([m.message_id for m in raw_messages])
     messages_with_links = []
     for m in raw_messages:
-        crm_link = repo.get_crm_link_for_message(m.message_id)
+        crm_link = crm_links_map.get(m.message_id)
         # Convert MailboxMessageRecord to viewable dict or proxy
         to_addrs = m.to_addresses or []
         first_to = to_addrs[0] if to_addrs else ""
@@ -13491,12 +13500,21 @@ async def mail_operations_view(
             "folders": folders_map,
         }
 
-    # Scheduler info
-    sched_runner = ScheduledSyncRunner(mailbox_repo=repo)
-    sched_status = sched_runner.get_scheduler_status()
+    # PRE-02 / PRE-03: Manual-only mailbox synchronization policy (retired Windows Scheduled Tasks)
+    # Lightweight concurrency lock check only; avoids obsolete scheduler window calculations.
+    lock_is_active = False
+    try:
+        sched_runner = ScheduledSyncRunner(mailbox_repo=repo)
+        if hasattr(sched_runner, "lock_file") and sched_runner.lock_file is not None:
+            lock_is_active = Path(sched_runner.lock_file).exists()
+    except Exception:
+        lock_is_active = False
     scheduler_info = {
-        "next_scheduled_window": sched_status.get("schedule", {}).get("next_window_local"),
-        "lock_status": "LOCKED" if sched_status.get("concurrency_lock", {}).get("is_locked") else "IDLE",
+        "sync_policy": "MANUAL ONLY",
+        "automatic_sync": "DISABLED",
+        "windows_task_status": "RETIRED",
+        "next_automatic_run": "NONE",
+        "lock_status": "LOCKED" if lock_is_active else "IDLE",
     }
 
     return render_console_template(
