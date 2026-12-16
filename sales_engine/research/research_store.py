@@ -558,6 +558,8 @@ class ResearchSnapshotStore:
                 CREATE INDEX IF NOT EXISTS idx_page_selections_cand_snap
                     ON research_page_selections (candidate_id, snapshot_id, is_active, created_at DESC);
             """)
+            # PRE-04: Eagerly apply idempotent additive page-selection columns during startup init
+            self._ensure_page_selection_columns(conn)
             conn.commit()
 
             # Execute transactional migration for analysis_chunk_checkpoints schema & constraints
@@ -1604,6 +1606,164 @@ class ResearchSnapshotStore:
             except Exception:
                 d[short_k] = []
         return d
+
+    def resolve_verified_analyzed_evidence(
+        self,
+        candidate_id: str,
+        snapshot_id: str,
+        *,
+        snapshot_pages: Optional[Sequence[Any]] = None,
+    ) -> Dict[str, Any]:
+        """
+        PRE-01: Authoritative, strictly read-only completed-evidence resolver.
+        Derives verified analyzed evidence IDs from actual COMPLETED chunks and
+        successful analysis records scoped strictly to (candidate_id, snapshot_id),
+        never blindly trusting stale pre-dispatch research_plans.analyzed_evidence_ids.
+        """
+        result: Dict[str, Any] = {
+            "verified_evidence_ids": [],
+            "verified_count": 0,
+            "completed_chunks_count": 0,
+            "completed_chunks_missing_provenance": 0,
+            "successful_analyses_count": 0,
+            "max_recorded_analyzed_pages": 0,
+            "stale_legacy_ids_ignored": [],
+            "has_stale_legacy_plan_ids": False,
+            "verification_status": "VERIFIED_EMPTY",
+        }
+        if not self.db_path.exists():
+            return result
+
+        valid_snap_ev_ids: Optional[set] = None
+        if snapshot_pages is not None:
+            valid_snap_ev_ids = {
+                str(getattr(p, "evidence_id", "")).strip()
+                for p in snapshot_pages
+                if getattr(p, "evidence_id", None)
+            }
+
+        with self._get_connection() as conn:
+            tbls = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table';"
+                ).fetchall()
+            }
+
+            completed_ev_ids: List[str] = []
+            seen_ev: set = set()
+            completed_chunks_count = 0
+            completed_missing_prov = 0
+
+            if "analysis_chunk_checkpoints" in tbls:
+                chk_cols = {
+                    r[1]
+                    for r in conn.execute(
+                        "PRAGMA table_info(analysis_chunk_checkpoints);"
+                    ).fetchall()
+                }
+                has_ev_col = "evidence_ids_json" in chk_cols
+                sel_sql = (
+                    "SELECT chunk_record_id, status, evidence_ids_json FROM analysis_chunk_checkpoints "
+                    if has_ev_col
+                    else "SELECT chunk_record_id, status, NULL AS evidence_ids_json FROM analysis_chunk_checkpoints "
+                )
+                rows = conn.execute(
+                    sel_sql
+                    + "WHERE candidate_id = ? AND snapshot_id = ? AND UPPER(status) = 'COMPLETED' "
+                    + "ORDER BY chunk_index ASC, created_at ASC;",
+                    (candidate_id, snapshot_id),
+                ).fetchall()
+                completed_chunks_count = len(rows)
+                for row in rows:
+                    raw_ev = row["evidence_ids_json"]
+                    parsed_ev: List[str] = []
+                    if raw_ev:
+                        try:
+                            val = json.loads(raw_ev)
+                            if isinstance(val, list):
+                                parsed_ev = [str(x).strip() for x in val if str(x).strip()]
+                        except Exception:
+                            parsed_ev = []
+                    if not parsed_ev:
+                        completed_missing_prov += 1
+                    else:
+                        for ev_id in parsed_ev:
+                            if valid_snap_ev_ids is not None and ev_id not in valid_snap_ev_ids:
+                                continue
+                            if ev_id not in seen_ev:
+                                seen_ev.add(ev_id)
+                                completed_ev_ids.append(ev_id)
+
+            successful_analyses_count = 0
+            max_recorded_analyzed_pages = 0
+            if "company_analysis_records" in tbls:
+                an_row = conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt, COALESCE(MAX(analyzed_pages_count), 0) AS max_pages
+                    FROM company_analysis_records
+                    WHERE candidate_id = ? AND snapshot_id = ?
+                      AND UPPER(status) IN ('SUCCESS', 'COMPLETED', 'PARTIAL_SUCCESS');
+                    """,
+                    (candidate_id, snapshot_id),
+                ).fetchone()
+                if an_row:
+                    successful_analyses_count = int(an_row["cnt"] or 0)
+                    max_recorded_analyzed_pages = int(an_row["max_pages"] or 0)
+
+        active_plan = self.get_active_research_plan(candidate_id, snapshot_id)
+        legacy_plan_ids = [
+            str(x).strip()
+            for x in ((active_plan or {}).get("analyzed_evidence_ids") or [])
+            if str(x).strip()
+        ]
+        if valid_snap_ev_ids is not None:
+            legacy_plan_ids = [x for x in legacy_plan_ids if x in valid_snap_ev_ids]
+
+        result["completed_chunks_count"] = completed_chunks_count
+        result["completed_chunks_missing_provenance"] = completed_missing_prov
+        result["successful_analyses_count"] = successful_analyses_count
+        result["max_recorded_analyzed_pages"] = max_recorded_analyzed_pages
+
+        # Case 1: Zero completed chunks AND zero successful analyses -> strictly 0 analyzed!
+        if completed_chunks_count == 0 and successful_analyses_count == 0:
+            result["verified_evidence_ids"] = []
+            result["verified_count"] = 0
+            result["verification_status"] = "VERIFIED_EMPTY"
+            if legacy_plan_ids:
+                result["stale_legacy_ids_ignored"] = list(dict.fromkeys(legacy_plan_ids))
+                result["has_stale_legacy_plan_ids"] = True
+            return result
+
+        # Case 2: Completed chunks carry explicit evidence_ids_json provenance
+        if completed_ev_ids:
+            result["verified_evidence_ids"] = completed_ev_ids
+            result["verified_count"] = len(completed_ev_ids)
+            result["verification_status"] = (
+                "VERIFIED_FROM_CHUNKS_PARTIAL_LEGACY"
+                if completed_missing_prov > 0
+                else "VERIFIED_FROM_CHUNKS"
+            )
+            stale = [x for x in dict.fromkeys(legacy_plan_ids) if x not in seen_ev]
+            if stale and completed_missing_prov == 0:
+                result["stale_legacy_ids_ignored"] = stale
+                result["has_stale_legacy_plan_ids"] = True
+            return result
+
+        # Case 3: Historical successful analysis exists, but legacy completed chunks lack evidence_ids_json
+        if successful_analyses_count > 0 and max_recorded_analyzed_pages > 0 and legacy_plan_ids:
+            dedup_legacy = list(dict.fromkeys(legacy_plan_ids))[:max_recorded_analyzed_pages]
+            result["verified_evidence_ids"] = dedup_legacy
+            result["verified_count"] = len(dedup_legacy)
+            result["verification_status"] = "LEGACY_INFERRED_FROM_SUCCESS"
+            return result
+
+        # Case 4: Completed chunk(s) or success record exist without verifiable evidence ID provenance
+        # Do NOT fabricate evidence IDs; label transparently as UNVERIFIED_LEGACY_PROVENANCE.
+        result["verified_evidence_ids"] = []
+        result["verified_count"] = 0
+        result["verification_status"] = "UNVERIFIED_LEGACY_PROVENANCE"
+        return result
 
     def save_provider_field_proposals(self, proposals: List[Dict[str, Any]]) -> None:
         """Persist immutable provider-specific field proposals (never auto-approves)."""

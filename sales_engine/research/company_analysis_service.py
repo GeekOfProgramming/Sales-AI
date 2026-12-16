@@ -1003,7 +1003,15 @@ def execute_company_analysis(
     if eff_stage not in ("INITIAL", "SUPPLEMENTARY"):
         eff_stage = "INITIAL"
     prior_plan = store.get_active_research_plan(candidate_id, snapshot.snapshot_id) if hasattr(store, "get_active_research_plan") else None
-    prior_analyzed_ids = list((prior_plan or {}).get("analyzed_evidence_ids") or [])
+    if hasattr(store, "resolve_verified_analyzed_evidence"):
+        _verified_prior = store.resolve_verified_analyzed_evidence(
+            candidate_id,
+            snapshot.snapshot_id,
+            snapshot_pages=snapshot.pages,
+        )
+        prior_analyzed_ids = list(_verified_prior.get("verified_evidence_ids") or [])
+    else:
+        prior_analyzed_ids = list((prior_plan or {}).get("analyzed_evidence_ids") or [])
 
     if eff_stage == "INITIAL" and len(pre_sel_pages) > INITIAL_MAX_PAGES:
         rec = CompanyAnalysisRecord(

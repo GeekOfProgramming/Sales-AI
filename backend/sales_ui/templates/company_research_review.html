@@ -403,6 +403,9 @@ function rrUpdateNormTarget(rawVal) {
       <strong>📋 Incremental Research Plan (Max {{ incremental_plan_view.initial_max_pages|default(20) }} Initial + {{ incremental_plan_view.supplementary_max_pages|default(20) }} Supplementary &le; {{ incremental_plan_view.max_total_pages|default(40) }})</strong>
       {% if incremental_plan_view %}
       <span class="badge badge-info">Stage: {{ incremental_plan_view.stage }} &bull; Selected: {{ incremental_plan_view.selected_pages_count|default(0) }} &bull; Successfully Analyzed: {{ incremental_plan_view.analyzed_pages_count }}/{{ incremental_plan_view.max_total_pages }}</span>
+      {% if incremental_plan_view.verification_status == 'UNVERIFIED_LEGACY_PROVENANCE' %}
+      <span class="badge badge-warning" title="Historical completed chunks exist without per-chunk evidence_ids provenance; not fabricated.">⚠️ Unverified Legacy Provenance ({{ incremental_plan_view.unverified_completed_chunks_count }} chunk(s))</span>
+      {% endif %}
       {% endif %}
     </div>
     {% if field_coverage %}
