@@ -1607,18 +1607,79 @@ class ResearchSnapshotStore:
                 d[short_k] = []
         return d
 
+    def list_completed_chunks_for_snapshot(
+        self,
+        *,
+        candidate_id: str,
+        snapshot_id: str,
+        snapshot_checksum: str,
+        schema_version: str,
+        prompt_version: str,
+    ) -> List[AnalysisChunkRecord]:
+        """STAB-05C-FIN: List all verified COMPLETED chunks for a snapshot across providers for manual continuation."""
+        if not self.db_path.exists():
+            return []
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM analysis_chunk_checkpoints
+                WHERE candidate_id = ? AND snapshot_id = ? AND snapshot_checksum = ?
+                  AND schema_version = ? AND prompt_version = ? AND UPPER(status) = 'COMPLETED'
+                ORDER BY chunk_index ASC, completed_at DESC;
+                """,
+                (candidate_id, snapshot_id, snapshot_checksum, schema_version, prompt_version),
+            ).fetchall()
+        out: List[AnalysisChunkRecord] = []
+        for row in rows:
+            d = dict(row)
+            try:
+                pf = json.loads(d.get("proposed_fields_json") or "{}")
+            except Exception:
+                pf = {}
+            out.append(
+                AnalysisChunkRecord(
+                    chunk_record_id=d["chunk_record_id"],
+                    analysis_id=d["analysis_id"],
+                    candidate_id=d["candidate_id"],
+                    snapshot_id=d["snapshot_id"],
+                    snapshot_checksum=d["snapshot_checksum"],
+                    chunk_index=int(d["chunk_index"]),
+                    total_chunks=int(d["total_chunks"]),
+                    chunk_hash=d["chunk_hash"],
+                    provider=d["provider"],
+                    model=d["model"],
+                    schema_version=d["schema_version"],
+                    prompt_version=d["prompt_version"],
+                    status=d["status"],
+                    created_at=d["created_at"],
+                    completed_at=d.get("completed_at"),
+                    input_tokens=d.get("input_tokens"),
+                    output_tokens=d.get("output_tokens"),
+                    cost_estimate=d.get("cost_estimate"),
+                    raw_response=d.get("raw_response"),
+                    proposed_fields=pf,
+                    error_message=d.get("error_message"),
+                    evidence_ids_json=d.get("evidence_ids_json"),
+                    request_fingerprint=d.get("request_fingerprint"),
+                )
+            )
+        return out
+
     def resolve_verified_analyzed_evidence(
         self,
         candidate_id: str,
         snapshot_id: str,
         *,
         snapshot_pages: Optional[Sequence[Any]] = None,
+        plan_id: Optional[str] = None,
+        research_mode: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        PRE-01: Authoritative, strictly read-only completed-evidence resolver.
+        PRE-01 / STAB-05C-FIN Section 8: Authoritative, strictly read-only completed-evidence resolver.
         Derives verified analyzed evidence IDs from actual COMPLETED chunks and
-        successful analysis records scoped strictly to (candidate_id, snapshot_id),
-        never blindly trusting stale pre-dispatch research_plans.analyzed_evidence_ids.
+        successful analysis records scoped strictly to (candidate_id, snapshot_id)
+        and optionally filtered by plan_id / research_mode so multiple plans or distinct
+        analysis intents on the same snapshot are never incorrectly conflated.
         """
         result: Dict[str, Any] = {
             "verified_evidence_ids": [],
@@ -1630,6 +1691,8 @@ class ResearchSnapshotStore:
             "stale_legacy_ids_ignored": [],
             "has_stale_legacy_plan_ids": False,
             "verification_status": "VERIFIED_EMPTY",
+            "plan_id_scope": plan_id,
+            "research_mode_scope": (research_mode or "").strip().upper() or None,
         }
         if not self.db_path.exists():
             return result
@@ -1642,6 +1705,8 @@ class ResearchSnapshotStore:
                 if getattr(p, "evidence_id", None)
             }
 
+        eff_mode_scope = (research_mode or "").strip().upper() or None
+
         with self._get_connection() as conn:
             tbls = {
                 r[0]
@@ -1649,6 +1714,21 @@ class ResearchSnapshotStore:
                     "SELECT name FROM sqlite_master WHERE type='table';"
                 ).fetchall()
             }
+
+            # Optional plan/mode scoping: restrict to analysis_ids matching research_mode if requested
+            allowed_analysis_ids: Optional[set] = None
+            if eff_mode_scope and "company_analysis_records" in tbls:
+                an_cols = {r[1] for r in conn.execute("PRAGMA table_info(company_analysis_records);").fetchall()}
+                if "research_mode" in an_cols:
+                    mode_rows = conn.execute(
+                        """
+                        SELECT analysis_id FROM company_analysis_records
+                        WHERE candidate_id = ? AND snapshot_id = ?
+                          AND (UPPER(COALESCE(research_mode, 'MISSING_FIELDS')) = ?);
+                        """,
+                        (candidate_id, snapshot_id, eff_mode_scope),
+                    ).fetchall()
+                    allowed_analysis_ids = {r["analysis_id"] for r in mode_rows}
 
             completed_ev_ids: List[str] = []
             seen_ev: set = set()
@@ -1664,9 +1744,9 @@ class ResearchSnapshotStore:
                 }
                 has_ev_col = "evidence_ids_json" in chk_cols
                 sel_sql = (
-                    "SELECT chunk_record_id, status, evidence_ids_json FROM analysis_chunk_checkpoints "
+                    "SELECT chunk_record_id, analysis_id, status, evidence_ids_json FROM analysis_chunk_checkpoints "
                     if has_ev_col
-                    else "SELECT chunk_record_id, status, NULL AS evidence_ids_json FROM analysis_chunk_checkpoints "
+                    else "SELECT chunk_record_id, analysis_id, status, NULL AS evidence_ids_json FROM analysis_chunk_checkpoints "
                 )
                 rows = conn.execute(
                     sel_sql
@@ -1674,8 +1754,10 @@ class ResearchSnapshotStore:
                     + "ORDER BY chunk_index ASC, created_at ASC;",
                     (candidate_id, snapshot_id),
                 ).fetchall()
-                completed_chunks_count = len(rows)
                 for row in rows:
+                    if allowed_analysis_ids is not None and row["analysis_id"] not in allowed_analysis_ids:
+                        continue
+                    completed_chunks_count += 1
                     raw_ev = row["evidence_ids_json"]
                     parsed_ev: List[str] = []
                     if raw_ev:
@@ -1698,20 +1780,37 @@ class ResearchSnapshotStore:
             successful_analyses_count = 0
             max_recorded_analyzed_pages = 0
             if "company_analysis_records" in tbls:
-                an_row = conn.execute(
-                    """
-                    SELECT COUNT(*) AS cnt, COALESCE(MAX(analyzed_pages_count), 0) AS max_pages
-                    FROM company_analysis_records
-                    WHERE candidate_id = ? AND snapshot_id = ?
-                      AND UPPER(status) IN ('SUCCESS', 'COMPLETED', 'PARTIAL_SUCCESS');
-                    """,
-                    (candidate_id, snapshot_id),
-                ).fetchone()
+                if allowed_analysis_ids is not None:
+                    if allowed_analysis_ids:
+                        ph = ",".join("?" for _ in allowed_analysis_ids)
+                        an_row = conn.execute(
+                            f"""
+                            SELECT COUNT(*) AS cnt, COALESCE(MAX(analyzed_pages_count), 0) AS max_pages
+                            FROM company_analysis_records
+                            WHERE analysis_id IN ({ph})
+                              AND UPPER(status) IN ('SUCCESS', 'COMPLETED', 'PARTIAL_SUCCESS');
+                            """,
+                            list(allowed_analysis_ids),
+                        ).fetchone()
+                    else:
+                        an_row = None
+                else:
+                    an_row = conn.execute(
+                        """
+                        SELECT COUNT(*) AS cnt, COALESCE(MAX(analyzed_pages_count), 0) AS max_pages
+                        FROM company_analysis_records
+                        WHERE candidate_id = ? AND snapshot_id = ?
+                          AND UPPER(status) IN ('SUCCESS', 'COMPLETED', 'PARTIAL_SUCCESS');
+                        """,
+                        (candidate_id, snapshot_id),
+                    ).fetchone()
                 if an_row:
                     successful_analyses_count = int(an_row["cnt"] or 0)
                     max_recorded_analyzed_pages = int(an_row["max_pages"] or 0)
 
         active_plan = self.get_active_research_plan(candidate_id, snapshot_id)
+        if plan_id and active_plan and active_plan.get("plan_id") != plan_id:
+            active_plan = None
         legacy_plan_ids = [
             str(x).strip()
             for x in ((active_plan or {}).get("analyzed_evidence_ids") or [])

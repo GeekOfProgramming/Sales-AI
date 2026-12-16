@@ -215,4 +215,67 @@
     </span>
   </div>
 </div>
+
+<!-- F. VERSIONED RESEARCH BUDGET POLICY ADMINISTRATION (STAB-05C-FIN) -->
+{% if active_policy %}
+<div class="card" style="padding: 1rem; border: 1px solid var(--border-color); margin-top: 1rem;" id="financialPolicyAdminCard">
+  <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.75rem;">
+    <h2 style="margin: 0; font-size: 1.05rem;">F. Versioned Research Budget Policy Administration</h2>
+    <span class="badge" style="background: #0f766e; color: #fff;">Active Policy: {{ active_policy.policy_version }}</span>
+  </div>
+  <p style="font-size: 0.8rem; color: var(--text-secondary); margin-bottom: 0.75rem;">
+    Draft changes are validated and persisted separately before activation. Activating a new policy version never alters existing company cycle ceilings, historical expenditure, or prior reservations.
+  </p>
+  <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0.65rem; margin-bottom: 0.85rem; font-size: 0.8rem;">
+    <div style="padding: 0.6rem; border: 1px solid var(--border-color); border-radius: 6px;">
+      <strong>Active Presets ({{ active_policy.policy_version }})</strong>
+      <ul style="margin: 0.35rem 0 0 1rem; padding: 0;">
+        {% for k, v in active_policy.presets_micro_usd.items() %}
+        <li><code>{{ k }}</code>: ${{ "%.3f"|format(v / 1000000.0) }}</li>
+        {% endfor %}
+      </ul>
+    </div>
+    <div style="padding: 0.6rem; border: 1px solid var(--border-color); border-radius: 6px;">
+      <strong>Active Custom &amp; Global Limits</strong>
+      <div style="margin-top: 0.35rem;">Default Company Tier: <code>{{ active_policy.default_company_level }}</code></div>
+      <div>Custom Authorization: <strong>{{ 'ENABLED' if active_policy.allow_custom_authorization else 'DISABLED' }}</strong> (Max ${{ "%.3f"|format(active_policy.max_custom_cap_usd) }})</div>
+      <div>Global Daily / Monthly / Request: <strong>${{ "%.2f"|format(active_policy.global_daily_limit_usd) }} / ${{ "%.2f"|format(active_policy.global_monthly_limit_usd) }} / ${{ "%.2f"|format(active_policy.per_request_limit_usd) }}</strong></div>
+    </div>
+  </div>
+
+  {% if draft_policy %}
+  <div style="padding: 0.75rem; border: 1px solid #f59e0b; border-radius: 6px; margin-bottom: 0.85rem; font-size: 0.8rem;">
+    <strong>Pending DRAFT Policy: <code>{{ draft_policy.policy_version }}</code> ({{ draft_policy.policy_id }})</strong> —
+    Max Custom: ${{ "%.3f"|format(draft_policy.max_custom_cap_usd) }} | Default: <code>{{ draft_policy.default_company_level }}</code>
+    <form method="POST" action="/sales/admin/financial-governance/policy/activate" style="margin-top: 0.5rem; display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center;">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="policy_id" value="{{ draft_policy.policy_id }}">
+      <input type="hidden" name="confirm_activate" value="CONFIRM">
+      <input type="text" name="reason" required placeholder="Activation audit reason..." class="form-control" style="width: 260px;">
+      <button type="submit" class="btn btn-primary btn-sm">Activate Draft Policy</button>
+    </form>
+  </div>
+  {% endif %}
+
+  <form method="POST" action="/sales/admin/financial-governance/policy/draft" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 0.5rem; font-size: 0.78rem;">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div><label>Draft Policy Version</label><input type="text" name="policy_version" value="v2_adaptive_proposed" required class="form-control"></div>
+    <div><label>Default Preset</label><input type="text" name="default_company_level" value="STANDARD" required class="form-control"></div>
+    <div><label>Max Custom Cap (USD)</label><input type="number" step="0.001" min="0.010" max="10.000" name="max_custom_cap_usd" value="0.500" required class="form-control"></div>
+    <div><label>Global Daily / Monthly / Req (USD)</label>
+      <div style="display: flex; gap: 0.25rem;">
+        <input type="number" step="0.01" name="global_daily_limit_usd" value="{{ '%.2f'|format(active_policy.global_daily_limit_usd) }}" class="form-control">
+        <input type="number" step="0.01" name="global_monthly_limit_usd" value="{{ '%.2f'|format(active_policy.global_monthly_limit_usd) }}" class="form-control">
+        <input type="number" step="0.01" name="per_request_limit_usd" value="{{ '%.2f'|format(active_policy.per_request_limit_usd) }}" class="form-control">
+      </div>
+    </div>
+    <div style="grid-column: 1 / -1;"><label>Presets JSON (USD)</label><input type="text" name="presets_json" value='{"STANDARD": 0.050, "EXTENDED": 0.100, "DEEP": 0.150, "ADVANCED": 0.250, "INTENSIVE": 0.500}' required class="form-control"></div>
+    <div style="grid-column: 1 / -1; display: flex; gap: 0.6rem; align-items: center; flex-wrap: wrap;">
+      <label><input type="checkbox" name="allow_custom_authorization" value="1" checked> Allow Custom Company Ceiling</label>
+      <input type="text" name="reason" required placeholder="Draft policy change reason..." class="form-control" style="flex: 1; min-width: 220px;">
+      <button type="submit" class="btn btn-secondary btn-sm">Save Draft Policy</button>
+    </div>
+  </form>
+</div>
+{% endif %}
 {% endblock %}

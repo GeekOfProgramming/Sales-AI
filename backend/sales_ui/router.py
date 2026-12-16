@@ -6583,11 +6583,22 @@ async def candidate_research_view(
                     selection_mode="MANUAL_OVERRIDE",
                     override_actor=active_page_selection.get("operator_id"),
                 )
+            verified_analyzed_ids_pf = []
+            if has_snap_db:
+                try:
+                    _ver_pf = snap_store.resolve_verified_analyzed_evidence(
+                        candidate_id,
+                        latest_snapshot.snapshot_id,
+                    )
+                    verified_analyzed_ids_pf = list(_ver_pf.get("verified_evidence_ids") or [])
+                except Exception:
+                    verified_analyzed_ids_pf = []
             analysis_preflight = estimate_analysis_preflight(
                 latest_snapshot,
                 provider_id="gemini",
                 model="gemini-3.5-flash-lite",
                 overrides=sel_overrides,
+                completed_evidence_ids=verified_analyzed_ids_pf,
             )
             if analysis_preflight.get("estimated_next_attempt_micro_usd") is not None:
                 est_next_attempt_micro = int(analysis_preflight["estimated_next_attempt_micro_usd"])
@@ -6662,7 +6673,34 @@ async def candidate_research_view(
                     "pending_uncertain_reservations": [],
                     "active_approvals": [],
                 },
+                "active_reserved_micro_usd": 0,
+                "active_reserved_usd": 0.0,
+                "historical_uncertain_micro_usd": 0,
+                "historical_uncertain_usd": 0.0,
+                "active_policy_version": "v1_legacy_baseline",
+                "allow_custom_authorization": True,
+                "max_custom_cap_micro_usd": 500_000,
+                "max_custom_cap_usd": 0.50,
+                "active_policy_presets": [
+                    {
+                        "level": k,
+                        "cap_micro_usd": v,
+                        "cap_usd": micro_to_usd(v),
+                        "eligible_upgrade": v > cap_m,
+                    }
+                    for k, v in sorted(BUDGET_LEVELS_MICRO_USD.items(), key=lambda kv: kv[1])
+                ],
             }
+        if budget_view and analysis_preflight:
+            rem_plan_m = int(
+                analysis_preflight.get("estimated_remaining_plan_micro_usd")
+                if analysis_preflight.get("estimated_remaining_plan_micro_usd") is not None
+                else (analysis_preflight.get("estimated_full_plan_micro_usd") or 0)
+            )
+            avail_m = int(budget_view.get("available_budget_micro_usd") or 0)
+            rec_add_m = max(0, rem_plan_m - avail_m)
+            analysis_preflight["recommended_additional_auth_micro_usd"] = rec_add_m
+            analysis_preflight["recommended_additional_auth_usd"] = round(rec_add_m / 1_000_000.0, 6)
     except Exception:
         budget_view = None
 
@@ -7645,13 +7683,27 @@ async def preview_research_estimate_action(
             override_actor=saved_sel_prev.get("operator_id"),
         )
 
+    rmode_norm = (research_mode or "MISSING_FIELDS").strip().upper()
+    verified_analyzed_ids_prev = []
+    if rmode_norm != "CROSS_CHECK":
+        try:
+            _ver_prev = snap_store.resolve_verified_analyzed_evidence(
+                candidate_id,
+                snap.snapshot_id,
+                research_mode=rmode_norm,
+            )
+            verified_analyzed_ids_prev = list(_ver_prev.get("verified_evidence_ids") or [])
+        except Exception:
+            verified_analyzed_ids_prev = []
+
     preflight = estimate_analysis_preflight(
         snap,
         provider_id=pid,
         model=eff_model,
         transport=transport,
-        research_mode=research_mode,
+        research_mode=rmode_norm,
         overrides=sel_overrides_prev,
+        completed_evidence_ids=verified_analyzed_ids_prev,
     )
 
     acct_store = ProviderAccountStore(snap_store.db_path, init_db=False)
@@ -7666,10 +7718,24 @@ async def preview_research_estimate_action(
         api_key=os.environ.get("GEMINI_API_KEY", "") if pid == "gemini" else "",
         estimated_next_attempt_micro_usd=preflight.get("estimated_next_attempt_micro_usd") or 0,
     )
+    rem_plan_m_prev = int(
+        preflight.get("estimated_remaining_plan_micro_usd")
+        if preflight.get("estimated_remaining_plan_micro_usd") is not None
+        else (preflight.get("estimated_full_plan_micro_usd") or 0)
+    )
+    avail_m_prev = int(bview.get("available_budget_micro_usd") or 0)
+    rec_add_m_prev = max(0, rem_plan_m_prev - avail_m_prev)
+    preflight["recommended_additional_auth_micro_usd"] = rec_add_m_prev
+    preflight["recommended_additional_auth_usd"] = round(rec_add_m_prev / 1_000_000.0, 6)
+
     schema_chars = len(json.dumps(LEAD_REGISTER_13_FIELDS_SCHEMA, separators=(",", ":")))
-    first_chunk_chars = (
-        int(preflight.get("total_context_chars", 0) or 0) // max(1, int(preflight.get("chunks_count", 1) or 1))
-    ) + 1250 + schema_chars
+    exact_next_chars = int(preflight.get("next_attempt_serialized_chars") or 0)
+    if exact_next_chars > 0:
+        first_chunk_chars = exact_next_chars
+    else:
+        first_chunk_chars = (
+            int(preflight.get("total_context_chars", 0) or 0) // max(1, int(preflight.get("chunks_count", 1) or 1))
+        ) + 1250 + schema_chars
     t_enum = None
     if transport and transport.strip().lower() != "auto":
         try:
@@ -7710,7 +7776,7 @@ async def preview_research_estimate_action(
         provider_block_reason=adm.get("reason"),
         available_budget_micro_usd=bview.get("available_budget_micro_usd"),
         next_attempt_micro_usd=preflight.get("estimated_next_attempt_micro_usd"),
-        full_plan_micro_usd=preflight.get("estimated_full_plan_micro_usd"),
+        full_plan_micro_usd=rem_plan_m_prev,
         budget_exhaustion_reason=bview.get("budget_exhaustion_reason"),
     )
 
@@ -8041,6 +8107,7 @@ async def accept_provider_proposal_action(
 async def upgrade_research_budget_action(
     candidate_id: str,
     target_level: str = Form(...),
+    custom_cap_usd: Optional[str] = Form(None),
     expected_cycle_id: Optional[str] = Form(None),
     expected_level: Optional[str] = Form(None),
     reason: str = Form(...),
@@ -8049,10 +8116,12 @@ async def upgrade_research_budget_action(
     csrf: None = Depends(validate_csrf),
 ):
     """
-    PHASE-02R-02G: Authenticated, CSRF-protected adaptive research budget upgrade.
-    Allows only approved cumulative tiers (EXTENDED=$0.025, DEEP=$0.050 max).
-    Never dispatches Gemini, crawls, or replays uncertain attempts.
+    STAB-05C-FIN: Authenticated, CSRF-protected adaptive research budget authorization.
+    Supports active versioned policy presets AND explicit CUSTOM cumulative ceiling
+    subject to administrator-configured max_custom_cap_micro_usd.
+    Never dispatches any LLM provider, crawls, or replays uncertain attempts.
     """
+    from decimal import Decimal, InvalidOperation
     from sales_engine.research.research_store import ResearchSnapshotStore
     from sales_engine.research.research_budget import micro_to_usd
 
@@ -8071,12 +8140,6 @@ async def upgrade_research_budget_action(
         )
 
     tgt = (target_level or "").strip().upper()
-    if tgt not in ("EXTENDED", "DEEP", "ADVANCED_MULTI_AI"):
-        return RedirectResponse(
-            f"/sales/candidates/{candidate_id}/research?error={quote('Budget upgrade rejected: only approved tiers EXTENDED ($0.025), DEEP ($0.050), and ADVANCED_MULTI_AI ($0.150 max) are permitted.')}",
-            status_code=status.HTTP_303_SEE_OTHER,
-        )
-
     clean_reason = (reason or "").strip()
     if not clean_reason:
         return RedirectResponse(
@@ -8100,12 +8163,37 @@ async def upgrade_research_budget_action(
         )
 
     try:
-        updated = bstore.upgrade_cycle_budget(
-            cycle.cycle_id,
-            new_level=tgt,
-            operator_id=operator.username,
-            reason=clean_reason,
-        )
+        if tgt == "CUSTOM":
+            raw_val = (custom_cap_usd or "").strip()
+            if not raw_val:
+                raise ValueError("Custom cumulative ceiling USD amount is required.")
+            try:
+                dec_val = Decimal(raw_val)
+            except (InvalidOperation, ValueError):
+                raise ValueError(f"Invalid custom cumulative ceiling amount: '{raw_val}'.")
+            if not dec_val.is_finite() or dec_val <= 0:
+                raise ValueError("Custom cumulative ceiling must be a positive finite USD amount.")
+            custom_micro = int((dec_val * Decimal("1000000")).to_integral_value())
+            updated = bstore.authorize_custom_cycle_budget(
+                cycle.cycle_id,
+                new_cap_micro_usd=custom_micro,
+                operator_id=operator.username,
+                reason=clean_reason,
+            )
+        else:
+            active_policy = bstore.get_active_budget_policy()
+            allowed_presets = set((active_policy.get("presets_micro_usd") or {}).keys())
+            if tgt not in allowed_presets:
+                raise ValueError(
+                    f"Unsupported target preset '{tgt}'. Allowed presets in active policy "
+                    f"'{active_policy.get('policy_version')}': {', '.join(sorted(allowed_presets))}, or CUSTOM."
+                )
+            updated = bstore.upgrade_cycle_budget(
+                cycle.cycle_id,
+                new_level=tgt,
+                operator_id=operator.username,
+                reason=clean_reason,
+            )
     except ValueError as exc:
         return RedirectResponse(
             f"/sales/candidates/{candidate_id}/research?error={quote(f'Budget upgrade rejected: {exc}')}",
@@ -8114,8 +8202,8 @@ async def upgrade_research_budget_action(
 
     msg = (
         f"Research budget ceiling updated to {updated.budget_level} "
-        f"(${micro_to_usd(updated.authorized_cap_micro_usd):.3f} cumulative) for cycle {updated.cycle_id}. "
-        f"No provider request was dispatched."
+        f"(${micro_to_usd(updated.authorized_cap_micro_usd):.3f} cumulative, includes all historical exposure) "
+        f"for cycle {updated.cycle_id}. No provider request was dispatched."
     )
     return RedirectResponse(
         f"/sales/candidates/{candidate_id}/research?message={quote(msg)}",
@@ -12981,6 +13069,10 @@ async def admin_financial_governance_view(
         status_filter=status_filter,
         scope_filter=scope,
     )
+    bstore_ro = snap_store.get_budget_store(apply_migrations=False)
+    active_policy = bstore_ro.get_active_budget_policy()
+    draft_policy = bstore_ro.get_draft_budget_policy()
+    policy_audit = bstore_ro.list_budget_policy_audit(limit=15)
     return render_console_template(
         request=request,
         name="admin_financial_governance.html",
@@ -12988,8 +13080,86 @@ async def admin_financial_governance_view(
             "request": request,
             "active_tab": "financial_governance",
             "gov": gov_view,
+            "active_policy": active_policy,
+            "draft_policy": draft_policy,
+            "policy_audit": policy_audit,
         },
     )
+
+
+@router.post("/admin/financial-governance/policy/draft")
+async def save_financial_policy_draft_action(
+    request: Request,
+    policy_version: str = Form(...),
+    default_company_level: str = Form("STANDARD"),
+    presets_json: str = Form(...),
+    max_custom_cap_usd: float = Form(0.50),
+    allow_custom_authorization: Optional[str] = Form(None),
+    global_daily_limit_usd: float = Form(1.00),
+    global_monthly_limit_usd: float = Form(15.00),
+    per_request_limit_usd: float = Form(0.10),
+    reason: str = Form(...),
+    admin: OperatorUser = Depends(require_admin_operator),
+    csrf: None = Depends(validate_csrf),
+):
+    """STAB-05C-FIN: Admin-only, CSRF-protected draft budget policy save (does not activate)."""
+    from sales_engine.research.research_budget import usd_to_micro_floor
+    from sales_engine.research.research_store import ResearchSnapshotStore
+
+    try:
+        raw_presets = json.loads(presets_json)
+        if not isinstance(raw_presets, dict):
+            raise ValueError("presets_json must be a JSON object mapping preset name to USD amount.")
+        presets_micro = {str(k).strip().upper(): usd_to_micro_floor(v) for k, v in raw_presets.items()}
+        snap_store = ResearchSnapshotStore()
+        bstore = snap_store.get_budget_store()
+        saved = bstore.save_draft_budget_policy(
+            policy_version=policy_version,
+            presets_micro_usd=presets_micro,
+            default_company_level=default_company_level,
+            max_custom_cap_micro_usd=usd_to_micro_floor(max_custom_cap_usd),
+            allow_custom_authorization=(allow_custom_authorization in ("1", "true", "on", "YES")),
+            global_daily_limit_micro_usd=usd_to_micro_floor(global_daily_limit_usd),
+            global_monthly_limit_micro_usd=usd_to_micro_floor(global_monthly_limit_usd),
+            per_request_limit_micro_usd=usd_to_micro_floor(per_request_limit_usd),
+            actor_id=admin.username,
+            reason=reason,
+        )
+        msg = f"Saved DRAFT financial policy {saved['policy_version']} ({saved['policy_id']}). Active policy unchanged."
+        return RedirectResponse(f"/sales/admin/financial-governance?message={quote(msg)}", status_code=status.HTTP_303_SEE_OTHER)
+    except Exception as exc:
+        return RedirectResponse(f"/sales/admin/financial-governance?error={quote(str(exc))}", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.post("/admin/financial-governance/policy/activate")
+async def activate_financial_policy_draft_action(
+    request: Request,
+    policy_id: str = Form(...),
+    reason: str = Form(...),
+    confirm_activate: str = Form(...),
+    admin: OperatorUser = Depends(require_admin_operator),
+    csrf: None = Depends(validate_csrf),
+):
+    """STAB-05C-FIN: Admin-only, CSRF-protected activation of a validated DRAFT budget policy."""
+    from sales_engine.research.research_store import ResearchSnapshotStore
+
+    if (confirm_activate or "").strip() != "CONFIRM":
+        return RedirectResponse(
+            f"/sales/admin/financial-governance?error={quote('Activation rejected: explicit CONFIRM required.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+    try:
+        snap_store = ResearchSnapshotStore()
+        bstore = snap_store.get_budget_store()
+        act = bstore.activate_draft_budget_policy(
+            policy_id=policy_id.strip(),
+            actor_id=admin.username,
+            reason=reason,
+        )
+        msg = f"Activated financial policy {act['policy_version']} ({act['policy_id']}). Existing company cycles and reservations remain preserved."
+        return RedirectResponse(f"/sales/admin/financial-governance?message={quote(msg)}", status_code=status.HTTP_303_SEE_OTHER)
+    except Exception as exc:
+        return RedirectResponse(f"/sales/admin/financial-governance?error={quote(str(exc))}", status_code=status.HTTP_303_SEE_OTHER)
 
 
 @router.get("/admin/knowledge", response_class=HTMLResponse)

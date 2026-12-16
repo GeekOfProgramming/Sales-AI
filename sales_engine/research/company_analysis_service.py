@@ -441,6 +441,7 @@ def partition_snapshot_into_chunks(
     chunks: List[Dict[str, Any]] = []
     current_chunk_blocks: List[str] = []
     current_chunk_urls: List[str] = []
+    current_chunk_ev_ids: List[str] = []
     current_chunk_chars = 0
 
     # Deduplicate identical body content in prompt payload while preserving ALL selected source URLs
@@ -456,11 +457,19 @@ def partition_snapshot_into_chunks(
             or hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
         )
         p_url = p.resolved_url or p.requested_url
+        p_ev = getattr(p, "evidence_id", None)
         if bhash in by_body_hash:
             if p_url and p_url not in by_body_hash[bhash]["urls"]:
                 by_body_hash[bhash]["urls"].append(p_url)
+            if p_ev and p_ev not in by_body_hash[bhash]["evidence_ids"]:
+                by_body_hash[bhash]["evidence_ids"].append(p_ev)
             continue
-        ent = {"page": p, "raw_text": raw_text, "urls": [p_url] if p_url else []}
+        ent = {
+            "page": p,
+            "raw_text": raw_text,
+            "urls": [p_url] if p_url else [],
+            "evidence_ids": [p_ev] if p_ev else [],
+        }
         by_body_hash[bhash] = ent
         deduped_entries.append(ent)
 
@@ -500,15 +509,20 @@ def partition_snapshot_into_chunks(
                     "chunk_index": len(chunks) + 1,
                     "text": "\n".join(current_chunk_blocks),
                     "urls": list(current_chunk_urls),
+                    "evidence_ids": list(current_chunk_ev_ids),
                 })
                 current_chunk_blocks = [block]
                 current_chunk_urls = list(ent["urls"])
+                current_chunk_ev_ids = list(ent["evidence_ids"])
                 current_chunk_chars = block_len
             else:
                 current_chunk_blocks.append(block)
                 for u_item in ent["urls"]:
                     if u_item not in current_chunk_urls:
                         current_chunk_urls.append(u_item)
+                for ev_item in ent["evidence_ids"]:
+                    if ev_item not in current_chunk_ev_ids:
+                        current_chunk_ev_ids.append(ev_item)
                 current_chunk_chars += block_len
 
     if current_chunk_blocks:
@@ -516,6 +530,7 @@ def partition_snapshot_into_chunks(
             "chunk_index": len(chunks) + 1,
             "text": "\n".join(current_chunk_blocks),
             "urls": list(current_chunk_urls),
+            "evidence_ids": list(current_chunk_ev_ids),
         })
 
     return chunks, eligible_pages, omitted_pages_reasons
@@ -640,10 +655,13 @@ def verify_field_evidence_excerpts(
     - Preserves ungrounded proposals only as labeled unverified AI outputs.
     """
     snapshot_pages = {
-        p.resolved_url: (p.cleaned_text or "").lower()
+        p.resolved_url: " ".join(
+            part for part in (p.title or "", p.meta_description or "", p.cleaned_text or "") if part
+        ).lower()
         for p in snapshot.pages
         if p.retrieval_status == "FETCH_SUCCESS"
     }
+    canon_dom = (getattr(snapshot, "canonical_domain", None) or "").strip().lower().removeprefix("www.")
 
     verified_fields = {}
     for key, field_obj in proposed_fields.items():
@@ -693,7 +711,23 @@ def verify_field_evidence_excerpts(
                 if excerpt:
                     excerpt_clean = " ".join(excerpt.lower().split())
                     text_clean = " ".join(page_text.split())
-                    if excerpt_clean in text_clean:
+                    is_match = excerpt_clean in text_clean
+                    # STAB-05C-FIN 13B: Official website URL/host citation grounded in cited snapshot URL/domain
+                    if not is_match and key == "official_website":
+                        ex_host = excerpt_clean.replace("https://", "").replace("http://", "").split("/")[0].removeprefix("www.")
+                        su_host = s_url.lower().replace("https://", "").replace("http://", "").split("/")[0].removeprefix("www.")
+                        if ex_host and (ex_host == su_host or (canon_dom and ex_host == canon_dom)):
+                            is_match = True
+                    # STAB-05C-FIN 13B: Ellipsis-joined multi-sentence excerpts ('...' / '…') — every non-trivial segment must appear verbatim
+                    if not is_match and ("..." in excerpt_clean or "…" in excerpt_clean):
+                        segs = [
+                            s.strip()
+                            for s in re.split(r"(?:\.\.\.|…)+", excerpt_clean)
+                            if len(s.strip()) >= 18
+                        ]
+                        if segs and all(seg in text_clean for seg in segs):
+                            is_match = True
+                    if is_match:
                         f_copy["excerpt_verified"] = True
                         f_copy["selectable_for_approval"] = True
                         f_copy["quarantined"] = False
@@ -1479,7 +1513,23 @@ def execute_company_analysis(
         uncertain_blocked_reason: Optional[str] = None
         last_est_chunk_micro: int = 0
 
-        # Hydrate and strictly revalidate completed checkpoints first (P0-2)
+        # Hydrate and strictly revalidate completed checkpoints first (P0-2 / STAB-05C-FIN Section 9 & 10)
+        # Support manual cross-provider continuation when eff_rmode != 'CROSS_CHECK' by reusing
+        # compatible COMPLETED checkpoints on the exact same snapshot_checksum, schema_version,
+        # prompt_version, and evidence set without unnecessarily re-dispatching completed pages.
+        all_snap_completed_cps: List[Any] = []
+        if eff_rmode != "CROSS_CHECK" and hasattr(store, "list_completed_chunks_for_snapshot"):
+            try:
+                all_snap_completed_cps = store.list_completed_chunks_for_snapshot(
+                    candidate_id=candidate_id,
+                    snapshot_id=snapshot.snapshot_id,
+                    snapshot_checksum=snapshot.content_checksum,
+                    schema_version=SCHEMA_VERSION,
+                    prompt_version=PROMPT_VERSION,
+                )
+            except Exception:
+                all_snap_completed_cps = []
+
         valid_reusable_chunks = set()
         for c in chunks:
             c_hash = hashlib.sha256(c["text"].encode("utf-8")).hexdigest()
@@ -1509,18 +1559,42 @@ def execute_company_analysis(
                     cp = None
                 elif cp_rfp is None and eff_rmode != "FULL_RESEARCH":
                     cp = None
+            is_cross_provider_reuse = False
+            if (not cp or cp.status != "COMPLETED") and eff_rmode != "CROSS_CHECK" and all_snap_completed_cps:
+                c_ev_set = set(c_ev_ids)
+                for cand_cp in all_snap_completed_cps:
+                    if cand_cp.status != "COMPLETED" or not cand_cp.proposed_fields:
+                        continue
+                    cand_ev_list = []
+                    if getattr(cand_cp, "evidence_ids_json", None):
+                        try:
+                            cand_ev_list = json.loads(cand_cp.evidence_ids_json)
+                        except Exception:
+                            cand_ev_list = []
+                    cand_ev_set = set(cand_ev_list)
+                    if cand_cp.chunk_hash == c_hash or (c_ev_set and cand_ev_set and c_ev_set.issubset(cand_ev_set)):
+                        cp = cand_cp
+                        is_cross_provider_reuse = (
+                            (cand_cp.provider or "").lower() != pid
+                            or (cand_cp.model or "") != effective_model
+                        )
+                        break
+
             if cp and cp.status == "COMPLETED":
                 is_valid, reject_reason = validate_chunk_checkpoint_integrity(
                     cp=cp,
-                    expected_chunk_hash=c_hash,
+                    expected_chunk_hash=cp.chunk_hash if is_cross_provider_reuse else c_hash,
                     snapshot_checksum=snapshot.content_checksum,
-                    expected_provider=pid,
-                    expected_model=effective_model,
+                    expected_provider=(cp.provider or pid) if is_cross_provider_reuse else pid,
+                    expected_model=(cp.model or effective_model) if is_cross_provider_reuse else effective_model,
                     expected_schema_version=SCHEMA_VERSION,
                     expected_prompt_version=PROMPT_VERSION,
                 )
                 if is_valid:
-                    logger.info(f"Resuming analysis: chunk {c['chunk_index']} valid and verified (hash: {c_hash[:8]}).")
+                    logger.info(
+                        f"Resuming analysis: chunk {c['chunk_index']} valid and verified "
+                        f"(hash: {c_hash[:8]}, cross_provider_reuse={is_cross_provider_reuse}, source_provider={cp.provider})."
+                    )
                     valid_reusable_chunks.add((c["chunk_index"], c_hash))
                     resumed_chunks_count += 1
                     total_input_tokens += (cp.input_tokens or 0)
@@ -2195,6 +2269,9 @@ def execute_company_analysis(
     genuinely_completed_chunk_indices = set()
     for c in chunks:
         c_hash = hashlib.sha256(c["text"].encode("utf-8")).hexdigest()
+        if (c["chunk_index"], c_hash) in valid_reusable_chunks:
+            genuinely_completed_chunk_indices.add(c["chunk_index"])
+            continue
         cp = final_cp_map.get((c["chunk_index"], c_hash))
         if cp and cp.status == "COMPLETED":
             is_valid, _ = validate_chunk_checkpoint_integrity(
@@ -2436,10 +2513,13 @@ def estimate_analysis_preflight(
     transport: Optional[str] = None,
     research_mode: str = "MISSING_FIELDS",
     selected_fields: Optional[List[str]] = None,
+    completed_evidence_ids: Optional[Sequence[str]] = None,
+    available_budget_micro_usd: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
-    P1-B / PHASE-02C-01 / PHASE-02M-04: Calculates official pre-inference token and cost
+    P1-B / PHASE-02C-01 / PHASE-02M-04 / STAB-05C-FIN: Calculates official pre-inference token and cost
     estimates using the single authoritative provider-specific pricing & request estimator.
+    Distinguishes full-selection advisory cost from actual remaining-plan & next-pending-chunk cost.
     Unknown pricing is NEVER masked as Gemini pricing or $0.00.
     """
     from sales_engine.llm_gateway.provider_governance import compute_provider_request_estimate_micro_usd
@@ -2468,17 +2548,35 @@ def estimate_analysis_preflight(
     )
     total_chars = sum(len(c["text"]) for c in chunks)
 
+    completed_ev_set = {str(x).strip() for x in (completed_evidence_ids or []) if str(x).strip()}
+    eff_rmode = (research_mode or "MISSING_FIELDS").upper()
+
     schema_chars = len(json.dumps(LEAD_REGISTER_13_FIELDS_SCHEMA, separators=(",", ":")))
     estimated_input_tokens = 0
     estimated_output_tokens = 0
     total_micro_usd = 0
+    remaining_micro_usd = 0
     next_attempt_micro_usd: Optional[int] = None
+    next_attempt_serialized_chars: int = 0
+    pending_chunks_count = 0
+    completed_compatible_chunks_count = 0
     pricing_known = pricing is not None
 
     for idx, c in enumerate(chunks):
+        c_ev = [str(x).strip() for x in (c.get("evidence_ids") or []) if str(x).strip()]
+        chunk_already_done = (
+            eff_rmode != "CROSS_CHECK"
+            and bool(c_ev)
+            and bool(completed_ev_set)
+            and set(c_ev).issubset(completed_ev_set)
+        )
         ser_chars = len(c["text"]) + 1250 + schema_chars
         estimated_input_tokens += math.ceil(ser_chars / 4.0) + 250
         estimated_output_tokens += 2500
+        if chunk_already_done:
+            completed_compatible_chunks_count += 1
+        else:
+            pending_chunks_count += 1
         if pricing_known:
             c_micro, _, _ = compute_provider_request_estimate_micro_usd(
                 provider_id=pid,
@@ -2490,13 +2588,27 @@ def estimate_analysis_preflight(
                 pricing_known = False
             else:
                 total_micro_usd += c_micro
-                if idx == 0:
-                    next_attempt_micro_usd = c_micro
+                if not chunk_already_done:
+                    remaining_micro_usd += c_micro
+                    if next_attempt_micro_usd is None:
+                        next_attempt_micro_usd = c_micro
+                        next_attempt_serialized_chars = ser_chars
+
+    # If all chunks are already completed, fall back next_attempt to 0 (no pending dispatch)
+    if pricing_known and pending_chunks_count == 0 and chunks:
+        next_attempt_micro_usd = 0
+        next_attempt_serialized_chars = 0
+
+    completed_compatible_pages_count = sum(
+        1 for p in eligible_pages if getattr(p, "evidence_id", None) in completed_ev_set
+    ) if eff_rmode != "CROSS_CHECK" else 0
+    pending_pages_count = max(0, len(eligible_pages) - completed_compatible_pages_count)
 
     estimated_cost = micro_to_usd(total_micro_usd) if pricing_known else None
+    estimated_remaining_plan_usd = micro_to_usd(remaining_micro_usd) if pricing_known else None
     estimated_next_attempt_usd = micro_to_usd(next_attempt_micro_usd) if (pricing_known and next_attempt_micro_usd is not None) else None
 
-    # Compute maximum authorized retry exposure (STAB-05B-R Sections 5 & 6)
+    # Compute maximum authorized retry exposure on remaining pending chunks (STAB-05B-R / STAB-05C-FIN)
     max_attempts_per_chunk = 1
     if pid == "gemini":
         try:
@@ -2504,8 +2616,15 @@ def estimate_analysis_preflight(
             max_attempts_per_chunk = int(resolve_gemini_retry_policy().max_attempts)
         except Exception:
             max_attempts_per_chunk = 2
-    max_retry_exposure_micro = (total_micro_usd * max_attempts_per_chunk) if pricing_known else None
+    eff_plan_micro = remaining_micro_usd if completed_compatible_chunks_count > 0 else total_micro_usd
+    max_retry_exposure_micro = (eff_plan_micro * max_attempts_per_chunk) if pricing_known else None
     estimated_max_retry_exposure_usd = micro_to_usd(max_retry_exposure_micro) if max_retry_exposure_micro is not None else None
+
+    recommended_additional_auth_micro: Optional[int] = None
+    recommended_additional_auth_usd: Optional[float] = None
+    if pricing_known and available_budget_micro_usd is not None:
+        recommended_additional_auth_micro = max(0, eff_plan_micro - int(available_budget_micro_usd))
+        recommended_additional_auth_usd = micro_to_usd(recommended_additional_auth_micro)
 
     planned_chunks_count = len(chunks)
     capped_chunks_count = min(planned_chunks_count, 5)  # MAX_ALLOWED_CHUNKS = 5
@@ -2520,15 +2639,20 @@ def estimate_analysis_preflight(
         "provider": pid,
         "model": target_model,
         "transport": transport or "auto",
-        "research_mode": (research_mode or "MISSING_FIELDS").upper(),
+        "research_mode": eff_rmode,
         "selected_fields": list(selected_fields or []),
         "eligible_pages_count": len(eligible_pages),
+        "completed_compatible_pages_count": completed_compatible_pages_count,
+        "pending_pages_count": pending_pages_count,
         "omitted_pages_count": len(omitted),
         "chunks_count": planned_chunks_count,
+        "completed_compatible_chunks_count": completed_compatible_chunks_count,
+        "pending_chunks_count": pending_chunks_count,
         "capped_chunks_count": capped_chunks_count,
         "will_omit_chunks": will_omit_chunks,
         "omitted_chunks_count": max(0, planned_chunks_count - capped_chunks_count),
         "total_context_chars": total_chars,
+        "next_attempt_serialized_chars": next_attempt_serialized_chars,
         "actual_body_chars": actual_body_chars,
         "serialized_prompt_chars": total_chars,
         "has_usable_content": len(eligible_pages) > 0,
@@ -2541,11 +2665,15 @@ def estimate_analysis_preflight(
         "estimated_selected_evidence_usd": estimated_cost,
         "estimated_full_plan_micro_usd": total_micro_usd if pricing_known else None,
         "estimated_full_plan_usd": estimated_cost,
+        "estimated_remaining_plan_micro_usd": remaining_micro_usd if pricing_known else None,
+        "estimated_remaining_plan_usd": estimated_remaining_plan_usd,
         "estimated_next_attempt_micro_usd": next_attempt_micro_usd if pricing_known else None,
         "estimated_next_attempt_usd": estimated_next_attempt_usd,
         "max_attempts_per_chunk": max_attempts_per_chunk,
         "estimated_max_retry_exposure_micro_usd": max_retry_exposure_micro,
         "estimated_max_retry_exposure_usd": estimated_max_retry_exposure_usd,
+        "recommended_additional_auth_micro_usd": recommended_additional_auth_micro,
+        "recommended_additional_auth_usd": recommended_additional_auth_usd,
         "hypothetical_commercial_cost_usd": estimated_cost,
         "pricing_catalog_tier": pricing.billing_tier if pricing else "UNKNOWN",
         "billing_tier": "Not verified",

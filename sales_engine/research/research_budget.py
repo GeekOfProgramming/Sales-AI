@@ -9,6 +9,7 @@ Monetary precision:
 """
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 import uuid
@@ -38,6 +39,44 @@ BUDGET_LEVEL_ORDER_MULTI_AI: Tuple[str, ...] = ("STANDARD", "EXTENDED", "DEEP", 
 DEFAULT_BUDGET_LEVEL = "STANDARD"
 MAX_CYCLE_MICRO_USD = BUDGET_LEVELS_MICRO_USD["DEEP"]                    # USD 0.050 (single-provider baseline)
 MAX_MULTI_AI_CYCLE_MICRO_USD = BUDGET_LEVELS_MICRO_USD["ADVANCED_MULTI_AI"]  # USD 0.150 (multi-AI cumulative ceiling)
+
+# STAB-05C-FIN: Configurable Versioned Research Budget Policy
+LEGACY_POLICY_VERSION = "v1_legacy_baseline"
+PROPOSED_V2_POLICY_VERSION = "v2_adaptive_proposed"
+DEFAULT_MAX_CUSTOM_CAP_MICRO_USD = 500_000           # USD 0.500 default custom cap
+HARD_ABSOLUTE_MAX_CUSTOM_CAP_MICRO_USD = 10_000_000  # USD 10.00 safety overflow ceiling
+
+DEFAULT_GLOBAL_DAILY_LIMIT_MICRO_USD = 1_000_000     # USD 1.00
+DEFAULT_GLOBAL_MONTHLY_LIMIT_MICRO_USD = 15_000_000  # USD 15.00
+DEFAULT_PER_REQUEST_LIMIT_MICRO_USD = 100_000        # USD 0.10
+
+PROPOSED_V2_PRESETS_MICRO_USD: Dict[str, int] = {
+    "STANDARD": 50_000,   # USD 0.050
+    "EXTENDED": 100_000,  # USD 0.100
+    "DEEP": 150_000,      # USD 0.150
+    "ADVANCED": 250_000,  # USD 0.250
+    "INTENSIVE": 500_000, # USD 0.500
+}
+
+
+def _default_legacy_policy_dict() -> Dict[str, Any]:
+    return {
+        "policy_id": "pol_v1_legacy_baseline",
+        "policy_version": LEGACY_POLICY_VERSION,
+        "state": "ACTIVE",
+        "default_company_level": DEFAULT_BUDGET_LEVEL,
+        "presets_micro_usd": dict(BUDGET_LEVELS_MICRO_USD),
+        "max_custom_cap_micro_usd": DEFAULT_MAX_CUSTOM_CAP_MICRO_USD,
+        "allow_custom_authorization": True,
+        "global_daily_limit_micro_usd": DEFAULT_GLOBAL_DAILY_LIMIT_MICRO_USD,
+        "global_monthly_limit_micro_usd": DEFAULT_GLOBAL_MONTHLY_LIMIT_MICRO_USD,
+        "per_request_limit_micro_usd": DEFAULT_PER_REQUEST_LIMIT_MICRO_USD,
+        "created_by": "system_baseline",
+        "activated_by": "system_baseline",
+        "reason": "Preserved legacy Phase 2 baseline budget tiers and global caps",
+        "created_at": "2026-12-16T00:00:00+00:00",
+        "activated_at": "2026-12-16T00:00:00+00:00",
+    }
 
 # Valid reservation states
 RESERVATION_RESERVED = "RESERVED"
@@ -308,7 +347,92 @@ def apply_research_budget_migrations(conn: sqlite3.Connection) -> None:
             if "authorized_cap_micro_usd" not in cols:
                 conn.execute("ALTER TABLE company_analysis_records ADD COLUMN authorized_cap_micro_usd INTEGER;")
 
+        # STAB-05C-FIN: Versioned configurable research budget policies & audit trail (idempotent additive)
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS research_budget_policies (
+                policy_id TEXT PRIMARY KEY,
+                policy_version TEXT NOT NULL,
+                state TEXT NOT NULL,
+                default_company_level TEXT NOT NULL,
+                presets_json TEXT NOT NULL,
+                max_custom_cap_micro_usd INTEGER NOT NULL,
+                allow_custom_authorization INTEGER NOT NULL DEFAULT 1,
+                global_daily_limit_micro_usd INTEGER NOT NULL,
+                global_monthly_limit_micro_usd INTEGER NOT NULL,
+                per_request_limit_micro_usd INTEGER NOT NULL,
+                created_by TEXT NOT NULL,
+                activated_by TEXT,
+                reason TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                activated_at TEXT
+            );
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_budget_policies_state
+                ON research_budget_policies (state, created_at DESC);
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS research_budget_policy_audit (
+                audit_id TEXT PRIMARY KEY,
+                policy_id TEXT NOT NULL,
+                policy_version TEXT NOT NULL,
+                action TEXT NOT NULL,
+                actor_id TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            """
+        )
+
+        # Additive policy_version provenance columns on cycles & authorizations (preserves all existing rows)
+        cyc_cols = {r[1] for r in conn.execute("PRAGMA table_info(research_budget_cycles);").fetchall()}
+        if "policy_version" not in cyc_cols:
+            conn.execute("ALTER TABLE research_budget_cycles ADD COLUMN policy_version TEXT;")
+        auth_cols = {r[1] for r in conn.execute("PRAGMA table_info(research_budget_authorizations);").fetchall()}
+        if "policy_version" not in auth_cols:
+            conn.execute("ALTER TABLE research_budget_authorizations ADD COLUMN policy_version TEXT;")
+
+        # Seed active v1_legacy_baseline policy ONLY if no ACTIVE policy exists (never alters existing cycles!)
+        has_active_pol = conn.execute(
+            "SELECT 1 FROM research_budget_policies WHERE state = 'ACTIVE' LIMIT 1;"
+        ).fetchone()
         now_iso = datetime.now(timezone.utc).isoformat()
+        if not has_active_pol:
+            lp = _default_legacy_policy_dict()
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO research_budget_policies (
+                    policy_id, policy_version, state, default_company_level,
+                    presets_json, max_custom_cap_micro_usd, allow_custom_authorization,
+                    global_daily_limit_micro_usd, global_monthly_limit_micro_usd,
+                    per_request_limit_micro_usd, created_by, activated_by,
+                    reason, created_at, activated_at
+                ) VALUES (?, ?, 'ACTIVE', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    lp["policy_id"],
+                    lp["policy_version"],
+                    lp["default_company_level"],
+                    json.dumps(lp["presets_micro_usd"], sort_keys=True),
+                    lp["max_custom_cap_micro_usd"],
+                    1 if lp["allow_custom_authorization"] else 0,
+                    lp["global_daily_limit_micro_usd"],
+                    lp["global_monthly_limit_micro_usd"],
+                    lp["per_request_limit_micro_usd"],
+                    lp["created_by"],
+                    lp["activated_by"],
+                    lp["reason"],
+                    now_iso,
+                    now_iso,
+                ),
+            )
+
         conn.execute(
             """
             INSERT OR IGNORE INTO research_schema_migrations (version, applied_at)
@@ -531,30 +655,298 @@ class ResearchBudgetStore:
                 conn.rollback()
                 raise
 
-    def upgrade_cycle_budget(
+    # ------------------------------------------------------------------
+    # STAB-05C-FIN: Versioned Configurable Budget Policy Management
+    # ------------------------------------------------------------------
+
+    def _row_to_policy_dict(self, row: sqlite3.Row) -> Dict[str, Any]:
+        presets = json.loads(row["presets_json"] or "{}")
+        return {
+            "policy_id": row["policy_id"],
+            "policy_version": row["policy_version"],
+            "state": row["state"],
+            "default_company_level": row["default_company_level"],
+            "presets_micro_usd": {str(k).upper(): int(v) for k, v in presets.items()},
+            "max_custom_cap_micro_usd": int(row["max_custom_cap_micro_usd"]),
+            "max_custom_cap_usd": micro_to_usd(int(row["max_custom_cap_micro_usd"])),
+            "allow_custom_authorization": bool(row["allow_custom_authorization"]),
+            "global_daily_limit_micro_usd": int(row["global_daily_limit_micro_usd"]),
+            "global_daily_limit_usd": micro_to_usd(int(row["global_daily_limit_micro_usd"])),
+            "global_monthly_limit_micro_usd": int(row["global_monthly_limit_micro_usd"]),
+            "global_monthly_limit_usd": micro_to_usd(int(row["global_monthly_limit_micro_usd"])),
+            "per_request_limit_micro_usd": int(row["per_request_limit_micro_usd"]),
+            "per_request_limit_usd": micro_to_usd(int(row["per_request_limit_micro_usd"])),
+            "created_by": row["created_by"],
+            "activated_by": row["activated_by"],
+            "reason": row["reason"],
+            "created_at": row["created_at"],
+            "activated_at": row["activated_at"],
+        }
+
+    def get_active_budget_policy(self) -> Dict[str, Any]:
+        """Strictly read-only lookup of the active versioned research budget policy."""
+        try:
+            with self._connect() as conn:
+                has_tbl = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='research_budget_policies';"
+                ).fetchone()
+                if has_tbl:
+                    row = conn.execute(
+                        "SELECT * FROM research_budget_policies WHERE state = 'ACTIVE' ORDER BY activated_at DESC, created_at DESC LIMIT 1;"
+                    ).fetchone()
+                    if row:
+                        return self._row_to_policy_dict(row)
+        except Exception:
+            pass
+        lp = _default_legacy_policy_dict()
+        lp["max_custom_cap_usd"] = micro_to_usd(lp["max_custom_cap_micro_usd"])
+        lp["global_daily_limit_usd"] = micro_to_usd(lp["global_daily_limit_micro_usd"])
+        lp["global_monthly_limit_usd"] = micro_to_usd(lp["global_monthly_limit_micro_usd"])
+        lp["per_request_limit_usd"] = micro_to_usd(lp["per_request_limit_micro_usd"])
+        return lp
+
+    def get_draft_budget_policy(self) -> Optional[Dict[str, Any]]:
+        """Strictly read-only lookup of the latest DRAFT budget policy, if any."""
+        try:
+            with self._connect() as conn:
+                has_tbl = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='research_budget_policies';"
+                ).fetchone()
+                if not has_tbl:
+                    return None
+                row = conn.execute(
+                    "SELECT * FROM research_budget_policies WHERE state = 'DRAFT' ORDER BY created_at DESC LIMIT 1;"
+                ).fetchone()
+                return self._row_to_policy_dict(row) if row else None
+        except Exception:
+            return None
+
+    def list_budget_policy_audit(self, limit: int = 25) -> List[Dict[str, Any]]:
+        try:
+            with self._connect() as conn:
+                has_tbl = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='research_budget_policy_audit';"
+                ).fetchone()
+                if not has_tbl:
+                    return []
+                rows = conn.execute(
+                    "SELECT * FROM research_budget_policy_audit ORDER BY created_at DESC LIMIT ?;",
+                    (max(1, int(limit)),),
+                ).fetchall()
+                return [dict(r) for r in rows]
+        except Exception:
+            return []
+
+    @staticmethod
+    def _validate_policy_values(
+        *,
+        policy_version: str,
+        presets_micro_usd: Dict[str, int],
+        default_company_level: str,
+        max_custom_cap_micro_usd: int,
+        global_daily_limit_micro_usd: int,
+        global_monthly_limit_micro_usd: int,
+        per_request_limit_micro_usd: int,
+    ) -> Tuple[str, Dict[str, int], str]:
+        ver = (policy_version or "").strip()
+        if not ver or len(ver) > 64:
+            raise ValueError("Policy version must be a non-empty string (<= 64 chars).")
+        if not isinstance(presets_micro_usd, dict) or not presets_micro_usd:
+            raise ValueError("At least one company budget preset is required.")
+        clean_presets: Dict[str, int] = {}
+        for k, v in presets_micro_usd.items():
+            name = str(k or "").strip().upper()
+            if not name or name == "CUSTOM":
+                raise ValueError(f"Invalid preset name: {k!r}")
+            val = int(v)
+            if val <= 0 or val > HARD_ABSOLUTE_MAX_CUSTOM_CAP_MICRO_USD:
+                raise ValueError(f"Preset {name} cap ({val} micro-USD) is out of allowed bounds (1..{HARD_ABSOLUTE_MAX_CUSTOM_CAP_MICRO_USD}).")
+            clean_presets[name] = val
+        def_lvl = (default_company_level or "").strip().upper()
+        if def_lvl not in clean_presets:
+            raise ValueError(f"Default company level '{def_lvl}' must exist in presets: {sorted(clean_presets.keys())}.")
+        if max_custom_cap_micro_usd <= 0 or max_custom_cap_micro_usd > HARD_ABSOLUTE_MAX_CUSTOM_CAP_MICRO_USD:
+            raise ValueError(f"max_custom_cap_micro_usd ({max_custom_cap_micro_usd}) out of bounds.")
+        if per_request_limit_micro_usd <= 0 or global_daily_limit_micro_usd <= 0 or global_monthly_limit_micro_usd <= 0:
+            raise ValueError("Global daily, monthly, and per-request limits must be positive integer micro-USD.")
+        if per_request_limit_micro_usd > global_daily_limit_micro_usd:
+            raise ValueError("Per-request limit cannot exceed global daily limit.")
+        if global_daily_limit_micro_usd > global_monthly_limit_micro_usd:
+            raise ValueError("Global daily limit cannot exceed global monthly limit.")
+        return ver, clean_presets, def_lvl
+
+    def save_draft_budget_policy(
+        self,
+        *,
+        policy_version: str,
+        presets_micro_usd: Dict[str, int],
+        default_company_level: str,
+        max_custom_cap_micro_usd: int,
+        allow_custom_authorization: bool = True,
+        global_daily_limit_micro_usd: int = DEFAULT_GLOBAL_DAILY_LIMIT_MICRO_USD,
+        global_monthly_limit_micro_usd: int = DEFAULT_GLOBAL_MONTHLY_LIMIT_MICRO_USD,
+        per_request_limit_micro_usd: int = DEFAULT_PER_REQUEST_LIMIT_MICRO_USD,
+        actor_id: str,
+        reason: str,
+    ) -> Dict[str, Any]:
+        """Validate and persist a DRAFT versioned budget policy without activating it."""
+        if not actor_id or not actor_id.strip():
+            raise ValueError("Authenticated admin actor_id is required.")
+        if not reason or not reason.strip():
+            raise ValueError("Explicit reason is required for policy draft.")
+        ver, clean_presets, def_lvl = self._validate_policy_values(
+            policy_version=policy_version,
+            presets_micro_usd=presets_micro_usd,
+            default_company_level=default_company_level,
+            max_custom_cap_micro_usd=int(max_custom_cap_micro_usd),
+            global_daily_limit_micro_usd=int(global_daily_limit_micro_usd),
+            global_monthly_limit_micro_usd=int(global_monthly_limit_micro_usd),
+            per_request_limit_micro_usd=int(per_request_limit_micro_usd),
+        )
+        now_iso = datetime.now(timezone.utc).isoformat()
+        pid = f"pol_{uuid.uuid4().hex[:12]}"
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                # Supersede any prior unactivated DRAFT
+                conn.execute("UPDATE research_budget_policies SET state = 'ARCHIVED' WHERE state = 'DRAFT';")
+                conn.execute(
+                    """
+                    INSERT INTO research_budget_policies (
+                        policy_id, policy_version, state, default_company_level,
+                        presets_json, max_custom_cap_micro_usd, allow_custom_authorization,
+                        global_daily_limit_micro_usd, global_monthly_limit_micro_usd,
+                        per_request_limit_micro_usd, created_by, activated_by,
+                        reason, created_at, activated_at
+                    ) VALUES (?, ?, 'DRAFT', ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL);
+                    """,
+                    (
+                        pid, ver, def_lvl, json.dumps(clean_presets, sort_keys=True),
+                        int(max_custom_cap_micro_usd), 1 if allow_custom_authorization else 0,
+                        int(global_daily_limit_micro_usd), int(global_monthly_limit_micro_usd),
+                        int(per_request_limit_micro_usd), actor_id.strip(), reason.strip(), now_iso,
+                    ),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO research_budget_policy_audit (
+                        audit_id, policy_id, policy_version, action, actor_id, reason, payload_json, created_at
+                    ) VALUES (?, ?, ?, 'SAVE_DRAFT', ?, ?, ?, ?);
+                    """,
+                    (
+                        f"paud_{uuid.uuid4().hex[:12]}", pid, ver, actor_id.strip(), reason.strip(),
+                        json.dumps({"presets_micro_usd": clean_presets, "default_company_level": def_lvl, "max_custom_cap_micro_usd": int(max_custom_cap_micro_usd)}, sort_keys=True),
+                        now_iso,
+                    ),
+                )
+                row = conn.execute("SELECT * FROM research_budget_policies WHERE policy_id = ?;", (pid,)).fetchone()
+                conn.commit()
+                return self._row_to_policy_dict(row)
+            except Exception:
+                conn.rollback()
+                raise
+
+    def activate_draft_budget_policy(
+        self,
+        *,
+        policy_id: str,
+        actor_id: str,
+        reason: str,
+    ) -> Dict[str, Any]:
+        """
+        Promote a validated DRAFT policy to ACTIVE with audit provenance.
+        NEVER modifies existing research_budget_cycles ceilings or historical reservations!
+        """
+        if not actor_id or not actor_id.strip():
+            raise ValueError("Authenticated admin actor_id is required to activate a policy.")
+        if not reason or not reason.strip():
+            raise ValueError("Explicit activation reason is required.")
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                draft = conn.execute(
+                    "SELECT * FROM research_budget_policies WHERE policy_id = ? AND state = 'DRAFT';",
+                    (policy_id,),
+                ).fetchone()
+                if not draft:
+                    raise ValueError(f"Draft budget policy not found or not in DRAFT state: {policy_id}")
+                d_dict = self._row_to_policy_dict(draft)
+                self._validate_policy_values(
+                    policy_version=d_dict["policy_version"],
+                    presets_micro_usd=d_dict["presets_micro_usd"],
+                    default_company_level=d_dict["default_company_level"],
+                    max_custom_cap_micro_usd=d_dict["max_custom_cap_micro_usd"],
+                    global_daily_limit_micro_usd=d_dict["global_daily_limit_micro_usd"],
+                    global_monthly_limit_micro_usd=d_dict["global_monthly_limit_micro_usd"],
+                    per_request_limit_micro_usd=d_dict["per_request_limit_micro_usd"],
+                )
+                conn.execute("UPDATE research_budget_policies SET state = 'ARCHIVED' WHERE state = 'ACTIVE';")
+                conn.execute(
+                    """
+                    UPDATE research_budget_policies
+                    SET state = 'ACTIVE', activated_by = ?, activated_at = ?
+                    WHERE policy_id = ?;
+                    """,
+                    (actor_id.strip(), now_iso, policy_id),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO research_budget_policy_audit (
+                        audit_id, policy_id, policy_version, action, actor_id, reason, payload_json, created_at
+                    ) VALUES (?, ?, ?, 'ACTIVATE_POLICY', ?, ?, ?, ?);
+                    """,
+                    (
+                        f"paud_{uuid.uuid4().hex[:12]}", policy_id, d_dict["policy_version"],
+                        actor_id.strip(), reason.strip(), json.dumps(d_dict, sort_keys=True), now_iso,
+                    ),
+                )
+                active_row = conn.execute("SELECT * FROM research_budget_policies WHERE policy_id = ?;", (policy_id,)).fetchone()
+                conn.commit()
+                return self._row_to_policy_dict(active_row)
+            except Exception:
+                conn.rollback()
+                raise
+
+    def authorize_custom_cycle_budget(
         self,
         cycle_id: str,
         *,
-        new_level: str,
+        new_cap_micro_usd: int,
         operator_id: str,
         reason: str,
+        new_level: str = "CUSTOM",
     ) -> ResearchBudgetCycle:
         """
-        Explicitly raise an active cycle's cumulative ceiling to EXTENDED or DEEP.
-        Replaces the ceiling (never adds a second independent budget).
-        Rejects unauthenticated actors, downgrades, or ceilings above $0.050.
+        STAB-05C-FIN: Explicitly authorize a custom cumulative ceiling (integer micro-USD)
+        for an active company cycle, subject to active policy max_custom_cap_micro_usd.
+        Replaces cumulative ceiling (includes all historical confirmed & uncertain exposure).
+        Rejects unauthorized actors, negative/invalid/overflowing values, and reductions.
         """
         if not operator_id or not operator_id.strip():
-            raise ValueError("Authenticated operator_id is required for budget upgrade.")
+            raise ValueError("Authenticated operator_id is required for custom budget authorization.")
         if not reason or not reason.strip():
-            raise ValueError("Explicit reason is required for budget upgrade.")
+            raise ValueError("Explicit auditable reason is required for custom budget authorization.")
+        if not isinstance(new_cap_micro_usd, int) or isinstance(new_cap_micro_usd, bool):
+            raise ValueError("new_cap_micro_usd must be an exact integer micro-USD amount.")
 
-        lvl = (new_level or "").upper()
-        if lvl not in BUDGET_LEVELS_MICRO_USD:
-            raise ValueError(f"Unsupported budget level: {new_level!r}")
-        new_cap = BUDGET_LEVELS_MICRO_USD[lvl]
-        if new_cap > MAX_MULTI_AI_CYCLE_MICRO_USD:
-            raise ValueError(f"Requested budget exceeds maximum allowed cycle ceiling (${micro_to_usd(MAX_MULTI_AI_CYCLE_MICRO_USD):.3f}).")
+        active_pol = self.get_active_budget_policy()
+        if not active_pol.get("allow_custom_authorization", True) and new_level.upper() == "CUSTOM":
+            raise ValueError("Custom company budget authorization is disabled by the active financial policy.")
+        max_allowed = min(
+            int(active_pol.get("max_custom_cap_micro_usd", DEFAULT_MAX_CUSTOM_CAP_MICRO_USD)),
+            HARD_ABSOLUTE_MAX_CUSTOM_CAP_MICRO_USD,
+        )
+        if new_cap_micro_usd <= 0:
+            raise ValueError("Requested budget ceiling must be strictly positive.")
+        if new_cap_micro_usd > max_allowed:
+            raise ValueError(
+                f"Requested ceiling (${micro_to_usd(new_cap_micro_usd):.6f}) exceeds active policy maximum "
+                f"(${micro_to_usd(max_allowed):.6f})."
+            )
+
+        lvl = (new_level or "CUSTOM").strip().upper()
+        pol_ver = active_pol.get("policy_version") or LEGACY_POLICY_VERSION
 
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE;")
@@ -566,47 +958,105 @@ class ResearchBudgetStore:
                 if not row:
                     raise ValueError(f"Research budget cycle not found: {cycle_id}")
                 if row["status"] != "ACTIVE":
-                    raise ValueError(f"Cannot upgrade non-active cycle '{cycle_id}' (status={row['status']}).")
+                    raise ValueError(f"Cannot authorize budget on non-active cycle '{cycle_id}' (status={row['status']}).")
 
                 prev_level = row["budget_level"]
                 prev_cap = int(row["authorized_cap_micro_usd"])
-                if new_cap <= prev_cap:
+                # Compute protected exposure (confirmed + active reserved + historical uncertain)
+                res_rows = conn.execute(
+                    "SELECT status, estimated_max_micro_usd, confirmed_micro_usd FROM research_attempt_reservations WHERE cycle_id = ?;",
+                    (cycle_id,),
+                ).fetchall()
+                conf_sum = int(row["legacy_confirmed_micro_usd"] or 0) + sum(
+                    int(r["confirmed_micro_usd"] or 0) for r in res_rows if r["status"] == RESERVATION_CONFIRMED
+                )
+                unsettled_sum = sum(
+                    int(r["estimated_max_micro_usd"] or 0)
+                    for r in res_rows
+                    if r["status"] in (RESERVATION_RESERVED, RESERVATION_UNCERTAIN_USAGE)
+                )
+                protected_exposure = conf_sum + unsettled_sum
+
+                if new_cap_micro_usd <= prev_cap:
                     raise ValueError(
-                        f"New budget ceiling ({lvl} / ${micro_to_usd(new_cap):.3f}) must exceed current ceiling "
-                        f"({prev_level} / ${micro_to_usd(prev_cap):.3f})."
+                        f"New cumulative ceiling (${micro_to_usd(new_cap_micro_usd):.6f}) must exceed current ceiling "
+                        f"(${micro_to_usd(prev_cap):.6f})."
+                    )
+                if new_cap_micro_usd < protected_exposure:
+                    raise ValueError(
+                        f"New cumulative ceiling (${micro_to_usd(new_cap_micro_usd):.6f}) cannot be below protected "
+                        f"historical exposure (${micro_to_usd(protected_exposure):.6f})."
                     )
 
                 now_iso = datetime.now(timezone.utc).isoformat()
-                conn.execute(
-                    """
-                    UPDATE research_budget_cycles
-                    SET budget_level = ?, authorized_cap_micro_usd = ?, updated_at = ?
-                    WHERE cycle_id = ?;
-                    """,
-                    (lvl, new_cap, now_iso, cycle_id),
-                )
-                conn.execute(
-                    """
-                    INSERT INTO research_budget_authorizations (
-                        auth_event_id, cycle_id, candidate_id,
-                        previous_level, new_level,
-                        previous_cap_micro_usd, new_cap_micro_usd,
-                        operator_id, reason, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-                    """,
-                    (
-                        f"bauth_{uuid.uuid4().hex[:12]}",
-                        cycle_id,
-                        row["candidate_id"],
-                        prev_level,
-                        lvl,
-                        prev_cap,
-                        new_cap,
-                        operator_id.strip(),
-                        reason.strip(),
-                        now_iso,
-                    ),
-                )
+                cyc_cols = {r[1] for r in conn.execute("PRAGMA table_info(research_budget_cycles);").fetchall()}
+                if "policy_version" in cyc_cols:
+                    conn.execute(
+                        """
+                        UPDATE research_budget_cycles
+                        SET budget_level = ?, authorized_cap_micro_usd = ?, policy_version = ?, updated_at = ?
+                        WHERE cycle_id = ?;
+                        """,
+                        (lvl, new_cap_micro_usd, pol_ver, now_iso, cycle_id),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE research_budget_cycles
+                        SET budget_level = ?, authorized_cap_micro_usd = ?, updated_at = ?
+                        WHERE cycle_id = ?;
+                        """,
+                        (lvl, new_cap_micro_usd, now_iso, cycle_id),
+                    )
+
+                auth_cols = {r[1] for r in conn.execute("PRAGMA table_info(research_budget_authorizations);").fetchall()}
+                if "policy_version" in auth_cols:
+                    conn.execute(
+                        """
+                        INSERT INTO research_budget_authorizations (
+                            auth_event_id, cycle_id, candidate_id,
+                            previous_level, new_level,
+                            previous_cap_micro_usd, new_cap_micro_usd,
+                            operator_id, reason, created_at, policy_version
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                        """,
+                        (
+                            f"bauth_{uuid.uuid4().hex[:12]}",
+                            cycle_id,
+                            row["candidate_id"],
+                            prev_level,
+                            lvl,
+                            prev_cap,
+                            new_cap_micro_usd,
+                            operator_id.strip(),
+                            reason.strip(),
+                            now_iso,
+                            pol_ver,
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO research_budget_authorizations (
+                            auth_event_id, cycle_id, candidate_id,
+                            previous_level, new_level,
+                            previous_cap_micro_usd, new_cap_micro_usd,
+                            operator_id, reason, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                        """,
+                        (
+                            f"bauth_{uuid.uuid4().hex[:12]}",
+                            cycle_id,
+                            row["candidate_id"],
+                            prev_level,
+                            lvl,
+                            prev_cap,
+                            new_cap_micro_usd,
+                            operator_id.strip(),
+                            reason.strip(),
+                            now_iso,
+                        ),
+                    )
                 updated = conn.execute(
                     "SELECT * FROM research_budget_cycles WHERE cycle_id = ?;",
                     (cycle_id,),
@@ -616,6 +1066,36 @@ class ResearchBudgetStore:
             except Exception:
                 conn.rollback()
                 raise
+
+    def upgrade_cycle_budget(
+        self,
+        cycle_id: str,
+        *,
+        new_level: str,
+        operator_id: str,
+        reason: str,
+    ) -> ResearchBudgetCycle:
+        """
+        Explicitly raise an active cycle's cumulative ceiling to a preset level
+        defined in the active versioned budget policy (or preserved legacy tier).
+        Replaces the ceiling (never adds a second independent budget).
+        """
+        lvl = (new_level or "").strip().upper()
+        active_pol = self.get_active_budget_policy()
+        presets = dict(active_pol.get("presets_micro_usd") or BUDGET_LEVELS_MICRO_USD)
+        if lvl in presets:
+            new_cap = int(presets[lvl])
+        elif lvl in BUDGET_LEVELS_MICRO_USD:
+            new_cap = int(BUDGET_LEVELS_MICRO_USD[lvl])
+        else:
+            raise ValueError(f"Unsupported budget level: {new_level!r}")
+        return self.authorize_custom_cycle_budget(
+            cycle_id,
+            new_cap_micro_usd=new_cap,
+            operator_id=operator_id,
+            reason=reason,
+            new_level=lvl,
+        )
 
     def start_new_cycle(
         self,
@@ -1543,6 +2023,11 @@ class ResearchBudgetStore:
                     if estimated_next_attempt_micro_usd > 0 and legacy_conf + estimated_next_attempt_micro_usd > eff_cap
                     else None
                 )
+                active_pol = self.get_active_budget_policy()
+                presets_sorted = sorted(
+                    ((k, int(v)) for k, v in (active_pol.get("presets_micro_usd") or BUDGET_LEVELS_MICRO_USD).items()),
+                    key=lambda kv: kv[1],
+                )
                 return {
                     "cycle_id": None,
                     "candidate_id": candidate_id,
@@ -1551,6 +2036,10 @@ class ResearchBudgetStore:
                     "authorized_cap_usd": micro_to_usd(eff_cap),
                     "confirmed_cost_micro_usd": legacy_conf,
                     "confirmed_cost_usd": micro_to_usd(legacy_conf),
+                    "active_reserved_micro_usd": 0,
+                    "active_reserved_usd": 0.0,
+                    "historical_uncertain_micro_usd": 0,
+                    "historical_uncertain_usd": 0.0,
                     "unsettled_potential_micro_usd": 0,
                     "unsettled_potential_usd": 0.0,
                     "available_budget_micro_usd": avail,
@@ -1576,6 +2065,19 @@ class ResearchBudgetStore:
                         "pending_uncertain_reservations": [],
                         "active_approvals": [],
                     },
+                    "active_policy_version": active_pol.get("policy_version", LEGACY_POLICY_VERSION),
+                    "allow_custom_authorization": bool(active_pol.get("allow_custom_authorization", True)),
+                    "max_custom_cap_micro_usd": int(active_pol.get("max_custom_cap_micro_usd", DEFAULT_MAX_CUSTOM_CAP_MICRO_USD)),
+                    "max_custom_cap_usd": micro_to_usd(int(active_pol.get("max_custom_cap_micro_usd", DEFAULT_MAX_CUSTOM_CAP_MICRO_USD))),
+                    "active_policy_presets": [
+                        {
+                            "level": k,
+                            "cap_micro_usd": v,
+                            "cap_usd": micro_to_usd(v),
+                            "eligible_upgrade": v > eff_cap,
+                        }
+                        for k, v in presets_sorted
+                    ],
                 }
 
             cycle = _row_to_cycle(row)
@@ -1636,6 +2138,42 @@ class ResearchBudgetStore:
                 "pending_uncertain_reservations": unc_rows,
                 "active_approvals": appr_rows,
             }
+            # STAB-05C-FIN: Separate active reserved vs historical uncertain + attach versioned policy metadata
+            res_bd = conn.execute(
+                """
+                SELECT status, COALESCE(SUM(estimated_max_micro_usd), 0) AS s
+                FROM research_attempt_reservations
+                WHERE cycle_id = ? AND status IN ('RESERVED', 'UNCERTAIN_USAGE')
+                GROUP BY status;
+                """,
+                (cycle.cycle_id,),
+            ).fetchall()
+            bd_map = {r["status"]: int(r["s"] or 0) for r in res_bd}
+            active_res_m = bd_map.get(RESERVATION_RESERVED, 0)
+            hist_unc_m = bd_map.get(RESERVATION_UNCERTAIN_USAGE, 0)
+            active_pol = self.get_active_budget_policy()
+            presets_sorted = sorted(
+                ((k, int(v)) for k, v in (active_pol.get("presets_micro_usd") or BUDGET_LEVELS_MICRO_USD).items()),
+                key=lambda kv: kv[1],
+            )
+            cur_cap_m = int(status.get("authorized_cap_micro_usd") or 0)
+            status["active_reserved_micro_usd"] = active_res_m
+            status["active_reserved_usd"] = micro_to_usd(active_res_m)
+            status["historical_uncertain_micro_usd"] = hist_unc_m
+            status["historical_uncertain_usd"] = micro_to_usd(hist_unc_m)
+            status["active_policy_version"] = active_pol.get("policy_version", LEGACY_POLICY_VERSION)
+            status["allow_custom_authorization"] = bool(active_pol.get("allow_custom_authorization", True))
+            status["max_custom_cap_micro_usd"] = int(active_pol.get("max_custom_cap_micro_usd", DEFAULT_MAX_CUSTOM_CAP_MICRO_USD))
+            status["max_custom_cap_usd"] = micro_to_usd(status["max_custom_cap_micro_usd"])
+            status["active_policy_presets"] = [
+                {
+                    "level": k,
+                    "cap_micro_usd": v,
+                    "cap_usd": micro_to_usd(v),
+                    "eligible_upgrade": v > cur_cap_m,
+                }
+                for k, v in presets_sorted
+            ]
             return status
 
     def consume_auth_nonce(

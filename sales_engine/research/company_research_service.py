@@ -372,7 +372,8 @@ DISALLOWED_ADDRESS_WORDS = {
     "ingegnere", "architetto", "specialist", "stage", "tirocinio", "cookie",
     "privacy", "policy", "servizi", "progetti", "contatti", "chi siamo",
     "newsletter", "richiedi", "scopri di", "invia", "curriculum", "cv",
-    "opportunità", "opportunita", "leggi tutto", "read more"
+    "opportunità", "opportunita", "leggi tutto", "read more",
+    "anno:", "luogo:", "stato:", "committente:", "superficie:"
 }
 
 

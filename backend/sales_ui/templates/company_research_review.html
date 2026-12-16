@@ -758,7 +758,8 @@ function rrUpdateNormTarget(rawVal) {
     <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.5rem;">
       <div style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
         <strong style="color: var(--text-primary);">💰 Durable Research Budget</strong>
-        <span class="badge" style="background-color: #0f766e; color: #fff;">Tier: {{ bv.budget_level }} (${{ "%.3f"|format(bv.authorized_cap_usd) }} Ceiling)</span>
+        <span class="badge" style="background-color: #0f766e; color: #fff;">Tier: {{ bv.budget_level }} (${{ "%.3f"|format(bv.authorized_cap_usd) }} Cumulative Ceiling)</span>
+        <span class="badge" style="background-color: #334155; color: #e2e8f0;" id="budgetPolicyVersionBadge">Policy: {{ bv.active_policy_version or 'v1_legacy_baseline' }}</span>
         <span style="color: var(--text-secondary);">Cycle: <code>{{ bv.cycle_id or 'Not started (STANDARD default)' }}</code></span>
         {% if bv.budget_exhaustion_reason %}
         <span class="badge" style="background-color: #b91c1c; color: #fff;">{{ bv.budget_exhaustion_reason }}</span>
@@ -769,31 +770,59 @@ function rrUpdateNormTarget(rawVal) {
       </div>
       <div style="color: var(--text-secondary);">
         {% if bv.next_eligible_budget_tier %}
-        Next Eligible Tier: <strong>{{ bv.next_eligible_budget_tier }}</strong>
+        Next Eligible Preset: <strong>{{ bv.next_eligible_budget_tier }}</strong>
+        {% elif bv.allow_custom_authorization and (bv.authorized_cap_micro_usd or 0) < (bv.max_custom_cap_micro_usd or 0) %}
+        Custom Cumulative Ceiling available up to <strong>${{ "%.3f"|format(bv.max_custom_cap_usd or 0.50) }}</strong>
         {% else %}
         <strong>Maximum ceiling (${{ "%.3f"|format(bv.authorized_cap_usd) }} / {{ bv.budget_level }}) reached</strong>
         {% endif %}
       </div>
     </div>
 
-    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 0.5rem; margin-bottom: 0.55rem;">
+    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); gap: 0.5rem; margin-bottom: 0.55rem;">
       <div style="padding: 0.45rem 0.6rem; border-radius: 4px; border: 1px solid var(--border-color); background: var(--bg-card);">
         <div style="color: var(--text-secondary); font-size: 0.72rem;">Confirmed API Cost</div>
         <strong style="color: var(--text-primary);">${{ "%.6f"|format(bv.confirmed_cost_usd) }}</strong>
       </div>
       <div style="padding: 0.45rem 0.6rem; border-radius: 4px; border: 1px solid var(--border-color); background: var(--bg-card);">
-        <div style="color: var(--text-secondary); font-size: 0.72rem;">Reserved / Uncertain Exposure (Not Confirmed)</div>
-        <strong style="color: {% if bv.unsettled_potential_micro_usd > 0 %}#f59e0b{% else %}var(--text-primary){% endif %};">${{ "%.6f"|format(bv.unsettled_potential_usd) }}</strong>
+        <div style="color: var(--text-secondary); font-size: 0.72rem;">Active Reserved Exposure</div>
+        <strong style="color: {% if (bv.active_reserved_micro_usd or 0) > 0 %}#38bdf8{% else %}var(--text-primary){% endif %};">${{ "%.6f"|format(bv.active_reserved_usd or 0.0) }}</strong>
       </div>
       <div style="padding: 0.45rem 0.6rem; border-radius: 4px; border: 1px solid var(--border-color); background: var(--bg-card);">
-        <div style="color: var(--text-secondary); font-size: 0.72rem;">Available Budget</div>
+        <div style="color: var(--text-secondary); font-size: 0.72rem;">Historical Uncertain Exposure (Billing UNKNOWN)</div>
+        <strong style="color: {% if (bv.historical_uncertain_micro_usd or bv.unsettled_potential_micro_usd or 0) > 0 %}#f59e0b{% else %}var(--text-primary){% endif %};">${{ "%.6f"|format(bv.historical_uncertain_usd if bv.historical_uncertain_usd is defined else bv.unsettled_potential_usd) }}</strong>
+      </div>
+      <div style="padding: 0.45rem 0.6rem; border-radius: 4px; border: 1px solid var(--border-color); background: var(--bg-card);">
+        <div style="color: var(--text-secondary); font-size: 0.72rem;">Remaining Authorization</div>
         <strong style="color: {% if bv.available_budget_micro_usd <= 0 %}#ef4444{% else %}#22c55e{% endif %};">${{ "%.6f"|format(bv.available_budget_usd) }}</strong>
       </div>
       <div style="padding: 0.45rem 0.6rem; border-radius: 4px; border: 1px solid var(--border-color); background: var(--bg-card);">
-        <div style="color: var(--text-secondary); font-size: 0.72rem;">Estimated Next-Attempt Cost</div>
+        <div style="color: var(--text-secondary); font-size: 0.72rem;">Est. Next-Attempt Cost</div>
         <strong style="color: var(--text-primary);">~${{ "%.6f"|format(bv.estimated_next_attempt_usd) }}</strong>
       </div>
+      {% if analysis_preflight %}
+      <div style="padding: 0.45rem 0.6rem; border-radius: 4px; border: 1px solid var(--border-color); background: var(--bg-card);">
+        <div style="color: var(--text-secondary); font-size: 0.72rem;">Est. Remaining-Plan Cost ({{ analysis_preflight.pending_chunks_count if analysis_preflight.pending_chunks_count is defined else analysis_preflight.chunks_count }} ch)</div>
+        <strong style="color: var(--text-primary);">~${{ "%.6f"|format(analysis_preflight.estimated_remaining_plan_usd if analysis_preflight.estimated_remaining_plan_usd is defined else (analysis_preflight.estimated_full_plan_usd or 0.0)) }}</strong>
+      </div>
+      <div style="padding: 0.45rem 0.6rem; border-radius: 4px; border: 1px solid var(--border-color); background: var(--bg-card);">
+        <div style="color: var(--text-secondary); font-size: 0.72rem;">Est. Max Bounded Retry Exposure</div>
+        <strong style="color: var(--text-primary);">~${{ "%.6f"|format(analysis_preflight.estimated_max_retry_exposure_usd or 0.0) }}</strong>
+      </div>
+      <div style="padding: 0.45rem 0.6rem; border-radius: 4px; border: 1px solid var(--border-color); background: var(--bg-card);">
+        <div style="color: var(--text-secondary); font-size: 0.72rem;">Recommended Additional Auth</div>
+        <strong style="color: {% if (analysis_preflight.recommended_additional_auth_micro_usd or 0) > 0 %}#f59e0b{% else %}#22c55e{% endif %};">${{ "%.6f"|format(analysis_preflight.recommended_additional_auth_usd or 0.0) }}</strong>
+      </div>
+      {% endif %}
     </div>
+
+    {% if analysis_preflight and (analysis_preflight.recommended_additional_auth_micro_usd or 0) > 0 %}
+    <div id="unaffordablePlanNotice" style="margin-bottom: 0.5rem; padding: 0.45rem 0.65rem; border-radius: 4px; border: 1px solid #d97706; background: rgba(217, 119, 6, 0.12); color: var(--text-primary);">
+      ⚠️ <strong>Full Remaining Plan Exceeds Current Company Authorization:</strong>
+      Remaining plan (~${{ "%.6f"|format(analysis_preflight.estimated_remaining_plan_usd or 0.0) }}) exceeds available budget (${{ "%.6f"|format(bv.available_budget_usd) }}) by ~${{ "%.6f"|format(analysis_preflight.recommended_additional_auth_usd or 0.0) }}.
+      <span style="color: var(--text-secondary);">Explicit operator choices (no silent automatic decision): (A) Continue only the affordable portion, (B) Authorize a higher cumulative company ceiling below, (C) Reduce selected evidence, (D) Switch to another eligible provider, or (E) Cancel.</span>
+    </div>
+    {% endif %}
 
     {% if bv.cooldown_active %}
     <div id="geminiCooldownNotice" style="margin-bottom: 0.5rem; padding: 0.45rem 0.65rem; border-radius: 4px; border: 1px solid #b45309; background: rgba(180, 83, 9, 0.14); color: var(--text-primary);">
@@ -803,56 +832,60 @@ function rrUpdateNormTarget(rawVal) {
     </div>
     {% endif %}
 
-    <!-- Adaptive Budget Upgrade Controls (STANDARD -> EXTENDED $0.025 -> DEEP $0.050 max) -->
+    <!-- Adaptive Budget Preset & Custom Cumulative Ceiling Controls -->
     <div style="display: flex; align-items: center; flex-wrap: wrap; gap: 0.6rem; padding-top: 0.45rem; border-top: 1px dashed var(--border-color);">
-      {% if bv.budget_level == 'STANDARD' %}
-      {% set new_avail_ext = [0.0, 0.025 - bv.confirmed_cost_usd - bv.unsettled_potential_usd]|max %}
-      <form method="POST" action="/sales/candidates/{{ candidate.candidate_id }}/research/budget-upgrade" style="display: inline-flex; align-items: center; gap: 0.35rem; flex-wrap: wrap;" id="formUpgradeExtended" onsubmit="return confirm('Confirm Cumulative Research Budget Upgrade to EXTENDED ($0.025)?\n\nCurrent Ceiling: ${{ "%.3f"|format(bv.authorized_cap_usd) }} ({{ bv.budget_level }})\nProposed New Ceiling: $0.025 (EXTENDED)\nConfirmed Previous Cost: ${{ "%.6f"|format(bv.confirmed_cost_usd) }}\nOutstanding Reserved Exposure: ${{ "%.6f"|format(bv.unsettled_potential_usd) }}\nNew Remaining Available Budget: ${{ "%.6f"|format(new_avail_ext) }}\n\nNote: This replaces the cumulative ceiling and does NOT dispatch any Gemini request.');">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <input type="hidden" name="target_level" value="EXTENDED">
-        <input type="hidden" name="expected_cycle_id" value="{{ bv.cycle_id or '' }}">
-        <input type="hidden" name="expected_level" value="{{ bv.budget_level }}">
-        <input type="hidden" name="confirm_upgrade" value="CONFIRM">
-        <input type="text" name="reason" required placeholder="Upgrade reason..." value="Operator approved EXTENDED research tier" style="font-size: 0.76rem; padding: 0.25rem 0.45rem; border-radius: 4px; border: 1px solid var(--border-color); background: var(--bg-input); color: var(--text-primary); width: 205px;">
-        <button type="submit" class="btn btn-secondary" id="btnUpgradeExtended" style="font-size: 0.76rem; padding: 0.3rem 0.65rem; font-weight: 600;">
-          ⬆️ Increase Budget to $0.025
-        </button>
-      </form>
-      {% endif %}
+      {% set active_presets = bv.active_policy_presets or [
+        {'level': 'STANDARD', 'cap_micro_usd': 10000},
+        {'level': 'EXTENDED', 'cap_micro_usd': 25000},
+        {'level': 'DEEP', 'cap_micro_usd': 50000},
+        {'level': 'ADVANCED_MULTI_AI', 'cap_micro_usd': 150000}
+      ] %}
+      {% set ns_up = namespace(shown=0) %}
+      {% for p_item in active_presets %}
+        {% set p_name = p_item.level %}
+        {% set p_micro = p_item.cap_micro_usd %}
+        {% if p_micro > (bv.authorized_cap_micro_usd or 0) %}
+          {% set ns_up.shown = ns_up.shown + 1 %}
+          {% set p_usd = p_micro / 1000000.0 %}
+          {% set new_avail_p = [0.0, p_usd - bv.confirmed_cost_usd - bv.unsettled_potential_usd]|max %}
+          {% set form_id = 'formUpgradeExtended' if p_name == 'EXTENDED' else ('formUpgradeDeep' if p_name == 'DEEP' else ('formUpgradeMultiAI' if p_name == 'ADVANCED_MULTI_AI' else 'formUpgradePreset_' ~ p_name)) %}
+          {% set btn_id = 'btnUpgradeExtended' if p_name == 'EXTENDED' else ('btnUpgradeDeep' if p_name == 'DEEP' else ('btnUpgradeMultiAI' if p_name == 'ADVANCED_MULTI_AI' else 'btnUpgradePreset_' ~ p_name)) %}
+          <form method="POST" action="/sales/candidates/{{ candidate.candidate_id }}/research/budget-upgrade" style="display: inline-flex; align-items: center; gap: 0.35rem; flex-wrap: wrap;" id="{{ form_id }}" onsubmit="return confirm('Confirm Cumulative Research Budget Upgrade to {{ p_name }} (${{ "%.3f"|format(p_usd) }})?\n\nCurrent Ceiling: ${{ "%.3f"|format(bv.authorized_cap_usd) }} ({{ bv.budget_level }})\nProposed New Cumulative Ceiling: ${{ "%.3f"|format(p_usd) }} ({{ p_name }})\nConfirmed Previous Cost: ${{ "%.6f"|format(bv.confirmed_cost_usd) }}\nOutstanding Reserved/Uncertain Exposure: ${{ "%.6f"|format(bv.unsettled_potential_usd) }}\nNew Remaining Available Budget: ${{ "%.6f"|format(new_avail_p) }}\n\nIMPORTANT: This cumulative ceiling INCLUDES all historical confirmed and uncertain exposure. It does NOT dispatch any provider request.');">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="target_level" value="{{ p_name }}">
+            <input type="hidden" name="expected_cycle_id" value="{{ bv.cycle_id or '' }}">
+            <input type="hidden" name="expected_level" value="{{ bv.budget_level }}">
+            <input type="hidden" name="confirm_upgrade" value="CONFIRM">
+            <input type="text" name="reason" required placeholder="Upgrade reason..." value="Operator approved {{ p_name }} research tier" style="font-size: 0.76rem; padding: 0.25rem 0.45rem; border-radius: 4px; border: 1px solid var(--border-color); background: var(--bg-input); color: var(--text-primary); width: 205px;">
+            <button type="submit" class="btn btn-secondary" id="{{ btn_id }}" style="font-size: 0.76rem; padding: 0.3rem 0.65rem; font-weight: 600;">
+              ⬆️ Increase Budget to ${{ "%.3f"|format(p_usd) }} ({{ p_name }})
+            </button>
+          </form>
+        {% endif %}
+      {% endfor %}
 
-      {% if bv.budget_level in ('STANDARD', 'EXTENDED') %}
-      {% set new_avail_deep = [0.0, 0.050 - bv.confirmed_cost_usd - bv.unsettled_potential_usd]|max %}
-      <form method="POST" action="/sales/candidates/{{ candidate.candidate_id }}/research/budget-upgrade" style="display: inline-flex; align-items: center; gap: 0.35rem; flex-wrap: wrap;" id="formUpgradeDeep" onsubmit="return confirm('Confirm Cumulative Research Budget Upgrade to DEEP ($0.050)?\n\nCurrent Ceiling: ${{ "%.3f"|format(bv.authorized_cap_usd) }} ({{ bv.budget_level }})\nProposed New Ceiling: $0.050 (DEEP)\nConfirmed Previous Cost: ${{ "%.6f"|format(bv.confirmed_cost_usd) }}\nOutstanding Reserved Exposure: ${{ "%.6f"|format(bv.unsettled_potential_usd) }}\nNew Remaining Available Budget: ${{ "%.6f"|format(new_avail_deep) }}\n\nNote: This replaces the cumulative ceiling and does NOT dispatch any provider request.');">
+      {% if bv.allow_custom_authorization and (bv.authorized_cap_micro_usd or 0) < (bv.max_custom_cap_micro_usd or 500000) %}
+      <form method="POST" action="/sales/candidates/{{ candidate.candidate_id }}/research/budget-upgrade" style="display: inline-flex; align-items: center; gap: 0.35rem; flex-wrap: wrap; padding: 0.35rem 0.5rem; border-radius: 4px; border: 1px solid var(--border-color); background: var(--bg-card);" id="formUpgradeCustom" onsubmit="return confirm('Confirm Custom Cumulative Research Ceiling?\n\nIMPORTANT: The new ceiling INCLUDES all historical confirmed (${{ "%.6f"|format(bv.confirmed_cost_usd) }}) and uncertain (${{ "%.6f"|format(bv.unsettled_potential_usd) }}) exposure. It is NOT an additional independent spending allowance, and does NOT dispatch any provider request.');">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <input type="hidden" name="target_level" value="DEEP">
+        <input type="hidden" name="target_level" value="CUSTOM">
         <input type="hidden" name="expected_cycle_id" value="{{ bv.cycle_id or '' }}">
         <input type="hidden" name="expected_level" value="{{ bv.budget_level }}">
         <input type="hidden" name="confirm_upgrade" value="CONFIRM">
-        <input type="text" name="reason" required placeholder="Upgrade reason..." value="Operator approved DEEP research tier" style="font-size: 0.76rem; padding: 0.25rem 0.45rem; border-radius: 4px; border: 1px solid var(--border-color); background: var(--bg-input); color: var(--text-primary); width: 205px;">
-        <button type="submit" class="btn btn-secondary" id="btnUpgradeDeep" style="font-size: 0.76rem; padding: 0.3rem 0.65rem; font-weight: 600;">
-          ⬆️ Increase Budget to $0.050
+        <label for="inputCustomCapUsd" style="font-size: 0.74rem; color: var(--text-secondary); font-weight: 600;">Custom Cumulative Ceiling (USD, max ${{ "%.3f"|format(bv.max_custom_cap_usd or 0.50) }}):</label>
+        <input type="number" id="inputCustomCapUsd" name="custom_cap_usd" step="0.001" min="{{ "%.3f"|format((bv.authorized_cap_usd or 0.01) + 0.001) }}" max="{{ "%.3f"|format(bv.max_custom_cap_usd or 0.50) }}" required placeholder="e.g. 0.250" style="font-size: 0.76rem; padding: 0.25rem 0.4rem; border-radius: 4px; border: 1px solid var(--border-color); background: var(--bg-input); color: var(--text-primary); width: 92px;">
+        <input type="text" name="reason" required placeholder="Audit reason for custom ceiling..." value="Operator authorized custom cumulative ceiling" style="font-size: 0.76rem; padding: 0.25rem 0.45rem; border-radius: 4px; border: 1px solid var(--border-color); background: var(--bg-input); color: var(--text-primary); width: 215px;">
+        <button type="submit" class="btn btn-secondary" id="btnUpgradeCustom" style="font-size: 0.76rem; padding: 0.3rem 0.65rem; font-weight: 600;">
+          ✍️ Authorize Custom Ceiling
         </button>
       </form>
-      {% endif %}
-
-      {% if bv.budget_level in ('STANDARD', 'EXTENDED', 'DEEP') %}
-      {% set new_avail_multi = [0.0, 0.150 - bv.confirmed_cost_usd - bv.unsettled_potential_usd]|max %}
-      <form method="POST" action="/sales/candidates/{{ candidate.candidate_id }}/research/budget-upgrade" style="display: inline-flex; align-items: center; gap: 0.35rem; flex-wrap: wrap;" id="formUpgradeMultiAI" onsubmit="return confirm('Confirm Cumulative Research Budget Upgrade to ADVANCED_MULTI_AI ($0.150 MAX)?\n\nCurrent Ceiling: ${{ "%.3f"|format(bv.authorized_cap_usd) }} ({{ bv.budget_level }})\nProposed New Ceiling: $0.150 (ADVANCED_MULTI_AI — Maximum Cumulative Across All Providers)\nConfirmed Previous Cost: ${{ "%.6f"|format(bv.confirmed_cost_usd) }}\nOutstanding Reserved Exposure: ${{ "%.6f"|format(bv.unsettled_potential_usd) }}\nNew Remaining Available Budget: ${{ "%.6f"|format(new_avail_multi) }}\n\nNote: This replaces the cumulative ceiling and does NOT dispatch any provider request.');">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <input type="hidden" name="target_level" value="ADVANCED_MULTI_AI">
-        <input type="hidden" name="expected_cycle_id" value="{{ bv.cycle_id or '' }}">
-        <input type="hidden" name="expected_level" value="{{ bv.budget_level }}">
-        <input type="hidden" name="confirm_upgrade" value="CONFIRM">
-        <input type="text" name="reason" required placeholder="Upgrade reason..." value="Operator approved ADVANCED_MULTI_AI research tier" style="font-size: 0.76rem; padding: 0.25rem 0.45rem; border-radius: 4px; border: 1px solid var(--border-color); background: var(--bg-input); color: var(--text-primary); width: 205px;">
-        <button type="submit" class="btn btn-secondary" id="btnUpgradeMultiAI" style="font-size: 0.76rem; padding: 0.3rem 0.65rem; font-weight: 600;">
-          ⬆️ Increase Budget to $0.150 (ADVANCED_MULTI_AI)
-        </button>
-      </form>
-      {% else %}
+      {% elif ns_up.shown == 0 %}
       <span style="color: var(--text-secondary);">
-        ℹ️ Maximum authorized cumulative research ceiling ($0.150 / ADVANCED_MULTI_AI) reached. Cycles are never silently reset or escalated.
+        ℹ️ Maximum authorized cumulative research ceiling (${{ "%.3f"|format(bv.authorized_cap_usd) }} / {{ bv.budget_level }}) reached. Cycles are never silently reset or escalated.
       </span>
       {% endif %}
+      <div style="width: 100%; font-size: 0.72rem; color: var(--text-secondary);">
+        ℹ️ Cumulative ceiling includes all historical confirmed and uncertain exposure for this company cycle (never resets across provider, model, snapshot, or mode changes). Authorizing a new ceiling never dispatches an AI request automatically.
+      </div>
     </div>
 
     <!-- Review Uncertain Attempt Panel (Mission 5) -->
