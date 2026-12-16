@@ -388,6 +388,13 @@ def is_valid_italian_address(addr_str: str) -> bool:
     """
     if not addr_str or len(addr_str) < 8 or len(addr_str) > 130:
         return False
+    # Reject ISO-8601 CMS timestamps (e.g. '2022-06-24T10:04:14+02:00'), email tokens, or URLs
+    if re.search(r"\b\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}(?::\d{2})?(?:[+-]\d{2}:?\d{2}|Z)?)?\b", addr_str):
+        return False
+    if "@" in addr_str or re.search(r"\b(?:https?://|www\.|mailto:)\b", addr_str, re.IGNORECASE):
+        return False
+    if re.search(r"(?:^|\s)(?:info|pec|contatti|email|telefono)\s*$", addr_str.strip(), re.IGNORECASE):
+        return False
     addr_lower = addr_str.lower()
     for bad_w in DISALLOWED_ADDRESS_WORDS:
         if bad_w in addr_lower:
@@ -396,8 +403,9 @@ def is_valid_italian_address(addr_str: str) -> bool:
     has_street_type = bool(re.search(r"\b(?:via|viale|corso|piazza|strada|vicolo|largo|piazzale|borgo|contrada)\b", addr_lower))
     if not has_street_type:
         return False
-    # Must have a civic number or 5-digit CAP
-    has_civic_number = bool(re.search(r"\b\d{1,4}(?:\s*[-/]\s*[A-Za-z0-9]+|\s*[A-Za-z])?\b", addr_str))
+    # Must have a civic number or 5-digit CAP (excluding 4-digit years like 2022)
+    addr_no_years = re.sub(r"\b(?:19|20)\d{2}\b", "", addr_str)
+    has_civic_number = bool(re.search(r"\b\d{1,4}(?:\s*[-/]\s*[A-Za-z0-9]+|\s*[A-Za-z])?\b", addr_no_years))
     has_cap = bool(re.search(r"\b\d{5}\b", addr_str))
     return has_civic_number or has_cap
 
@@ -724,48 +732,70 @@ def extract_deterministic_facts(
         # -------------------------------------------------------------
         # 5. Coherent Multiline Address Block Extraction
         # -------------------------------------------------------------
+        # Never treat project/portfolio pages as company headquarters evidence (ST12-07/08/09)
+        pt_norm = (p.page_type or "").strip().lower()
+        url_low = (p.url or "").lower()
+        is_project_or_portfolio_page = (
+            pt_norm == "projects"
+            or any(seg in url_low for seg in ("/progetti", "/progetto", "/portfolio", "/portfolio_category", "/projects", "/opere", "/realizzazioni"))
+        )
+        # Strip ISO-8601 CMS timestamps & email addresses before address regex matching to prevent metadata contamination
+        addr_scan_text = re.sub(
+            r"\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:[+-]\d{2}:?\d{2}|Z)?\b",
+            "\n",
+            text,
+        )
+        addr_scan_text = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "\n", addr_scan_text)
+
         # Match street + optional newline/comma/space + postal code (CAP) + city + optional province
-        # e.g.: 'via Roma 130\n30030 Pianiga (VE)' or 'via Roma 130 30030 Pianiga (VE)'
+        # e.g.: 'via Roma 130\n30030 Pianiga (VE)' or 'Via S. Quintino, 18c, 10121 Torino TO'
         addr_cap_regex = (
             r"((?:Via|Viale|Corso|Piazza|Strada|Vicolo|Largo|Piazzale|Borgo|Contrada)\s+[A-Za-z0-9\s,\'.-]{2,50}?"
             r"(?:,\s*|\n|\r\n|\s+-\s+|\s+–\s+|\s+)"
-            r"(\d{5})\s+([A-Za-z\s\'-]{2,25})(?:\s*\(([A-Z]{2})\))?)"
+            r"(\d{5})\s+([A-Za-z\s\'-]{2,25})(?:\s*\(?([A-Z]{2})\)?)?)"
         )
-        for match in re.finditer(addr_cap_regex, text, re.IGNORECASE):
-            full_match = match.group(1).strip()
-            cap = match.group(2)
-            city_str = match.group(3).strip()
-            prov = match.group(4) or ""
-            ab_clean = re.sub(r"\s+", " ", full_match).strip()
-            if is_valid_italian_address(ab_clean):
-                coherent_address_blocks.append((ab_clean, city_str, p.url, page_title, p.page_type))
+        if not is_project_or_portfolio_page:
+            for match in re.finditer(addr_cap_regex, addr_scan_text, re.IGNORECASE):
+                full_match = match.group(1).strip()
+                cap = match.group(2)
+                city_str = match.group(3).strip()
+                prov = match.group(4) or ""
+                ab_clean = re.sub(r"\s+", " ", full_match).strip()
+                # Check nearby label to distinguish registered/operational office
+                ctx_before = addr_scan_text[max(0, match.start() - 45) : match.start()].lower()
+                addr_role = "OPERATIONAL_OFFICE" if "sede operativa" in ctx_before else (
+                    "REGISTERED_OFFICE" if "sede legale" in ctx_before else "HEADQUARTERS"
+                )
+                if is_valid_italian_address(ab_clean):
+                    coherent_address_blocks.append((ab_clean, city_str, p.url, page_title, pt_norm or addr_role))
 
-        # Secondary fallback for street + city without 5-digit CAP
-        addr_block_regex = (
-            r"((?:Via|Viale|Corso|Piazza|Strada|Vicolo|Largo|Piazzale|Borgo|Contrada)\s+[^,\n\r]{2,50}"
-            r"(?:,\s*|\n|\r\n|\s+-\s+|\s+–\s+)"
-            r"(?:[A-Z][a-z\s\'-]{2,25}(?:\s*\([A-Z]{2}\))?))"
-        )
-        addr_blocks = re.findall(addr_block_regex, text, re.IGNORECASE)
-        for ab in addr_blocks:
-            ab_clean = re.sub(r"\s+", " ", ab).strip()
-            if not is_valid_italian_address(ab_clean):
-                continue
-            block_city = None
-            for c in italian_cities:
-                if re.search(r"\b" + re.escape(c) + r"\b", ab_clean, re.IGNORECASE):
-                    # Do not pick 'Roma' if it is part of 'via Roma'
-                    if c.lower() == "roma" and re.search(r"\bvia\s+roma\b", ab_clean, re.IGNORECASE):
+            # Secondary fallback for street + city without 5-digit CAP (ONLY on contact/about/legal/home pages)
+            if pt_norm in ("contact", "contacts", "about", "about_company", "legal", "home", ""):
+                addr_block_regex = (
+                    r"((?:Via|Viale|Corso|Piazza|Strada|Vicolo|Largo|Piazzale|Borgo|Contrada)\s+[^,\n\r]{2,50}"
+                    r"(?:,\s*|\n|\r\n|\s+-\s+|\s+–\s+)"
+                    r"(?:[A-Z][a-z\s\'-]{2,25}(?:\s*\([A-Z]{2}\))?))"
+                )
+                addr_blocks = re.findall(addr_block_regex, addr_scan_text, re.IGNORECASE)
+                for ab in addr_blocks:
+                    ab_clean = re.sub(r"\s+", " ", ab).strip()
+                    if not is_valid_italian_address(ab_clean):
                         continue
-                    block_city = c
-                    break
-            if not any(ab_clean in existing[0] for existing in coherent_address_blocks):
-                coherent_address_blocks.append((ab_clean, block_city, p.url, page_title, p.page_type))
+                    block_city = None
+                    for c in italian_cities:
+                        if re.search(r"\b" + re.escape(c) + r"\b", ab_clean, re.IGNORECASE):
+                            # Do not pick 'Roma' if it is part of 'via Roma'
+                            if c.lower() == "roma" and re.search(r"\bvia\s+roma\b", ab_clean, re.IGNORECASE):
+                                continue
+                            block_city = c
+                            break
+                    if block_city and not any(ab_clean in existing[0] for existing in coherent_address_blocks):
+                        coherent_address_blocks.append((ab_clean, block_city, p.url, page_title, pt_norm))
 
         # Detect project city contexts
-        if p.page_type == "projects" or "progett" in p.url.lower():
+        if is_project_or_portfolio_page:
             for line in text.splitlines():
-                if any(w in line.lower() for w in ["progett", "cantiere", "opera", "opere", "realizzaz", "portfolio", "lavori"]):
+                if any(w in line.lower() for w in ["progett", "cantiere", "opera", "opere", "realizzaz", "portfolio", "lavori", "ristruttur", "complesso", "palazzo"]):
                     for c in italian_cities:
                         if re.search(r"\b" + re.escape(c) + r"\b", line, re.IGNORECASE):
                             project_cities.add(c)
@@ -867,20 +897,26 @@ def extract_deterministic_facts(
                 if 15 < len(bm_clean) < 160:
                     bim_signals.append(bm_clean)
 
-        if p.page_type == "projects" or "progett" in p.url.lower() or "portfolio" in p.url.lower():
+        if (p.page_type or "").lower() == "projects" or "progett" in p.url.lower() or "portfolio" in p.url.lower():
             for line in text.splitlines():
                 l_str = line.strip()
                 if len(l_str) < 15 or len(l_str) > 160:
                     continue
-                lower_l = l_str.lower()
+                # Strip CMS ISO-8601 publication timestamps before checking for project years (ST12-11)
+                l_no_cms_ts = re.sub(
+                    r"\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:[+-]\d{2}:?\d{2}|Z)?\b",
+                    "",
+                    l_str,
+                ).strip()
+                lower_l = l_no_cms_ts.lower()
                 is_ongoing = any(w in lower_l for w in ["in corso", "ongoing", "in fase di realizzazione", "in costruzione"])
                 is_completed = any(w in lower_l for w in ["completato", "realizzato", "concluso", "inaugurato", "opera completata"])
                 if is_completed:
-                    historical_projs.append(l_str)
+                    historical_projs.append(l_no_cms_ts)
                 elif is_ongoing:
-                    ongoing_projs.append(l_str)
+                    ongoing_projs.append(l_no_cms_ts)
                 elif any(y in lower_l for y in ["2020", "2021", "2022", "2023", "2024", "2025", "2026"]):
-                    unverified_projs.append(l_str)
+                    unverified_projs.append(l_no_cms_ts)
 
     # -------------------------------------------------------------
     # Consolidate Company Name (Avoid Generic Headings & Fragments)
@@ -1002,15 +1038,18 @@ def extract_deterministic_facts(
         # Score candidates: prioritize contact page / json-ld over general pages
         def score_address_block(block):
             raw_addr, detected_city, src_url, src_title, page_type = block
+            pt = (page_type or "").lower()
             score = len(raw_addr)
-            if page_type == "contacts":
+            if pt in ("contact", "contacts"):
                 score += 500
-            elif page_type == "jsonld":
+            elif pt == "jsonld":
                 score += 400
-            elif page_type == "about":
+            elif pt in ("about", "about_company", "legal"):
                 score += 200
-            elif page_type == "careers":
+            elif pt == "careers":
                 score -= 300
+            if re.search(r"\b\d{5}\b", raw_addr):
+                score += 150
             return score
 
         best_block = sorted(coherent_address_blocks, key=score_address_block)[-1]
@@ -1027,7 +1066,12 @@ def extract_deterministic_facts(
                 city_cand = m_cap.group(1).strip().title()
 
         result.city = city_cand or "Not Verified"
-        result.country = "Italy"
+        has_verified_it_geo = bool(
+            re.search(r"\b\d{5}\b", raw_addr)
+            or re.search(r"\b(?:italy|italia)\b", raw_addr, re.IGNORECASE)
+            or (city_cand and any(city_cand.lower() == c.lower() for c in italian_cities))
+        )
+        result.country = "Italy" if has_verified_it_geo else "Not Verified"
 
         result.evidence_items["geographic_location"] = FieldEvidenceItem(
             field_name="geographic_location",
@@ -1114,38 +1158,66 @@ def extract_deterministic_facts(
             return True
         return False
 
-    # Prefer informative description from services/about pages or genuine meta_description
+    # Prefer informative description from services/about pages or genuine meta_description (TI-10, ST12-13)
     activities_found = None
-    # 1. Check services or about page meta description or summary
-    service_pages = [p for p in pages if p.page_type in ("services", "about") and p.status == "FETCH_SUCCESS"]
+    # 1. Check services or about page meta description or summary (case-insensitive page_type matching!)
+    service_pages = [
+        p for p in pages
+        if (p.page_type or "").strip().lower() in ("services", "about", "about_company", "bim_capabilities")
+        and p.status == "FETCH_SUCCESS"
+    ]
     for sp in service_pages:
         if sp.meta_description and not is_generic_page_title(sp.meta_description):
-            activities_found = sp.meta_description
+            activities_found = sp.meta_description.strip()
             break
 
     # 2. Check home page meta_description if not generic
-    home_page = next((p for p in pages if p.page_type == "home"), None)
+    home_page = next(
+        (
+            p for p in pages
+            if (p.page_type or "").strip().lower() == "home"
+            or (urllib.parse.urlsplit(p.url or "").path.strip("/") == "")
+        ),
+        None,
+    )
     if not activities_found and home_page and home_page.meta_description:
         if not is_generic_page_title(home_page.meta_description):
-            activities_found = home_page.meta_description
+            activities_found = home_page.meta_description.strip()
 
-    # 3. Check services page first readable paragraph / text
-    if not activities_found and service_pages:
-        for sp in service_pages:
-            t = (sp.text_content or "").strip()
-            # find substantial paragraph (>40 chars, <300 chars)
+    # 3. Check services/about/home page readable paragraphs OR sentences (handles single-line cleaned_text!)
+    if not activities_found:
+        candidate_desc_pages = list(service_pages)
+        if home_page and home_page not in candidate_desc_pages and home_page.status == "FETCH_SUCCESS":
+            candidate_desc_pages.append(home_page)
+        for sp in candidate_desc_pages:
+            t = re.sub(r"\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:[+-]\d{2}:?\d{2}|Z)?\b", " ", (sp.text_content or "")).strip()
+            if not t:
+                continue
+            # First try substantial lines
             for line in t.splitlines():
-                line_s = line.strip()
-                if 40 < len(line_s) < 300 and not is_generic_page_title(line_s):
+                line_s = re.sub(r"\s+", " ", line).strip()
+                if 40 < len(line_s) < 300 and not is_generic_page_title(line_s) and not any(b in line_s.lower() for b in ("cookie", "privacy policy", "loren ipsun", "lorem ipsum")):
                     activities_found = line_s
                     break
             if activities_found:
+                break
+            # Sentence-level extraction when cleaned_text has no line breaks (e.g., Techno Ingegneria)
+            sentences = [re.sub(r"\s+", " ", s).strip() for s in re.split(r"(?<=[.!?])\s+", t) if s.strip()]
+            good_sents = [
+                s for s in sentences
+                if 35 <= len(s) <= 260
+                and not is_generic_page_title(s)
+                and not any(b in s.lower() for b in ("cookie", "privacy policy", "loren ipsun", "lorem ipsum", "have a project in mind"))
+                and any(k in s.lower() for k in ("progett", "ingegner", "architett", "struttur", "impiant", "sicurezz", "bim", "serviz", "studio", "edilizi", "engineer", "architect", "design", "mep"))
+            ]
+            if good_sents:
+                activities_found = " ".join(good_sents[:2])[:320].strip()
                 break
 
     # 4. Check home page title only if it is genuinely descriptive and not a generic 'Home page - X'
     if not activities_found and home_page and home_page.title:
         if not is_generic_page_title(home_page.title):
-            activities_found = home_page.title
+            activities_found = home_page.title.strip()
 
     result.business_activities = activities_found or "Not Found"
 
@@ -1195,9 +1267,15 @@ def extract_deterministic_facts(
         result.proposed_priority_rationale = "Confirmed BIM engineering & modeling capabilities without explicit supplier or recruitment portals."
         result.work_package_hypothesis = "Hypothesis: Specialized multidisciplinary 3D modeling and interference checking."
     else:
+        # STAB-05B-R Section 22: Do not convert incomplete local evidence into a negative factual assertion
+        # claiming the company lacks BIM capability. Mark clearly as preliminary local heuristic.
         result.proposed_priority_level = "Priority C"
-        result.proposed_priority_rationale = "General architectural/engineering firm with no explicit BIM specialization or supplier portals identified."
-        result.work_package_hypothesis = "Hypothesis: Preliminary drafting assistance or CAD-to-BIM migration."
+        result.proposed_priority_rationale = (
+            "Local deterministic heuristic (preliminary; AI analysis not yet executed): "
+            "no explicit BIM keywords or supplier intake portals detected in locally scanned text. "
+            "Incomplete local evidence does not imply absence of BIM capability; full AI analysis and operator review required."
+        )
+        result.work_package_hypothesis = "Unverified local hypothesis pending AI analysis and operator qualification."
 
     # Outreach safety rule
     if "etcstudio.it" in canonical_domain.lower():
@@ -1429,13 +1507,21 @@ def convert_research_to_lead_record(
 
     legal_id = f"P.IVA {res.p_iva}" if res.p_iva else "Not Found"
     
-    # Format geographic location
+    # Format geographic location (never fabricate verified country when unverified)
     if res.address and "italy" in res.address.lower():
         geo = res.address
     elif res.address:
-        geo = f"{res.address}, Italy"
-    elif res.city and res.city != "Not Found":
-        geo = f"{res.city}, {res.country or 'Italy'}"
+        if res.country and res.country not in ("Not Verified", "Not Found"):
+            geo = f"{res.address}, {res.country}"
+        else:
+            geo = res.address
+    elif res.city and res.city not in ("Not Found", "Not Verified"):
+        if res.country and res.country not in ("Not Verified", "Not Found"):
+            geo = f"{res.city}, {res.country}"
+        else:
+            geo = res.city
+    elif res.city == "Not Verified":
+        geo = "Not Verified"
     else:
         geo = "Not Found"
 
@@ -1462,12 +1548,23 @@ def convert_research_to_lead_record(
     all_opp_links = res.opportunity_urls or (res.career_opportunities + res.supplier_signals)
     careers_str = " | ".join(all_opp_links) if all_opp_links else "Not Found"
 
-    # Priority level
+    # Priority level: preserve existing stored/operator priority rather than silently downgrading on incomplete local heuristic
     p_lvl = "B"
     if "Priority A" in res.proposed_priority_level or res.proposed_priority_level == "A":
         p_lvl = "A"
     elif "Priority C" in res.proposed_priority_level or res.proposed_priority_level == "C":
         p_lvl = "C"
+
+    if existing_record and existing_record.priority_level in ("A", "B", "C") and res.llm_analysis_status != "SUCCESS":
+        # Do not silently downgrade an existing stored priority via local heuristic when AI analysis has not run
+        rank_map = {"A": 3, "B": 2, "C": 1}
+        if rank_map.get(existing_record.priority_level, 0) > rank_map.get(p_lvl, 0):
+            p_lvl = existing_record.priority_level
+            if res.proposed_priority_rationale:
+                res.proposed_priority_rationale = (
+                    f"Preserved stored Priority {existing_record.priority_level} (local heuristic is preliminary; "
+                    f"AI analysis not yet executed). {res.proposed_priority_rationale}"
+                )
 
     # Field-level preservation if operator-edited
     if existing_record and existing_record.provenance_source == "operator_edited":

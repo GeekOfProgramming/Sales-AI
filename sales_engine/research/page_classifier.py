@@ -323,6 +323,28 @@ def classify_page(
     path_clean = path.replace("/", " ").replace("-", " ").replace("_", " ")
 
     title_clean = (title or "").lower()
+    # When title has a site-brand separator ("Techno Ingegneria - Team" or "Servizi – Studio 12"),
+    # prefer the page-specific segment over brand-only segments so company names like "Ingegneria"
+    # do not override explicit page titles such as "Team" or "Contatti".
+    title_for_scoring = title_clean
+    if title_clean:
+        title_parts = [seg.strip() for seg in re.split(r"\s+[-–—|]\s+", title_clean) if seg.strip()]
+        if len(title_parts) >= 2:
+            host_tokens = {
+                tok
+                for tok in re.split(r"[^a-z0-9]+", (parsed.hostname or "").lower())
+                if len(tok) >= 3 and tok not in ("www", "com", "org", "net", "edu", "gov")
+            }
+            non_brand_parts = []
+            for seg in title_parts:
+                seg_words = set(re.findall(r"[a-z0-9]+", seg))
+                # A segment is likely the brand prefix/suffix if it overlaps domain host tokens
+                if host_tokens and any((ht in seg or ht in seg_words) for ht in host_tokens):
+                    continue
+                non_brand_parts.append(seg)
+            if non_brand_parts:
+                title_for_scoring = " ".join(non_brand_parts)
+
     anchor_clean = (anchor_text or "").lower()
     headings_clean = " ".join(headings or []).lower()
     
@@ -362,8 +384,8 @@ def classify_page(
             reasons[cat].append(f"Anchor text matches {cat.value}: {anchor_matches}")
             signals[cat].extend([f"anchor:{m}" for m in anchor_matches])
 
-        # 3. Title matches
-        title_matches = _match_patterns(title_clean, cat)
+        # 3. Title matches (uses page-specific title segment when brand separator present)
+        title_matches = _match_patterns(title_for_scoring, cat)
         if title_matches:
             weight = 2.5
             scores[cat] += weight * len(title_matches)
@@ -406,6 +428,21 @@ def classify_page(
     if contact_url_matches:
         scores[PageCategory.CONTACT] += 10.0
 
+    # Team check: if URL explicitly matches team/partner/people/leadership, boost it
+    team_url_matches = _match_patterns(path_clean, PageCategory.TEAM)
+    if team_url_matches:
+        scores[PageCategory.TEAM] += 9.0
+
+    # About Company check: if URL explicitly matches /chi-siamo, /about, /about-us, /azienda, etc., boost it
+    # (prevents shared nav or brand words like "Ingegneria" from misclassifying About/Team pages as SERVICES)
+    about_url_matches = _match_patterns(path_clean, PageCategory.ABOUT_COMPANY)
+    if about_url_matches:
+        scores[PageCategory.ABOUT_COMPANY] += 9.0
+        # If the page title explicitly highlights Team on /chi-siamo (e.g. "Techno Ingegneria - Team"),
+        # still keep ABOUT_COMPANY / TEAM well above SERVICES.
+        if _match_patterns(title_for_scoring, PageCategory.TEAM):
+            scores[PageCategory.TEAM] += 5.0
+
     # Find the best category
     best_cat = PageCategory.OTHER
     best_score = 0.0
@@ -415,11 +452,11 @@ def classify_page(
         PageCategory.LEGAL,
         PageCategory.CAREERS,
         PageCategory.CONTACT,
+        PageCategory.TEAM,
+        PageCategory.ABOUT_COMPANY,
         PageCategory.BIM_CAPABILITIES,
         PageCategory.SERVICES,
         PageCategory.PROJECTS,
-        PageCategory.TEAM,
-        PageCategory.ABOUT_COMPANY,
     ]
 
     for cat in priority_order:
