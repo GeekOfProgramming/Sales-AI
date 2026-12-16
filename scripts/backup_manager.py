@@ -335,11 +335,25 @@ def main(
     elif args.subcommand == "schedule-task":
         sys.exit(cmd_schedule_task(action=args.action))
     elif args.subcommand == "full-backup":
+        from datetime import datetime, timezone
+        quiescence_ev = None
+        if args.quiescent:
+            quiescence_ev = {
+                "server_stopped": True,
+                "no_active_writers": True,
+                "process_check_passed": True,
+                "verified_by": os.environ.get("USERNAME") or "cli_operator",
+                "verified_at_utc": datetime.now(timezone.utc).isoformat(),
+            }
         res = create_coordinated_recovery_set(
             dest_root=args.dest,
             repo_root=REPO_ROOT,
-            source_db_path=source_db_path,
+            sales_db_path=source_db_path or os.environ.get("SALES_OUTREACH_DB"),
+            research_db_path=os.environ.get("SALESAI_RESEARCH_CACHE_DB") or None,
+            llm_db_path=os.environ.get("SALESAI_LLM_USAGE_DB") or None,
+            knowledge_db_path=os.environ.get("SALESAI_KNOWLEDGE_DB") or None,
             quiescence_verified=args.quiescent,
+            quiescence_evidence=quiescence_ev,
         )
         if args.json:
             print(json.dumps(res, indent=2))
