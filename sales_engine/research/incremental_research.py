@@ -182,6 +182,34 @@ def evaluate_stopping_rule(
 # 2. Supplementary Page Recommender (Mission 5)
 # ---------------------------------------------------------------------------
 
+def _canonical_url_identity(url: Optional[str]) -> str:
+    """Canonical URL identity collapsing scheme/www/trailing-slash aliases for dedup checks."""
+    raw = (url or "").strip().lower()
+    if not raw:
+        return ""
+    import urllib.parse as _up
+    p = _up.urlsplit(raw)
+    host = (p.hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    path = (p.path or "/").rstrip("/") or "/"
+    return f"{host}{path}" + (f"?{p.query}" if p.query else "")
+
+
+def _page_content_identity(page: Any) -> str:
+    """Stable content fingerprint for cross-stage deduplication."""
+    bsha = (getattr(page, "body_content_sha256", None) or "").strip()
+    if bsha and bsha != "0" * 64:
+        return bsha
+    csha = (getattr(page, "content_sha256", None) or "").strip()
+    if csha and csha != "0" * 64:
+        return csha
+    body = (getattr(page, "cleaned_text", None) or "").strip()
+    if body:
+        return hashlib.sha256(body.encode("utf-8")).hexdigest()
+    return ""
+
+
 def recommend_supplementary_pages(
     snapshot: Any,
     *,
@@ -193,11 +221,24 @@ def recommend_supplementary_pages(
     max_total_pages: int = INCREMENTAL_MAX_TOTAL_PAGES,
     provider_id: str = "gemini",
     model: Optional[str] = None,
+    has_initial_successful_analysis: bool = False,
 ) -> Dict[str, Any]:
     """
     Recommends up to 20 additional source pages (capped at 40 total across the plan)
     from remaining eligible snapshot pages without recrawling or auto-dispatching.
+
+    STAB-05B-R invariants:
+    - Evaluates the complete active evidence inventory.
+    - Excludes pages already in `already_selected_ids` by evidence_id, content hash
+      (body_content_sha256 / content_sha256), AND canonical www/non-www URL identity.
+    - Clearly distinguishes PROVISIONAL_RECOMMENDATIONS (before any initial successful
+      analysis exists) from POST_ANALYSIS_RECOMMENDATIONS (after initial success).
     """
+    rec_basis = (
+        "POST_ANALYSIS_RECOMMENDATIONS"
+        if has_initial_successful_analysis
+        else "PROVISIONAL_RECOMMENDATIONS"
+    )
     already_set = {str(eid) for eid in (already_selected_ids or []) if eid}
     remaining_cap = max(0, min(int(max_additional_pages), int(max_total_pages) - len(already_set)))
     if remaining_cap == 0:
@@ -205,13 +246,28 @@ def recommend_supplementary_pages(
             "recommended_pages": [],
             "recommended_evidence_ids": [],
             "no_useful_additional_evidence": True,
+            "recommendation_basis": rec_basis,
+            "excluded_duplicate_count": 0,
             "reason": f"Incremental plan cap reached ({len(already_set)}/{max_total_pages} pages already selected).",
             "remaining_cap": 0,
             "estimated_cost_usd": None,
             "pricing_known": False,
         }
 
-    # Build a filtered view of snapshot.pages excluding already_selected_ids
+    # Build content-identity and canonical-URL sets from already selected/analyzed pages
+    all_snap_pages = list(getattr(snapshot, "pages", None) or [])
+    already_hashes: Set[str] = set()
+    already_canon_urls: Set[str] = set()
+    for p in all_snap_pages:
+        if str(getattr(p, "evidence_id", "")) in already_set:
+            ch = _page_content_identity(p)
+            if ch:
+                already_hashes.add(ch)
+            cu = _canonical_url_identity(getattr(p, "resolved_url", None) or getattr(p, "requested_url", None))
+            if cu:
+                already_canon_urls.add(cu)
+
+    # Build a filtered view of snapshot.pages excluding already_selected_ids AND duplicate content/aliases
     class _FilteredSnap:
         pass
 
@@ -221,14 +277,33 @@ def recommend_supplementary_pages(
     fs.canonical_domain = getattr(snapshot, "canonical_domain", "")
     fs.company_name = getattr(snapshot, "company_name", "")
     fs.content_checksum = getattr(snapshot, "content_checksum", "")
-    fs.pages = [p for p in (getattr(snapshot, "pages", None) or []) if str(getattr(p, "evidence_id", "")) not in already_set]
+    remaining_non_dup_pages = []
+    excluded_dup_count = 0
+    for p in all_snap_pages:
+        eid = str(getattr(p, "evidence_id", ""))
+        if eid in already_set:
+            continue
+        ch = _page_content_identity(p)
+        cu = _canonical_url_identity(getattr(p, "resolved_url", None) or getattr(p, "requested_url", None))
+        if (ch and ch in already_hashes) or (cu and cu in already_canon_urls):
+            excluded_dup_count += 1
+            continue
+        remaining_non_dup_pages.append(p)
+    fs.pages = remaining_non_dup_pages
 
     if not fs.pages:
         return {
             "recommended_pages": [],
             "recommended_evidence_ids": [],
             "no_useful_additional_evidence": True,
-            "reason": "No remaining unanalyzed pages exist in the saved snapshot.",
+            "recommendation_basis": rec_basis,
+            "excluded_duplicate_count": excluded_dup_count,
+            "reason": (
+                f"No remaining unique unanalyzed pages exist in the saved snapshot "
+                f"({excluded_dup_count} duplicate page(s) excluded)."
+                if excluded_dup_count > 0
+                else "No remaining unanalyzed pages exist in the saved snapshot."
+            ),
             "remaining_cap": remaining_cap,
             "estimated_cost_usd": None,
             "pricing_known": False,
@@ -256,6 +331,8 @@ def recommend_supplementary_pages(
             "recommended_pages": [],
             "recommended_evidence_ids": [],
             "no_useful_additional_evidence": True,
+            "recommendation_basis": rec_basis,
+            "excluded_duplicate_count": excluded_dup_count,
             "reason": "No useful additional evidence found among remaining snapshot pages (all redundant or low-quality).",
             "remaining_cap": remaining_cap,
             "omitted_reasons": rec_omitted,
@@ -286,7 +363,13 @@ def recommend_supplementary_pages(
         "recommended_evidence_ids": rec_ids,
         "recommended_preview": rec_meta.get("selected_pages_preview") or [],
         "no_useful_additional_evidence": False,
-        "reason": f"Recommended {len(rec_pages)} supplementary page(s) targeting missing evidence (cap {remaining_cap}).",
+        "recommendation_basis": rec_basis,
+        "excluded_duplicate_count": excluded_dup_count,
+        "reason": (
+            f"Recommended {len(rec_pages)} supplementary page(s) targeting missing evidence (cap {remaining_cap})."
+            if has_initial_successful_analysis
+            else f"Provisional: {len(rec_pages)} additional non-duplicate page(s) available (run initial analysis first for post-analysis gap targeting)."
+        ),
         "remaining_cap": remaining_cap,
         "total_chars": total_chars,
         "estimated_cost_usd": est_usd,
@@ -385,15 +468,41 @@ def plan_provider_aware_chunks(
         cur_chars = 0
         return None
 
+    # Deduplicate identical body content in prompt payload while preserving ALL selected source URLs & evidence IDs
+    # (STAB-05B-R Section 16: never transmit repeated identical body copies or charge twice for identical pages)
+    deduped_payload_entries: List[Dict[str, Any]] = []
+    entry_by_body_hash: Dict[str, Dict[str, Any]] = {}
+    deduplicated_copies_count = 0
     for p in pages:
-        url = getattr(p, "requested_url", None) or getattr(p, "resolved_url", "")
+        url = getattr(p, "resolved_url", None) or getattr(p, "requested_url", "")
         ev_id = str(getattr(p, "evidence_id", "") or "")
         body = (getattr(p, "cleaned_text", None) or "").strip()
         if not body:
             continue
-        title = getattr(p, "title", None) or "No Title"
-        ptype = getattr(p, "page_type", None) or "general"
-        block = f"--- PAGE [{ptype.upper()}] URL: {url} | TITLE: {title} ---\n{body}\n"
+        bhash = _page_content_identity(p) or hashlib.sha256(body.encode("utf-8")).hexdigest()
+        if bhash in entry_by_body_hash:
+            existing = entry_by_body_hash[bhash]
+            if url and url not in existing["urls"]:
+                existing["urls"].append(url)
+            if ev_id and ev_id not in existing["evidence_ids"]:
+                existing["evidence_ids"].append(ev_id)
+            deduplicated_copies_count += 1
+            continue
+        ent = {
+            "url": url,
+            "urls": [url] if url else [],
+            "evidence_ids": [ev_id] if ev_id else [],
+            "title": getattr(p, "title", None) or "No Title",
+            "page_type": getattr(p, "page_type", None) or "general",
+            "body": body,
+        }
+        entry_by_body_hash[bhash] = ent
+        deduped_payload_entries.append(ent)
+
+    for ent in deduped_payload_entries:
+        url = ent["url"]
+        alias_suffix = f" | ALIAS URLS: {', '.join(ent['urls'][1:])}" if len(ent["urls"]) > 1 else ""
+        block = f"--- PAGE [{ent['page_type'].upper()}] URL: {url}{alias_suffix} | TITLE: {ent['title']} ---\n{ent['body']}\n"
 
         # If adding this page exceeds effective_max_chunk_chars, flush first
         if cur_blocks and (cur_chars + len(block) > effective_max_chunk_chars):
@@ -418,9 +527,12 @@ def plan_provider_aware_chunks(
             }
 
         cur_blocks.append(block)
-        cur_urls.append(url)
-        if ev_id:
-            cur_ev_ids.append(ev_id)
+        for u_item in ent["urls"]:
+            if u_item not in cur_urls:
+                cur_urls.append(u_item)
+        for eid_item in ent["evidence_ids"]:
+            if eid_item not in cur_ev_ids:
+                cur_ev_ids.append(eid_item)
         cur_chars += len(block)
 
     err = _flush()
@@ -436,6 +548,7 @@ def plan_provider_aware_chunks(
         "overhead_chars": overhead_chars,
         "pricing_version": strict_pricing.pricing_version if strict_pricing else "UNKNOWN",
         "transport": transport or (spec.transport.value if spec else "unknown"),
+        "deduplicated_payload_copies_count": deduplicated_copies_count,
     }
 
 

@@ -222,12 +222,19 @@ def classify_page_multilabel(
     structured = getattr(page, "structured_data", None) or []
 
     # 1. Compatibility primary category via existing PageClassifier
+    # Always verify against updated deterministic classify_page() so legacy misclassifications
+    # (e.g., /chi-siamo titled "Team" stored as SERVICES) are corrected on read without recrawling.
     existing_pt = (getattr(page, "page_type", None) or "").upper()
     valid_cats = {c.value for c in PageCategory}
+    recomputed = classify_page(url=url, title=title, cleaned_text=body)
+    recomputed_cat = recomputed.category.value
     if existing_pt in valid_cats:
-        primary_cat = existing_pt
+        if recomputed_cat in ("ABOUT_COMPANY", "TEAM", "CONTACT", "CAREERS", "LEGAL") and existing_pt != recomputed_cat:
+            primary_cat = recomputed_cat
+        else:
+            primary_cat = existing_pt
     else:
-        primary_cat = classify_page(url=url, title=title, cleaned_text=body).category.value
+        primary_cat = recomputed_cat
 
     labels: Set[str] = {primary_cat}
     path_low = (urllib.parse.urlsplit(url).path or "/").lower()
@@ -586,7 +593,7 @@ def run_intelligent_page_selection(
     snapshot: Any,
     *,
     max_total_chars: int = 160_000,
-    max_total_pages: int = 25,
+    max_total_pages: int = 20,
     knowledge_session: Optional[Any] = None,
     knowledge_context: Optional[Any] = None,
     approved_fields: Optional[Dict[str, Any]] = None,
@@ -859,6 +866,27 @@ def run_intelligent_page_selection(
         current_chars = rec_chars
         omitted_pages_reasons.update(rec_omitted)
 
+    # Detect exact-duplicate body content inside selected_items (e.g., manual selection of www + non-www)
+    manual_duplicate_warnings: List[Dict[str, Any]] = []
+    seen_sel_hashes: Dict[str, Dict[str, Any]] = {}
+    for it in selected_items:
+        ch = it["content_hash"]
+        if ch in seen_sel_hashes:
+            first_it = seen_sel_hashes[ch]
+            manual_duplicate_warnings.append({
+                "evidence_id": it["page"].evidence_id,
+                "url": it["url"],
+                "duplicate_of_evidence_id": first_it["page"].evidence_id,
+                "duplicate_of_url": first_it["url"],
+                "content_hash": ch[:16],
+                "warning": (
+                    f"Exact duplicate body content with {first_it['page'].evidence_id} ({first_it['url']}); "
+                    "body text will be deduplicated in AI prompt payload while preserving source provenance."
+                ),
+            })
+        else:
+            seen_sel_hashes[ch] = it
+
     selected_pages = [it["page"] for it in selected_items]
     selected_ev_ids_ordered = [it["page"].evidence_id for it in selected_items]
     selected_ev_id_set = set(selected_ev_ids_ordered)
@@ -869,9 +897,19 @@ def run_intelligent_page_selection(
         selected_category_counts[pc] = selected_category_counts.get(pc, 0) + 1
         covered_qual_cats_final.update(it["qual_coverage"])
 
-    missing_mandatory = [
+    # Separate dedicated page-category coverage from semantic label signals (STAB-05B-R Section 19)
+    discovered_label_counts: Dict[str, int] = {}
+    for it in deduped_items:
+        for lbl in (it["classification"].get("labels") or []):
+            discovered_label_counts[lbl] = discovered_label_counts.get(lbl, 0) + 1
+
+    missing_dedicated_categories = [
         cat for cat in ("SERVICES", "ABOUT_COMPANY", "CONTACT")
         if discovered_category_counts.get(cat, 0) == 0
+    ]
+    missing_mandatory = [
+        cat for cat in ("SERVICES", "ABOUT_COMPANY", "CONTACT")
+        if discovered_category_counts.get(cat, 0) == 0 and discovered_label_counts.get(cat, 0) == 0
     ]
 
     # Build 13-field coverage summary distinguishing EXPLICIT_FACT / BODY_SUPPORTED_POTENTIAL / URL_TITLE_POTENTIAL / OPERATOR_APPROVED / MISSING
@@ -904,12 +942,27 @@ def run_intelligent_page_selection(
         f for f, info in field_coverage_matrix.items() if not info["is_body_supported"]
     ]
 
+    # Build duplicate lookup by URL from duplicate_groups so every row in all_pages_inspector exposes duplicate status
+    dup_info_by_url: Dict[str, Dict[str, Any]] = {}
+    for grp in duplicate_groups:
+        rep_u = grp.get("representative_url")
+        for d_item in (grp.get("duplicate_urls") or []):
+            du = d_item.get("url")
+            if du:
+                dup_info_by_url[du] = {
+                    "duplicate_status": "exact_duplicate" if d_item.get("kind") == "exact" else "near_duplicate",
+                    "duplicate_of_url": rep_u,
+                    "similarity": d_item.get("similarity", 1.0),
+                }
+
     # Build full inspector list for Operator Selection UI (All / Selected / Omitted + expandable text preview)
+    # MANDATORY: NEVER truncate by the 20-page AI selection limit; expose every retrieved page in snapshot.
     eligible_lookup_by_ev = {it["page"].evidence_id: it for it in eligible_items}
     all_pages_inspector: List[Dict[str, Any]] = []
     for p in snapshot.pages:
         p_url = p.resolved_url or p.requested_url
         it = eligible_lookup_by_ev.get(p.evidence_id)
+        d_meta = dup_info_by_url.get(p_url) or {}
         if it is not None:
             is_sel = p.evidence_id in selected_ev_id_set
             b_len = len(it["body"])
@@ -920,7 +973,11 @@ def run_intelligent_page_selection(
                 "is_ai_eligible": True,
                 "is_selected": is_sel,
                 "is_recommended": p.evidence_id in recommended_ev_ids,
+                "retrieval_status": p.retrieval_status,
                 "quality_status": it["quality"]["quality_status"],
+                "duplicate_status": d_meta.get("duplicate_status") or "unique",
+                "duplicate_of_url": d_meta.get("duplicate_of_url"),
+                "content_fingerprint": it["content_hash"][:16],
                 "category": it["classification"]["primary_category"],
                 "labels": it["classification"]["labels"],
                 "chars": b_len,
@@ -938,7 +995,11 @@ def run_intelligent_page_selection(
                 "is_ai_eligible": False,
                 "is_selected": False,
                 "is_recommended": False,
+                "retrieval_status": p.retrieval_status,
                 "quality_status": q_info["quality_status"],
+                "duplicate_status": d_meta.get("duplicate_status") or "unique",
+                "duplicate_of_url": d_meta.get("duplicate_of_url"),
+                "content_fingerprint": (p.body_content_sha256 or p.content_sha256 or "")[:16],
                 "category": (p.page_type or "OTHER").upper(),
                 "labels": [],
                 "chars": len((p.cleaned_text or "").strip()),
@@ -981,7 +1042,11 @@ def run_intelligent_page_selection(
         "selected_chars": current_chars,
         "discovered_category_counts": discovered_category_counts,
         "selected_category_counts": selected_category_counts,
+        "discovered_label_counts": discovered_label_counts,
+        "missing_dedicated_categories": missing_dedicated_categories,
         "missing_mandatory_categories": missing_mandatory,
+        "manual_duplicate_warnings": manual_duplicate_warnings,
+        "max_initial_pages": max_total_pages,
         "extraction_quality_summary": {
             "pages_retrieved": pages_retrieved,
             "usable_content_pages": len(deduped_items),
@@ -1029,7 +1094,7 @@ def validate_operator_selection_request(
     snapshot: Any,
     selected_evidence_ids: List[str],
     *,
-    max_total_pages: int = 25,
+    max_total_pages: int = 20,
     max_total_chars: int = 160_000,
 ) -> Tuple[bool, List[str]]:
     """
