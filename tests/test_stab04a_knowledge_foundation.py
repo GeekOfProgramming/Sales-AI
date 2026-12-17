@@ -162,3 +162,85 @@ def test_stab04a_k_l_m_n_knowledge_admin_ui_and_readonly(tmp_path: Path, monkeyp
             assert "user_confirmed_ready" in html
             assert "62" in html
             assert kb_db.stat().st_mtime_ns == mtime_before
+
+
+def test_stab05c_recovery_admin_knowledge_centralized_runtime_without_sales_outreach_env(
+    tmp_path: Path, monkeypatch
+):
+    """
+    Regression for STAB-05C-DEPLOY HTTP 500 on GET /sales/admin/knowledge:
+    - Leaves SALES_OUTREACH_DB (and SALESAI_KNOWLEDGE_DB) unset.
+    - Boots create_centralized_operational_app() via SALESAI_OPERATIONAL_DB_PATH
+      just like start_server.py --centralized-operational --db-path <path>.
+    - Verifies unauthorized access remains blocked (303 unauthenticated, 403 operator).
+    - Verifies authorized admin gets HTTP 200 with no NameError, resolves the sibling
+      pybim_knowledge.sqlite3 path, and performs zero DB creation or writes.
+    """
+    from fastapi.testclient import TestClient
+    from backend.main import create_centralized_operational_app
+    from backend.operator_auth import OperatorAuthService
+    from sales_engine.candidates.candidate_store import CandidateStore
+
+    for var in (
+        "SALES_OUTREACH_DB",
+        "SALESAI_DB_PATH",
+        "SALESAI_CANDIDATES_DB",
+        "SALESAI_KNOWLEDGE_DB",
+        "SALESAI_OPERATIONAL_DB_PATH",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    data_dir = tmp_path / "ops_data"
+    data_dir.mkdir(parents=True)
+    so_db = data_dir / "sales_outreach.db"
+    expected_kb_db = data_dir / "pybim_knowledge.sqlite3"
+    CandidateStore(db_path=str(so_db))
+
+    auth_svc = OperatorAuthService(db_path=str(so_db))
+    auth_svc.create_user("kb_admin", "AdminPass123!@#", role="admin")
+    auth_svc.create_user("kb_op", "OpPass123!@#", role="operator")
+
+    monkeypatch.setenv("SALESAI_OPERATIONAL_DB_PATH", str(so_db))
+    app = create_centralized_operational_app()
+
+    with TestClient(app) as client:
+        # 1. Unauthenticated access must redirect to login
+        r_unauth = client.get("/sales/admin/knowledge", follow_redirects=False)
+        assert r_unauth.status_code == 303
+        assert "/sales/login" in r_unauth.headers.get("location", "")
+
+        # 2. Non-admin operator must be forbidden (403)
+        r_login_page = client.get("/sales/login")
+        assert r_login_page.status_code == 200
+        csrf_op = client.cookies.get("sales_csrf_token")
+        assert csrf_op
+        r_op_login = client.post(
+            "/sales/login",
+            data={"username": "kb_op", "password": "OpPass123!@#", "csrf_token": csrf_op},
+            headers={"x-csrf-token": csrf_op},
+            follow_redirects=False,
+        )
+        assert r_op_login.status_code == 303
+        r_op = client.get("/sales/admin/knowledge", follow_redirects=False)
+        assert r_op.status_code == 403
+
+        # 3. Authorized admin gets HTTP 200, correct sibling KB path, and zero writes
+        client.cookies.clear()
+        r_adm_page = client.get("/sales/login")
+        assert r_adm_page.status_code == 200
+        csrf_adm = client.cookies.get("sales_csrf_token")
+        assert csrf_adm
+        r_adm_login = client.post(
+            "/sales/login",
+            data={"username": "kb_admin", "password": "AdminPass123!@#", "csrf_token": csrf_adm},
+            headers={"x-csrf-token": csrf_adm},
+            follow_redirects=False,
+        )
+        assert r_adm_login.status_code == 303
+        so_mtime_before = so_db.stat().st_mtime_ns
+        r_adm = client.get("/sales/admin/knowledge", follow_redirects=False)
+        assert r_adm.status_code == 200
+        assert "NOT IMPORTED" in r_adm.text
+        assert str(expected_kb_db) in r_adm.text
+        assert not expected_kb_db.exists()
+        assert so_db.stat().st_mtime_ns == so_mtime_before

@@ -13170,7 +13170,11 @@ async def admin_knowledge_view(
     """Administration -> Knowledge Base (admin-only, read-only, zero DB mutations)."""
     from sales_engine.knowledge import get_knowledge_admin_summary
 
-    sales_db = os.environ.get("SALES_OUTREACH_DB") or str(get_db_path())
+    active_runtime = _get_active_http_db_runtime()
+    if active_runtime is not None:
+        sales_db = active_runtime.db_path_str
+    else:
+        sales_db = resolve_backend_db_path(mode=BackendDbMode.LEGACY_P1)
     kb_summary = get_knowledge_admin_summary(sales_db_path=sales_db)
     return render_console_template(
         request=request,
